@@ -154,6 +154,13 @@ export function ProcessStatus({ status, settings }: Props) {
           <div className="text-[11px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
             Last Launch Preview
           </div>
+          <div className="mt-2 text-xs" style={{ color: "var(--text-1)" }}>
+            KV Cache: {status.last_launch_preview.kv_cache_precision === "auto"
+              ? "Automatic"
+              : status.last_launch_preview.kv_cache_precision.toUpperCase()}
+            {status.last_launch_preview.cache_type_k && <> · K Cache: {status.last_launch_preview.cache_type_k}</>}
+            {status.last_launch_preview.cache_type_v && <> · V Cache: {status.last_launch_preview.cache_type_v}</>}
+          </div>
           <pre className="mt-2 overflow-x-auto text-xs" style={{ color: "var(--text-0)" }}>
             <code>{status.last_launch_preview.args.join(" ")}</code>
           </pre>

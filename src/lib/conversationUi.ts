@@ -22,6 +22,32 @@ export function isNearScrollBottom(
   return scrollHeight - scrollTop - clientHeight <= Math.max(0, threshold);
 }
 
+/**
+ * Final UI safety net for model control syntax. The backend parser owns tool
+ * execution; raw envelopes are never useful assistant prose.
+ */
+export function stripToolEnvelopesForDisplay(text: string) {
+  let visible = text
+    .replace(/<tool_call>\s*[\s\S]*?<\/tool_call>/gi, "")
+    .replace(/<\|tool_call>\s*[\s\S]*?<tool_call\|>/gi, "")
+    .replace(/<function=[^>]+>[\s\S]*?<\/function>/gi, "");
+
+  const lower = visible.toLowerCase();
+  const unmatchedStart = [
+    "<tool_call>",
+    "<|tool_call>",
+    "<function=",
+    "[tool_call]",
+    "<channel|>",
+    "<|channel>",
+  ]
+    .map((marker) => lower.indexOf(marker))
+    .filter((index) => index >= 0)
+    .sort((left, right) => left - right)[0];
+  if (unmatchedStart != null) visible = visible.slice(0, unmatchedStart);
+  return visible.trimEnd();
+}
+
 export function safeConversationFilename(name: string | null | undefined) {
   const base = (name || "InferenceBridge chat")
     .normalize("NFKC")
@@ -38,7 +64,9 @@ export function conversationMarkdown(session: SessionInfo, messages: MessageInfo
   const body = messages.map((message) => {
     const role = message.role === "assistant" ? "InferenceBridge" :
       message.role === "user" ? "User" : "System";
-    const visible = message.display_content ?? message.content ?? "";
+    const visible = stripToolEnvelopesForDisplay(
+      message.display_content ?? message.content ?? "",
+    );
     const sections = [`## ${role}`, visible.trim() || "_(empty message)_"];
     if (message.image_base64) sections.push("_[Image attachment]_ ");
     if (message.tool_calls?.length) {

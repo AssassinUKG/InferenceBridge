@@ -6,6 +6,7 @@ import {
   conversationMarkdown,
   isNearScrollBottom,
   safeConversationFilename,
+  stripToolEnvelopesForDisplay,
 } from "../src/lib/conversationUi.ts";
 
 test("uses the primary composer action for image generation without a chat model", () => {
@@ -19,6 +20,20 @@ test("only follows streaming output while the reader is near the bottom", () => 
   assert.equal(isNearScrollBottom(2_000, 1_300, 600), false);
   assert.equal(isNearScrollBottom(2_000, 1_304, 600), true);
   assert.equal(isNearScrollBottom(2_000, 1_400, 600), true);
+});
+
+test("never presents a tool envelope that follows ordinary prose", () => {
+  const leaked = `Got it—here is the corrected version:
+
+<tool_call>{"arguments":{"prompt":"a moose on the moon"},"name":"generate_image"}</tool_call>`;
+  assert.equal(
+    stripToolEnvelopesForDisplay(leaked),
+    "Got it—here is the corrected version:",
+  );
+  assert.equal(
+    stripToolEnvelopesForDisplay("Starting now\n<tool_call>{\"name\":\"generate_image\""),
+    "Starting now",
+  );
 });
 
 test("sanitizes exported conversation filenames", () => {

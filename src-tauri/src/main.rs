@@ -38,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Start the API server (headless, no GUI).
+    /// Start the API server (hidden tray service on Windows; no GUI elsewhere).
     ///
     /// Example: inference-bridge serve --model qwen3 --port 8800
     Serve {
@@ -173,6 +173,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Certify chat unload, image generation, and exact chat restoration.
+    CertifyImageSwap {
+        /// Chat model to repeatedly unload and restore during the recovery suite.
+        #[arg(long, short = 'm')]
+        model: String,
+
+        /// Context size used for the certification model.
+        #[arg(long, short = 'c')]
+        ctx_size: Option<u32>,
+    },
 }
 
 fn main() {
@@ -266,6 +277,9 @@ fn main() {
                 cli.verbose,
                 json,
             );
+        }
+        Some(Commands::CertifyImageSwap { model, ctx_size }) => {
+            inference_bridge_lib::run_image_swap_certification_cli(model, ctx_size);
         }
         None => {
             // Legacy --headless flag support

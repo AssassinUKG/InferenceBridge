@@ -1,4 +1,15 @@
-# ChatGPT-Style UI Migration Plan
+# ChatGPT-Style UI Migration Plan (Superseded Baseline)
+
+**Status:** superseded as an active checklist
+**Superseded on:** 2026-07-28
+**Current UI authority:** `docs/21-chaty-to-inferencebridge-integration-plan.md`
+**Current work tracker:** `docs/15-next-work-checklist.md`
+
+This is the original shell and interaction baseline. The phases and their
+`in progress`/`pending` labels below are retained as historical planning state,
+not current completion status. The adopted UI slice, its exclusions, delivered
+features, and verification now live in document 21; new UI regressions belong in
+the current work checklist or a feature-specific plan.
 
 ## Goal
 

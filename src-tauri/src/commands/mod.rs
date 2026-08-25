@@ -7,3 +7,4 @@ pub mod image;
 pub mod model;
 pub mod session;
 pub mod settings;
+pub mod tools;

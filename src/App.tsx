@@ -20,6 +20,7 @@ import { ContextPanel } from "./components/Context/ContextPanel";
 import { DebugInspector } from "./components/Debug/DebugInspector";
 import { ModelBrowser } from "./components/Model/ModelBrowser";
 import { BenchmarkPanel } from "./components/Benchmark/BenchmarkPanel";
+import { ImageJobsPanel } from "./components/Image/ImageJobsPanel";
 import type { AppSettings, LiveStreamDelta, LiveStreamSnapshot, LoadProgress, ModelInfo, RuntimePackInfo } from "./lib/types";
 import * as api from "./lib/tauri";
 import type { DownloadProgress } from "./lib/tauri";
@@ -49,6 +50,7 @@ const TAB_LABELS: Record<Tab, string> = {
   benchmark: "Benchmark",
   context: "Context",
   logs: "Logs",
+  images: "Image Jobs",
   debug: "API",
   settings: "Settings",
 };
@@ -60,6 +62,7 @@ const TAB_DESCRIPTIONS: Record<Tab, string> = {
   benchmark: "Performance workspace",
   context: "Context and KV state",
   logs: "Inference event stream",
+  images: "Shared image generation queue",
   debug: "OpenAI-compatible developer API",
   settings: "Runtime and app preferences",
 };
@@ -68,6 +71,9 @@ interface ContextWorkspaceProps {
   contextStatus: ReturnType<typeof useContext>;
   processStatus: ReturnType<typeof useModel>["processStatus"];
   gpuStats: ReturnType<typeof useGpuStats>;
+  model: ModelInfo | null;
+  onConfigureModel: (trigger: HTMLElement | null) => void;
+  onOpenBenchmarks: () => void;
 }
 
 interface UiNotice {
@@ -111,9 +117,11 @@ function chooseRuntimePack(packs: RuntimePackInfo[], preferredBackend: string | 
 
 function NotificationCenter({
   onOpenSettings,
+  onRuntimeUpdateChange,
   preferredBackend,
 }: {
   onOpenSettings: () => void;
+  onRuntimeUpdateChange: (pack: RuntimePackInfo | null) => void;
   preferredBackend?: string | null;
 }) {
   const [notices, setNotices] = useState<UiNotice[]>([]);
@@ -148,6 +156,7 @@ function NotificationCenter({
       comparable.filter((pack) => pack.update_available),
       preferredBackend,
     );
+    onRuntimeUpdateChange(updatePack ?? null);
     const aheadPack = chooseRuntimePack(
       comparable.filter((pack) => {
         const installedBuild = runtimeBuildNumber(pack.installed_version);
@@ -184,7 +193,7 @@ function NotificationCenter({
         action: "settings",
       });
     }
-  }, [preferredBackend, pushNotice]);
+  }, [onRuntimeUpdateChange, preferredBackend, pushNotice]);
 
   useEffect(() => {
     const cleanups: Array<Promise<() => void>> = [];
@@ -255,7 +264,7 @@ function NotificationCenter({
       }
     };
     const initialTimer = window.setTimeout(() => void checkRuntimeUpdates(), 1200);
-    const interval = window.setInterval(() => void checkRuntimeUpdates(), 30 * 60 * 1000);
+    const interval = window.setInterval(() => void checkRuntimeUpdates(), 60 * 60 * 1000);
     return () => {
       cancelled = true;
       window.clearTimeout(initialTimer);
@@ -1012,12 +1021,22 @@ function LogsWorkspace({
   );
 }
 
-function ContextWorkspace({ contextStatus, processStatus, gpuStats }: ContextWorkspaceProps) {
+function ContextWorkspace({
+  contextStatus,
+  processStatus,
+  gpuStats,
+  model,
+  onConfigureModel,
+  onOpenBenchmarks,
+}: ContextWorkspaceProps) {
   return (
     <ContextPanel
       status={contextStatus}
       processStatus={processStatus}
       gpuStats={gpuStats}
+      model={model}
+      onConfigureModel={onConfigureModel}
+      onOpenBenchmarks={onOpenBenchmarks}
     />
   );
 }
@@ -1055,6 +1074,7 @@ function filenameLooksVisionCapable(modelName: string | null) {
     name.includes("gemma-4") ||
     name.includes("gemma4") ||
     name.includes("qwen3.6") ||
+    name.includes("qwen3.8") ||
     name.includes("-vl") ||
     name.includes("_vl") ||
     name.includes("vision") ||
@@ -1071,7 +1091,9 @@ function App() {
   const [activeTab, setActiveTab] = useState<Tab>("chat");
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelLoadRequest, setModelLoadRequest] = useState<ModelLoadRequest | null>(null);
+  const [benchmarkFocus, setBenchmarkFocus] = useState({ modelName: null as string | null, request: 0 });
   const [runtimeSettingsFocusRequest, setRuntimeSettingsFocusRequest] = useState(0);
+  const [runtimeUpdate, setRuntimeUpdate] = useState<RuntimePackInfo | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [apiRecoveryMessage, setApiRecoveryMessage] = useState<string | null>(null);
   const [apiRecoveryBusy, setApiRecoveryBusy] = useState(false);
@@ -1143,6 +1165,14 @@ function App() {
     setModelPickerOpen(false);
     setModelLoadRequest({ model: entry, mode, returnFocus });
   }, [loadedModelName]);
+
+  const openBenchmarksForModel = useCallback((entry: ModelInfo | null) => {
+    setBenchmarkFocus((current) => ({
+      modelName: entry?.filename ?? null,
+      request: current.request + 1,
+    }));
+    setActiveTab("benchmark");
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1259,6 +1289,7 @@ function App() {
 
             <NotificationCenter
               preferredBackend={settings?.backend_preference}
+              onRuntimeUpdateChange={setRuntimeUpdate}
               onOpenSettings={() => {
                 setRuntimeSettingsFocusRequest((request) => request + 1);
                 setActiveTab("settings");
@@ -1406,6 +1437,9 @@ function App() {
               creatingSession={session.isCreating}
               onCreateSession={() => { void handleNewSession(); }}
               onOpenModelPicker={openModelPicker}
+              onConfigureVision={(trigger) => {
+                if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
+              }}
               onOpenImageSettings={() => {
                 setActiveTab("settings");
                 window.dispatchEvent(new Event("ib-open-image-settings"));
@@ -1421,7 +1455,12 @@ function App() {
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "benchmark" ? "block" : "hidden"}`}>
-            <BenchmarkPanel models={model.models} processStatus={model.processStatus} />
+            <BenchmarkPanel
+              models={model.models}
+              processStatus={model.processStatus}
+              focusModel={benchmarkFocus.modelName}
+              focusRequest={benchmarkFocus.request}
+            />
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "models" ? "block" : "hidden"}`}>
@@ -1449,6 +1488,11 @@ function App() {
               contextStatus={context}
               processStatus={model.processStatus}
               gpuStats={gpuStats}
+              model={loadedModelEntry}
+              onConfigureModel={(trigger) => {
+                if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
+              }}
+              onOpenBenchmarks={() => openBenchmarksForModel(loadedModelEntry)}
             />
           </div>
 
@@ -1456,6 +1500,20 @@ function App() {
             <LogsWorkspace
               snapshot={model.processStatus?.live_stream ?? null}
               snapshots={model.processStatus?.live_streams ?? []}
+            />
+          </div>
+
+          <div className={`h-full ${activeTab === "images" ? "block" : "hidden"}`}>
+            <ImageJobsPanel
+              hasChatModel={hasModel}
+              onOpenSettings={() => {
+                setActiveTab("settings");
+                window.dispatchEvent(new Event("ib-open-image-settings"));
+              }}
+              onOpenChat={(sessionId) => {
+                session.setActiveId(sessionId);
+                setActiveTab("chat");
+              }}
             />
           </div>
 
@@ -1491,6 +1549,11 @@ function App() {
           contextStatus={context}
           settings={settings}
           loadProgress={model.loadProgress}
+          runtimeUpdate={runtimeUpdate}
+          onOpenRuntimeSettings={() => {
+            setRuntimeSettingsFocusRequest((request) => request + 1);
+            setActiveTab("settings");
+          }}
         />
       </div>
 
@@ -1524,6 +1587,11 @@ function App() {
           isLoading={model.isLoading}
           returnFocus={modelLoadRequest.returnFocus}
           onClose={() => setModelLoadRequest(null)}
+          onOpenBenchmarks={() => {
+            const entry = modelLoadRequest.model;
+            setModelLoadRequest(null);
+            openBenchmarksForModel(entry);
+          }}
           onSubmit={(options) => {
             const request = modelLoadRequest;
             setModelLoadRequest(null);

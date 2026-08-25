@@ -85,6 +85,10 @@ secrets.*
 
 # Local image-generation outputs
 /image-gen-lab/ib-generated-images/
+/image-gen-lab/test-harness/*.exe
+/image-gen-lab/test-harness/*.pdb
+/image-gen-lab/test-harness/*.png
+/image-gen-lab/test-harness/output/
 
 # Internal dev notes not needed for public repo
 /API_GUI_ISSUES.md

@@ -591,34 +591,62 @@ fn parse_gemma4_native_body(body: &str) -> Option<(String, serde_json::Value)> {
 }
 
 fn balanced_gemma4_brace_len(text: &str) -> Option<usize> {
+    const STRING_DELIMITER: &[u8] = b"<|\"|>";
+    let bytes = text.as_bytes();
     let mut depth = 0i32;
-    let mut in_quote = false;
+    let mut in_gemma_string = false;
+    let mut quote: Option<u8> = None;
     let mut escaped = false;
-    for (idx, ch) in text.char_indices() {
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx..].starts_with(STRING_DELIMITER) {
+            in_gemma_string = !in_gemma_string;
+            idx += STRING_DELIMITER.len();
+            continue;
+        }
+        if in_gemma_string {
+            idx += 1;
+            continue;
+        }
+        let byte = bytes[idx];
         if escaped {
             escaped = false;
+            idx += 1;
             continue;
         }
-        if in_quote && ch == '\\' {
+        if quote.is_some() && byte == b'\\' {
             escaped = true;
+            idx += 1;
             continue;
         }
-        if ch == '"' {
-            in_quote = !in_quote;
+        if let Some(current_quote) = quote {
+            if byte == current_quote {
+                quote = None;
+            }
+            idx += 1;
             continue;
         }
-        if in_quote {
-            continue;
-        }
-        match ch {
-            '{' => depth += 1,
-            '}' => {
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(idx + ch.len_utf8());
+                    return Some(idx + 1);
                 }
             }
             _ => {}
+        }
+        idx += 1;
+    }
+
+    if in_gemma_string {
+        let trimmed = text.trim_end();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 2 {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if split_gemma4_top_level_commas(inner).len() >= 2 {
+                return Some(trimmed.len());
+            }
         }
     }
     None
@@ -627,8 +655,8 @@ fn balanced_gemma4_brace_len(text: &str) -> Option<usize> {
 fn parse_gemma4_argument_object(text: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut args = serde_json::Map::new();
     let inner = text.trim().trim_start_matches('{').trim_end_matches('}');
-    for part in split_top_level_commas(inner) {
-        let Some((key, value)) = part.split_once(':') else {
+    for part in split_gemma4_top_level_commas(inner) {
+        let Some((key, value)) = split_gemma4_key_value(part) else {
             continue;
         };
         let key = key.trim().trim_matches(|ch| ch == '"' || ch == '\'');
@@ -640,13 +668,167 @@ fn parse_gemma4_argument_object(text: &str) -> serde_json::Map<String, serde_jso
     args
 }
 
+fn split_gemma4_top_level_commas(text: &str) -> Vec<&str> {
+    const STRING_DELIMITER: &[u8] = b"<|\"|>";
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut in_gemma_string = false;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if bytes[idx..].starts_with(STRING_DELIMITER) {
+            in_gemma_string = !in_gemma_string;
+            idx += STRING_DELIMITER.len();
+            continue;
+        }
+        if in_gemma_string {
+            idx += 1;
+            continue;
+        }
+        let byte = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if quote.is_some() && byte == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(current_quote) = quote {
+            if byte == current_quote {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(text[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let tail = text[start..].trim();
+    if in_gemma_string {
+        // Some Gemma 4 / peg-gemma4 generations close a long `<|"|>` string
+        // with a Markdown backtick before emitting the final small argument.
+        // Recover only that narrow, self-delimiting suffix; otherwise leave the
+        // malformed call untouched so it is rejected rather than misparsed.
+        for idx in (start..text.len()).rev() {
+            if bytes[idx] != b',' {
+                continue;
+            }
+            let prefix = text[start..idx].trim();
+            let suffix = text[idx + 1..].trim();
+            if !prefix.ends_with('`') || !is_self_contained_gemma4_suffix_argument(suffix) {
+                continue;
+            }
+            if !prefix.is_empty() {
+                parts.push(prefix);
+            }
+            if !suffix.is_empty() {
+                parts.push(suffix);
+            }
+            return parts;
+        }
+    }
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn is_self_contained_gemma4_suffix_argument(text: &str) -> bool {
+    let Some((key, value)) = split_gemma4_key_value(text) else {
+        return false;
+    };
+    let key = key.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return false;
+    }
+
+    let value = value.trim();
+    (value.len() >= 2 && value.starts_with('"') && value.ends_with('"'))
+        || (value.len() >= 2 && value.starts_with('\'') && value.ends_with('\''))
+        || (value.starts_with("<|\"|>") && value.ends_with("<|\"|>"))
+        || matches!(value, "true" | "false" | "null" | "None" | "none")
+        || value.parse::<f64>().is_ok()
+}
+
+fn split_gemma4_key_value(text: &str) -> Option<(&str, &str)> {
+    const STRING_DELIMITER: &[u8] = b"<|\"|>";
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut in_gemma_string = false;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if bytes[idx..].starts_with(STRING_DELIMITER) {
+            in_gemma_string = !in_gemma_string;
+            idx += STRING_DELIMITER.len();
+            continue;
+        }
+        if in_gemma_string {
+            idx += 1;
+            continue;
+        }
+        let byte = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if quote.is_some() && byte == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(current_quote) = quote {
+            if byte == current_quote {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            b':' if depth == 0 => return Some((&text[..idx], &text[idx + 1..])),
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
 fn parse_gemma4_argument_value(text: &str) -> serde_json::Value {
     let trimmed = text.trim().trim_end_matches(',');
-    if let Some(value) = trimmed
-        .strip_prefix("<|\"|>")
-        .and_then(|value| value.strip_suffix("<|\"|>"))
-    {
-        return serde_json::Value::String(value.to_string());
+    if let Some(value) = trimmed.strip_prefix("<|\"|>") {
+        if let Some(value) = value.strip_suffix("<|\"|>") {
+            return serde_json::Value::String(value.to_string());
+        }
+        if let Some(value) = value.trim_end().strip_suffix('`') {
+            return serde_json::Value::String(value.to_string());
+        }
     }
     parse_call_expression_value(trimmed)
 }
@@ -1267,6 +1449,51 @@ Done."#;
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "noop");
         assert_eq!(calls[0].arguments["status"], "success");
+        assert!(remaining.trim().is_empty(), "remaining={remaining:?}");
+    }
+
+    #[test]
+    fn gemma4_profile_preserves_multiline_code_inside_native_string_argument() {
+        let profile = ModelProfile::detect("gemma-4-26B-A4B-it-QAT-Q4_0.gguf");
+        let html = r#"<!DOCTYPE html>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>body { margin: 0; color: rgba(0,0,0,.8); }</style>
+<script>const config = {camera: {x: 15, y: 10}, title: "JHUT"};</script>"#;
+        // Real llama.cpp responses can finish on the closing object brace without
+        // emitting the optional tool-call close marker. The parser must still keep
+        // commas, colons, quotes, and braces inside Gemma's string delimiters intact.
+        let text = format!(
+            "<|channel>thought\n<channel|><|tool_call>call:append_file_chunk{{content:<|\"|>{html}<|\"|>,path:<|\"|>jhut.html<|\"|>}}"
+        );
+
+        let (calls, remaining) = extract_tool_calls_for_profile(&text, &profile);
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "append_file_chunk");
+        assert_eq!(calls[0].arguments.as_object().unwrap().len(), 2);
+        assert_eq!(calls[0].arguments["content"], html);
+        assert_eq!(calls[0].arguments["path"], "jhut.html");
+        assert!(remaining.trim().is_empty(), "remaining={remaining:?}");
+    }
+
+    #[test]
+    fn gemma4_profile_recovers_backtick_closed_code_before_final_path() {
+        let profile = ModelProfile::detect("gemma-4-26B-A4B-it-QAT-Q4_0.gguf");
+        let html = r#"<!DOCTYPE html>
+<style>body { margin: 0; color: rgba(0,0,0,.8); }</style>
+<script>const config = {camera: {x: 15, y: 10}, title: "JHUT"};</script>
+</html>"#;
+        let text = format!(
+            "<|tool_call>call:append_file_chunk{{content:<|\"|>{html}`, path: \"jhut-stability.html\"}}"
+        );
+
+        let (calls, remaining) = extract_tool_calls_for_profile(&text, &profile);
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "append_file_chunk");
+        assert_eq!(calls[0].arguments.as_object().unwrap().len(), 2);
+        assert_eq!(calls[0].arguments["content"], html);
+        assert_eq!(calls[0].arguments["path"], "jhut-stability.html");
         assert!(remaining.trim().is_empty(), "remaining={remaining:?}");
     }
 

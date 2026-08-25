@@ -1,9 +1,32 @@
 # Chaty UI Elements for InferenceBridge
 
-**Status:** implemented as an initial IB test pass; UI work only  
+**Status:** implemented; canonical Chaty UI scope and exclusions
 **Scope:** the best Chaty chat-interface ideas that fit InferenceBridge  
 **Source review:** [Chaty](https://github.com/Fangyuan025/Chaty) at commit [`23690f1`](https://github.com/Fangyuan025/Chaty/commit/23690f100a7d2653670901d7f218b7ec2033a735)  
-**Related IB plan:** `docs/19-chatgpt-ui-migration-plan.md`
+**Supersedes as an active UI plan:** `docs/19-chatgpt-ui-migration-plan.md`
+
+## Documentation reconciliation (2026-07-28)
+
+This document is the authority for what InferenceBridge adopted from Chaty and
+what remains intentionally excluded. The phase-by-phase delivery text below is
+preserved as implementation history; it is not a second open checklist.
+Remaining bugs and follow-up work belong in
+`docs/15-next-work-checklist.md` or a focused feature plan.
+
+The benchmark results viewport was subsequently hardened as an independent
+operational workspace: its wide table now has a visible two-axis scroller and
+sticky header while the Run Summary stays fixed. This is an InferenceBridge UI
+stability improvement, not an import of Chaty's backend, tools, or agent loop.
+The layout contract is covered by `tests/benchmarkLayout.test.mjs` and was
+live-checked at default and maximized desktop widths on 2026-07-28.
+
+Operational recheck on 2026-08-09: the visible desktop release was rebuilt and
+restarted, all 63 frontend tests passed, and a real HelixClaw project streamed
+through InferenceBridge using the saved Qwen3.6 profile. A request-compatibility
+bug involving per-completion `chat_template_kwargs` was fixed as IB-056 in the
+agent reliability tracker. This does not expand the Chaty scope: the adopted
+work remains UI-only, while InferenceBridge continues to own its existing model
+runtime and HelixClaw owns the agent/tool loop.
 
 ## Implementation snapshot (2026-07-17)
 
@@ -121,7 +144,7 @@ Before changing visible chat behaviour:
 - capture wide, medium and narrow screenshots of the current Chat, Models, Browse, Benchmark, Context, Logs and API pages;
 - record current text/image send, streaming, reasoning, stop, session switching and model switching behaviour;
 - add lightweight component fixtures for user, assistant, system, reasoning, image, long code, table, malformed Markdown and tool-call messages;
-- confirm the current UI migration in `docs/19-chatgpt-ui-migration-plan.md` remains the shell and styling authority;
+- record `docs/19-chatgpt-ui-migration-plan.md` as the original shell and styling baseline (now superseded by this implemented plan);
 - add UI-only flags for risky pieces: `rich_chat_rendering`, `tool_activity_cards`, `chat_canvas`.
 
 Exit gate:

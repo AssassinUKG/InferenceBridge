@@ -1,5 +1,12 @@
 # Benchmark Section Plan
 
+**Status:** active canonical benchmark tracker
+**Last reconciled:** 2026-07-28
+
+This document is the current benchmark scope and completion record. The older
+`docs/13-benchmark-improvements.md` brief is retained only as superseded history
+and must not be used as an implementation checklist.
+
 ## Goal
 
 Build a best-in-class Benchmark section for InferenceBridge that can compare one or many local models under repeatable test profiles, report performance and quality signals, and produce clear tuning advice for faster local inference.
@@ -11,7 +18,7 @@ Build a best-in-class Benchmark section for InferenceBridge that can compare one
 The first screen should be the usable benchmark workspace, not an explanation page:
 
 - [x] Left rail: model selection.
-- [ ] Saved benchmark presets.
+- [x] Saved benchmark presets.
 - [x] Main pane: test suite configuration and run controls.
 - [x] Right pane: live run status, current metrics, and advice.
 - [x] Bottom/results area: comparison table.
@@ -23,7 +30,7 @@ The Benchmark tab should support:
 
 - [x] Single model benchmark.
 - [x] Multi-model comparison.
-- [ ] Current loaded model only shortcut.
+- [x] Current loaded model only shortcut.
 - [x] Sequential auto-load of selected models.
 - [x] Compare sampling, context, and self-MTP launch candidates for the same model without creating profiles.
 
@@ -232,6 +239,16 @@ Interactions:
 - Export CSV.
 - Copy summary.
 
+Implemented results-layout safeguards:
+
+- [x] Keep the wide comparison table inside a bounded two-axis scroller.
+- [x] Keep a visible horizontal scrollbar available without moving the Run Summary.
+- [x] Use a stable minimum table width so later columns remain reachable rather than compressed.
+- [x] Keep the results header visible while scrolling vertically.
+- [x] Give the results viewport an accessible label and keyboard focus target.
+- [x] Cover the scroll-container, table-width, summary-layout, and scrollbar contract in
+  `tests/benchmarkLayout.test.mjs`.
+
 ## Live Run UI
 
 During a run, show:
@@ -359,7 +376,7 @@ Persist results under app support storage so history survives restarts.
 - [x] Seed a default model after model scan populates.
 - [x] Add first-pass per-model composite ranking in run summary.
 - [x] TTFT result field reserved in backend.
-- [ ] True streaming TTFT measurement.
+- [x] True streaming TTFT measurement.
 - [ ] Backend event stream for benchmark progress.
 - [x] Persist benchmark history across restarts.
 - [x] Delete individual current results and saved runs.
@@ -403,3 +420,16 @@ Persist results under app support storage so history survives restarts.
 - [x] Advice is specific to measured bottlenecks.
 - [x] Results are exportable.
 - [x] Benchmark runs are cancellable during active generation.
+- [x] Every results column remains reachable through a visible horizontal scrollbar at
+  normal and maximized desktop widths.
+- [x] The Run Summary remains visible while the results table scrolls independently.
+
+## Latest Verification
+
+The 2026-07-28 benchmark-layout pass completed:
+
+- the 55-test frontend regression suite, including `tests/benchmarkLayout.test.mjs`;
+- the Vite production build and Windows release rebuild;
+- a live desktop check at the default 1200 px window and at maximized width;
+- live horizontal table scrolling with the Run Summary remaining fixed;
+- release restart with the API and the previously selected 32K self-MTP model restored.

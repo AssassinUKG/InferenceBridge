@@ -22,6 +22,8 @@ pub struct HubQuant {
     pub size_gb: f32,
     pub url: String,
     pub filename: String,
+    pub source_revision: Option<String>,
+    pub file_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,8 @@ struct HfSibling {
 struct HfLfs {
     #[serde(default, deserialize_with = "deserialize_optional_u64")]
     size: Option<u64>,
+    #[serde(default, alias = "sha256")]
+    oid: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -81,6 +85,7 @@ struct HfGgufMetadata {
 #[derive(Debug)]
 struct HfApiModel {
     model_id: String,
+    sha: Option<String>,
     author: Option<String>,
     downloads: u64,
     likes: u64,
@@ -111,6 +116,7 @@ impl<'de> serde::Deserialize<'de> for HfApiModel {
 
         Ok(Self {
             model_id,
+            sha: value_string(object.get("sha")),
             author: value_string(object.get("author")),
             downloads: value_u64(object.get("downloads")).unwrap_or(0),
             likes: value_u64(object.get("likes")).unwrap_or(0),
@@ -246,6 +252,14 @@ fn file_size_gb(file: &HfSibling) -> f32 {
         .unwrap_or(0.0)
 }
 
+fn file_oid(file: &HfSibling) -> Option<String> {
+    file.lfs
+        .as_ref()
+        .and_then(|lfs| lfs.oid.as_deref())
+        .map(|oid| oid.trim().trim_start_matches("sha256:").to_string())
+        .filter(|oid| !oid.is_empty())
+}
+
 fn tag_value(tags: &[String], prefix: &str) -> Option<String> {
     tags.iter()
         .find_map(|tag| tag.strip_prefix(prefix).map(str::to_string))
@@ -330,6 +344,7 @@ fn hf_api_to_hub(m: HfApiModel, authenticated: bool, readme: Option<String>) -> 
         return None;
     }
 
+    let source_revision = m.sha.clone().filter(|sha| !sha.trim().is_empty());
     let mut quants: Vec<HubQuant> = gguf_files
         .iter()
         .map(|s| HubQuant {
@@ -337,10 +352,14 @@ fn hf_api_to_hub(m: HfApiModel, authenticated: bool, readme: Option<String>) -> 
             size_bytes: file_size_bytes(s),
             size_gb: file_size_gb(s),
             url: format!(
-                "https://huggingface.co/{}/resolve/main/{}",
-                m.model_id, s.rfilename
+                "https://huggingface.co/{}/resolve/{}/{}",
+                m.model_id,
+                source_revision.as_deref().unwrap_or("main"),
+                s.rfilename
             ),
             filename: s.rfilename.clone(),
+            source_revision: source_revision.clone(),
+            file_oid: file_oid(s),
         })
         .collect();
     quants.sort_by(|left, right| {
@@ -629,16 +648,19 @@ async fn lookup_hf_metadata(
                 continue;
             }
 
-            let has_exact_sibling = model.siblings.iter().any(|sibling| {
+            let exact_sibling = model.siblings.iter().find(|sibling| {
                 let sibling_name = sibling.rfilename.to_lowercase();
                 sibling_name == target || basename_lower(&sibling_name) == target
             });
 
-            if has_exact_sibling {
+            if exact_sibling.is_some() {
                 let template_path = find_repo_chat_template_path(&model);
                 return Ok(Some(HfModelMetadata {
                     repo_id: Some(model.model_id.clone()),
                     file: Some(filename.to_string()),
+                    source_revision: None,
+                    file_oid: None,
+                    file_size: None,
                     has_repo_template: template_path.is_some(),
                     template_path,
                     supports_vision: Some(hf_supports_vision(&model)),
@@ -723,6 +745,12 @@ pub struct DownloadProgress {
     pub partial_path: Option<String>,
     pub supports_vision: Option<bool>,
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub source_revision: Option<String>,
+    #[serde(default)]
+    pub file_oid: Option<String>,
+    #[serde(default)]
+    pub replace_existing: bool,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: f32,
@@ -769,6 +797,32 @@ pub struct HubAccessStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HubModelUpdateFile {
+    pub kind: String,
+    pub filename: String,
+    pub url: String,
+    pub size_bytes: Option<u64>,
+    pub file_oid: Option<String>,
+    pub local_path: Option<String>,
+    pub update_available: bool,
+    pub missing: bool,
+    pub verified_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HubModelUpdateStatus {
+    pub model_name: String,
+    pub repo_id: String,
+    pub remote_revision: String,
+    pub installed_revision: Option<String>,
+    pub update_available: bool,
+    pub total_download_bytes: u64,
+    pub verification_performed: bool,
+    pub reason: String,
+    pub files: Vec<HubModelUpdateFile>,
+}
+
 // Tauri commands for browsing, downloading, and deleting models.
 
 fn sanitize_download_subpath(filename: &str) -> Result<PathBuf, String> {
@@ -803,6 +857,219 @@ fn partial_path_for(dest_path: &Path) -> PathBuf {
     let mut partial = dest_path.as_os_str().to_os_string();
     partial.push(".part");
     PathBuf::from(partial)
+}
+
+fn previous_model_path_for(dest_path: &Path) -> PathBuf {
+    let mut previous = dest_path.as_os_str().to_os_string();
+    previous.push(".ib-previous");
+    PathBuf::from(previous)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|error| {
+        format!(
+            "Failed to open {} for verification: {error}",
+            path.display()
+        )
+    })?;
+    let mut reader = std::io::BufReader::with_capacity(8 * 1024 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 8 * 1024 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("Failed to verify {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn is_mmproj_filename(filename: &str) -> bool {
+    let lower = basename_lower(filename);
+    lower.ends_with(".gguf")
+        && (lower.starts_with("mmproj")
+            || lower.contains("-mmproj")
+            || lower.contains("_mmproj")
+            || lower.contains(".mmproj"))
+}
+
+fn remote_file_url(repo_id: &str, revision: &str, filename: &str) -> Result<String, String> {
+    let mut url = reqwest::Url::parse("https://huggingface.co/")
+        .map_err(|error| format!("Failed to build Hugging Face file URL: {error}"))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| "Hugging Face file URL cannot contain path segments".to_string())?;
+        segments.pop_if_empty();
+        for segment in repo_id.trim().split('/') {
+            segments.push(segment);
+        }
+        segments.push("resolve");
+        segments.push(revision);
+        for segment in filename.trim().trim_start_matches('/').split('/') {
+            segments.push(segment);
+        }
+    }
+    Ok(url.to_string())
+}
+
+fn choose_remote_projector<'a>(
+    siblings: &'a [HfSibling],
+    installed: Option<&Path>,
+) -> Option<&'a HfSibling> {
+    let candidates = siblings
+        .iter()
+        .filter(|sibling| is_mmproj_filename(&sibling.rfilename))
+        .collect::<Vec<_>>();
+    if let Some(installed_name) = installed
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    {
+        if let Some(exact) = candidates
+            .iter()
+            .find(|candidate| basename_lower(&candidate.rfilename) == installed_name)
+        {
+            return Some(*exact);
+        }
+    }
+    candidates.iter().copied().min_by_key(|candidate| {
+        let name = basename_lower(&candidate.rfilename);
+        let preference = if name.contains("f16") && !name.contains("bf16") {
+            0
+        } else if name.contains("bf16") {
+            1
+        } else if name.contains("f32") {
+            3
+        } else {
+            2
+        };
+        (preference, candidate.rfilename.matches('/').count(), name)
+    })
+}
+
+async fn hash_matches_remote(
+    path: &Path,
+    remote_oid: Option<&str>,
+) -> Result<Option<bool>, String> {
+    let Some(remote_oid) = remote_oid
+        .map(str::trim)
+        .map(|oid| oid.trim_start_matches("sha256:"))
+        .filter(|oid| !oid.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let local_path = path.to_path_buf();
+    let local_oid = tokio::task::spawn_blocking(move || sha256_file(&local_path))
+        .await
+        .map_err(|error| format!("Model verifier failed: {error}"))??;
+    Ok(Some(local_oid.eq_ignore_ascii_case(&remote_oid)))
+}
+
+fn finalize_model_download(
+    partial_path: &Path,
+    dest_path: &Path,
+    replace_existing: bool,
+) -> Result<(), String> {
+    if !dest_path.exists() {
+        return std::fs::rename(partial_path, dest_path)
+            .map_err(|error| format!("Cannot finalize {}: {error}", dest_path.display()));
+    }
+    if !replace_existing {
+        return Err(format!(
+            "{} already exists. Use the explicit model update action to replace it safely.",
+            dest_path.display()
+        ));
+    }
+
+    let previous_path = previous_model_path_for(dest_path);
+    let retired_previous = previous_path
+        .parent()
+        .map(|parent| parent.join(format!(".ib-retired-{}", uuid::Uuid::new_v4().simple())))
+        .ok_or_else(|| format!("{} has no parent directory", previous_path.display()))?;
+    let had_previous = previous_path.exists();
+    if had_previous {
+        std::fs::rename(&previous_path, &retired_previous).map_err(|error| {
+            format!(
+                "Cannot stage the previous rollback copy {}: {error}",
+                previous_path.display()
+            )
+        })?;
+    }
+    std::fs::rename(dest_path, &previous_path).map_err(|error| {
+        if had_previous {
+            let _ = std::fs::rename(&retired_previous, &previous_path);
+        }
+        format!(
+            "Cannot stage the installed model {} for replacement: {error}. Unload the model and retry.",
+            dest_path.display()
+        )
+    })?;
+    if let Err(error) = std::fs::rename(partial_path, dest_path) {
+        let restore_error = std::fs::rename(&previous_path, dest_path).err();
+        if had_previous {
+            let _ = std::fs::rename(&retired_previous, &previous_path);
+        }
+        return Err(format!(
+            "Cannot activate downloaded model {}: {error}{}",
+            dest_path.display(),
+            restore_error
+                .map(|restore| format!("; rollback also failed: {restore}"))
+                .unwrap_or_default()
+        ));
+    }
+    if had_previous {
+        let _ = std::fs::remove_file(&retired_previous);
+    }
+    Ok(())
+}
+
+fn restore_previous_download(dest_path: &Path, remove_if_no_previous: bool) -> Result<(), String> {
+    let previous_path = previous_model_path_for(dest_path);
+    if previous_path.exists() {
+        if dest_path.exists() {
+            std::fs::remove_file(dest_path).map_err(|error| {
+                format!(
+                    "Failed to remove unsuccessful update {}: {error}",
+                    dest_path.display()
+                )
+            })?;
+        }
+        std::fs::rename(&previous_path, dest_path).map_err(|error| {
+            format!(
+                "Failed to restore previous model file {}: {error}",
+                dest_path.display()
+            )
+        })?;
+    } else if remove_if_no_previous && dest_path.exists() {
+        std::fs::remove_file(dest_path).map_err(|error| {
+            format!(
+                "Failed to remove newly added companion {}: {error}",
+                dest_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn restore_download_bundle(items: Vec<(PathBuf, bool)>) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for (path, remove_if_no_previous) in items.into_iter().rev() {
+        if let Err(error) = restore_previous_download(&path, remove_if_no_previous) {
+            errors.push(error);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn download_manifest_path() -> PathBuf {
@@ -1600,6 +1867,265 @@ pub async fn get_hub_access_status(
     })
 }
 
+async fn build_model_update_status(
+    state: &SharedState,
+    model_name: &str,
+) -> Result<HubModelUpdateStatus, String> {
+    let (model_path, metadata, supports_vision, configured_draft, hf_api_key) = {
+        let s = state.read().await;
+        let model = s
+            .model_registry
+            .list()
+            .iter()
+            .find(|model| model.filename.eq_ignore_ascii_case(model_name.trim()))
+            .ok_or_else(|| format!("Model not found: {model_name}"))?;
+        let metadata = model
+            .hf_metadata
+            .clone()
+            .ok_or_else(|| format!("{} is not linked to Hugging Face", model.filename))?;
+        (
+            model.path.clone(),
+            metadata,
+            model.profile.supports_vision,
+            s.last_launch_preview
+                .as_ref()
+                .filter(|preview| {
+                    Path::new(&preview.model_path)
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&model.filename))
+                })
+                .map(|preview| preview.draft_model_path.trim())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let path = s.config.process.draft_model_path.trim();
+                    (!path.is_empty()).then(|| PathBuf::from(path))
+                }),
+            s.config.hub.hf_api_key.clone(),
+        )
+    };
+    let repo_id = metadata
+        .repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{model_name} has no Hugging Face repository link"))?
+        .to_string();
+    let installed_file = metadata
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(model_name)
+        })
+        .to_string();
+
+    let remote = fetch_hf_model_details(&repo_id, hf_api_key.as_deref()).await?;
+    let remote_revision = remote
+        .sha
+        .clone()
+        .filter(|revision| !revision.trim().is_empty())
+        .ok_or_else(|| format!("Hugging Face returned no revision for {repo_id}"))?;
+    let remote_weight = remote
+        .siblings
+        .iter()
+        .find(|sibling| {
+            sibling.rfilename.eq_ignore_ascii_case(&installed_file)
+                || basename_lower(&sibling.rfilename) == basename_lower(&installed_file)
+        })
+        .ok_or_else(|| {
+            format!(
+                "{} is no longer published by {}. Choose a replacement quant in the model browser.",
+                installed_file, repo_id
+            )
+        })?;
+
+    let remote_weight_oid = file_oid(remote_weight);
+    let local_size = std::fs::metadata(&model_path)
+        .map_err(|error| format!("Failed to inspect {}: {error}", model_path.display()))?
+        .len();
+    let mut verification_performed = false;
+    let weight_current = if let (Some(installed_oid), Some(remote_oid)) =
+        (metadata.file_oid.as_deref(), remote_weight_oid.as_deref())
+    {
+        installed_oid
+            .trim()
+            .trim_start_matches("sha256:")
+            .eq_ignore_ascii_case(remote_oid)
+    } else if remote_weight_oid.is_some() {
+        verification_performed = true;
+        hash_matches_remote(&model_path, remote_weight_oid.as_deref())
+            .await?
+            .unwrap_or(false)
+    } else if let Some(remote_size) = file_size_bytes(remote_weight) {
+        local_size == remote_size
+            && metadata.source_revision.as_deref() == Some(remote_revision.as_str())
+    } else {
+        metadata.source_revision.as_deref() == Some(remote_revision.as_str())
+    };
+
+    let mut files = vec![HubModelUpdateFile {
+        kind: "weight".to_string(),
+        filename: remote_weight.rfilename.clone(),
+        url: remote_file_url(&repo_id, &remote_revision, &remote_weight.rfilename)?,
+        size_bytes: file_size_bytes(remote_weight),
+        file_oid: remote_weight_oid,
+        local_path: Some(model_path.display().to_string()),
+        update_available: !weight_current,
+        missing: false,
+        verified_current: weight_current,
+    }];
+
+    let installed_projector = crate::engine::process::find_mmproj_for_model(&model_path);
+    if supports_vision || installed_projector.is_some() {
+        if let Some(remote_projector) =
+            choose_remote_projector(&remote.siblings, installed_projector.as_deref())
+        {
+            let remote_oid = file_oid(remote_projector);
+            let exact_installed_name = installed_projector
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .is_some_and(|name| name == basename_lower(&remote_projector.rfilename));
+            let projector_current = if let Some(installed) = installed_projector.as_deref() {
+                if exact_installed_name && remote_oid.is_some() {
+                    verification_performed = true;
+                    hash_matches_remote(installed, remote_oid.as_deref())
+                        .await?
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            files.push(HubModelUpdateFile {
+                kind: "projector".to_string(),
+                filename: remote_projector.rfilename.clone(),
+                url: remote_file_url(&repo_id, &remote_revision, &remote_projector.rfilename)?,
+                size_bytes: file_size_bytes(remote_projector),
+                file_oid: remote_oid,
+                local_path: installed_projector
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                update_available: !projector_current,
+                missing: installed_projector.is_none(),
+                verified_current: projector_current,
+            });
+        }
+    }
+    if let Some(installed_draft) = configured_draft.filter(|path| path.exists()) {
+        let installed_name = installed_draft
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase());
+        if let Some(remote_draft) = remote.siblings.iter().find(|sibling| {
+            installed_name
+                .as_deref()
+                .is_some_and(|name| basename_lower(&sibling.rfilename) == name)
+                && sibling.rfilename.to_ascii_lowercase().ends_with(".gguf")
+        }) {
+            let remote_oid = file_oid(remote_draft);
+            let draft_current = if remote_oid.is_some() {
+                verification_performed = true;
+                hash_matches_remote(&installed_draft, remote_oid.as_deref())
+                    .await?
+                    .unwrap_or(false)
+            } else {
+                std::fs::metadata(&installed_draft)
+                    .ok()
+                    .zip(file_size_bytes(remote_draft))
+                    .is_some_and(|(local, remote_size)| {
+                        local.len() == remote_size
+                            && metadata.source_revision.as_deref() == Some(remote_revision.as_str())
+                    })
+            };
+            files.push(HubModelUpdateFile {
+                kind: "draft".to_string(),
+                filename: remote_draft.rfilename.clone(),
+                url: remote_file_url(&repo_id, &remote_revision, &remote_draft.rfilename)?,
+                size_bytes: file_size_bytes(remote_draft),
+                file_oid: remote_oid,
+                local_path: Some(installed_draft.display().to_string()),
+                update_available: !draft_current,
+                missing: false,
+                verified_current: draft_current,
+            });
+        }
+    }
+
+    let update_available = files.iter().any(|file| file.update_available);
+    let total_download_bytes = files
+        .iter()
+        .filter(|file| file.update_available)
+        .filter_map(|file| file.size_bytes)
+        .sum();
+    let changed_kinds = files
+        .iter()
+        .filter(|file| file.update_available)
+        .map(|file| file.kind.as_str())
+        .collect::<Vec<_>>();
+    let reason = if changed_kinds.is_empty() {
+        "Installed model bundle matches the latest published files.".to_string()
+    } else {
+        format!(
+            "Update requires {}. Nothing will be downloaded until you confirm.",
+            changed_kinds.join(" + ")
+        )
+    };
+    let installed_revision = metadata.source_revision.clone();
+    if weight_current
+        && (metadata.source_revision.as_deref() != Some(remote_revision.as_str())
+            || metadata.file_oid.as_deref() != files[0].file_oid.as_deref()
+            || metadata.file_size != files[0].size_bytes)
+    {
+        let mut verified_metadata = metadata.clone();
+        verified_metadata.source_revision = Some(remote_revision.clone());
+        verified_metadata.file_oid = files[0].file_oid.clone();
+        verified_metadata.file_size = files[0].size_bytes;
+        let local_filename = model_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(model_name);
+        crate::models::overrides::set_model_hf_metadata_override(
+            local_filename,
+            verified_metadata,
+        )?;
+        let scan_dirs = {
+            let s = state.read().await;
+            s.config.models.scan_dirs.clone()
+        };
+        let rescanned =
+            tokio::task::spawn_blocking(move || crate::models::scanner::scan_all(&scan_dirs))
+                .await
+                .map_err(|error| format!("Model metadata refresh failed: {error}"))?;
+        state.write().await.model_registry.update(rescanned);
+    }
+
+    Ok(HubModelUpdateStatus {
+        model_name: model_name.to_string(),
+        repo_id,
+        remote_revision,
+        installed_revision,
+        update_available,
+        total_download_bytes,
+        verification_performed,
+        reason,
+        files,
+    })
+}
+
+#[tauri::command]
+pub async fn check_hub_model_update(
+    state: tauri::State<'_, SharedState>,
+    model_name: String,
+) -> Result<HubModelUpdateStatus, String> {
+    build_model_update_status(state.inner(), &model_name).await
+}
+
 #[tauri::command]
 pub async fn sync_local_model_metadata(
     state: tauri::State<'_, SharedState>,
@@ -1670,6 +2196,8 @@ pub async fn download_hub_model(
     filename: String,
     supports_vision: Option<bool>,
     repo_id: Option<String>,
+    source_revision: Option<String>,
+    file_oid: Option<String>,
 ) -> Result<String, String> {
     download_hub_model_inner(
         app,
@@ -1678,9 +2206,132 @@ pub async fn download_hub_model(
         filename,
         supports_vision,
         repo_id,
+        source_revision,
+        file_oid,
+        None,
+        false,
         false,
     )
     .await
+}
+
+#[tauri::command]
+pub async fn update_hub_model_bundle(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SharedState>,
+    model_name: String,
+) -> Result<String, String> {
+    let status = build_model_update_status(state.inner(), &model_name).await?;
+    if !status.update_available {
+        return Ok("Model bundle is already current.".to_string());
+    }
+    let (model_path, supports_vision, loaded) = {
+        let s = state.read().await;
+        let model = s
+            .model_registry
+            .list()
+            .iter()
+            .find(|model| model.filename.eq_ignore_ascii_case(model_name.trim()))
+            .ok_or_else(|| format!("Model not found: {model_name}"))?;
+        (
+            model.path.clone(),
+            model.profile.supports_vision,
+            s.loaded_model
+                .as_deref()
+                .is_some_and(|loaded| loaded.eq_ignore_ascii_case(&model.filename)),
+        )
+    };
+    if loaded {
+        return Err(format!(
+            "Unload {model_name} before replacing its model files. The current model stays active and unchanged."
+        ));
+    }
+
+    let companion_updates = status
+        .files
+        .iter()
+        .filter(|file| file.kind != "weight" && file.update_available)
+        .cloned()
+        .collect::<Vec<_>>();
+    let weight_update = status
+        .files
+        .iter()
+        .find(|file| file.kind == "weight" && file.update_available)
+        .cloned();
+    let mut activated_companions = Vec::<(PathBuf, bool)>::new();
+
+    for companion in companion_updates {
+        let companion_target = companion
+            .local_path
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| {
+                model_path.parent().map(|parent| {
+                    parent.join(
+                        Path::new(&companion.filename)
+                            .file_name()
+                            .unwrap_or_else(|| std::ffi::OsStr::new("mmproj-model-f16.gguf")),
+                    )
+                })
+            })
+            .ok_or_else(|| "Cannot choose a destination for a model companion".to_string())?;
+        let was_missing = !companion_target.exists();
+        if let Err(error) = download_hub_model_inner(
+            app.clone(),
+            state.inner().clone(),
+            companion.url,
+            companion.filename,
+            Some(companion.kind == "projector"),
+            Some(status.repo_id.clone()),
+            Some(status.remote_revision.clone()),
+            companion.file_oid,
+            Some(companion_target.clone()),
+            !was_missing,
+            false,
+        )
+        .await
+        {
+            if let Err(rollback_error) = restore_download_bundle(activated_companions) {
+                return Err(format!(
+                    "{error}; companion rollback also failed: {rollback_error}"
+                ));
+            }
+            return Err(error);
+        }
+        activated_companions.push((companion_target, was_missing));
+    }
+
+    if let Some(weight) = weight_update {
+        if let Err(error) = download_hub_model_inner(
+            app,
+            state.inner().clone(),
+            weight.url,
+            weight.filename,
+            Some(supports_vision),
+            Some(status.repo_id.clone()),
+            Some(status.remote_revision.clone()),
+            weight.file_oid,
+            Some(model_path),
+            true,
+            false,
+        )
+        .await
+        {
+            if let Err(rollback_error) = restore_download_bundle(activated_companions) {
+                return Err(format!(
+                    "{error}; companion rollback also failed: {rollback_error}"
+                ));
+            }
+            return Err(error);
+        }
+    }
+
+    Ok(format!(
+        "Updated {} from {} at revision {}. Previous replaced files remain beside the model with the .ib-previous suffix.",
+        model_name,
+        status.repo_id,
+        status.remote_revision.chars().take(8).collect::<String>()
+    ))
 }
 
 async fn download_hub_model_inner(
@@ -1690,6 +2341,10 @@ async fn download_hub_model_inner(
     filename: String,
     supports_vision: Option<bool>,
     repo_id: Option<String>,
+    source_revision: Option<String>,
+    file_oid: Option<String>,
+    target_path: Option<PathBuf>,
+    replace_existing: bool,
     startup_resume: bool,
 ) -> Result<String, String> {
     if !trusted_hugging_face_download_url(&url) {
@@ -1729,16 +2384,13 @@ async fn download_hub_model_inner(
         .as_ref()
         .and_then(|progress| validated_persisted_destination(progress, &scan_dirs))
         .map(|(dest, _)| dest)
+        .or(target_path)
         .unwrap_or_else(|| scan_dirs[0].join(&relative_path));
     let partial_path = partial_path_for(&dest_path);
     let destination_key = download_destination_key(&dest_path);
     let owning_scan_dir = scan_dirs
         .iter()
-        .find(|scan_dir| {
-            let candidate = scan_dir.join(&relative_path);
-            download_destination_key(&candidate) == destination_key
-                && path_parent_is_within_scan_dir(&candidate, scan_dir)
-        })
+        .find(|scan_dir| path_parent_is_within_scan_dir(&dest_path, scan_dir))
         .ok_or_else(|| {
             "Refusing to download through a path outside configured model directories.".to_string()
         })?;
@@ -1770,6 +2422,9 @@ async fn download_hub_model_inner(
         partial_path: Some(partial_path_string.clone()),
         supports_vision,
         repo_id: repo_id.clone(),
+        source_revision: source_revision.clone(),
+        file_oid: file_oid.clone(),
+        replace_existing,
         downloaded_bytes: resume_from,
         total_bytes: prior_total,
         percent: progress_percent(resume_from, prior_total),
@@ -2036,6 +2691,9 @@ async fn download_hub_model_inner(
                             partial_path: Some(partial_path_string.clone()),
                             supports_vision,
                             repo_id: repo_id.clone(),
+                            source_revision: source_revision.clone(),
+                            file_oid: file_oid.clone(),
+                            replace_existing,
                             downloaded_bytes: downloaded,
                             total_bytes,
                             percent: progress_percent(downloaded, total_bytes),
@@ -2083,6 +2741,9 @@ async fn download_hub_model_inner(
                         partial_path: Some(partial_path_string.clone()),
                         supports_vision,
                         repo_id: repo_id.clone(),
+                        source_revision: source_revision.clone(),
+                        file_oid: file_oid.clone(),
+                        replace_existing,
                         downloaded_bytes: downloaded,
                         total_bytes,
                         percent: progress_percent(downloaded, total_bytes),
@@ -2129,6 +2790,9 @@ async fn download_hub_model_inner(
                                 partial_path: Some(partial_path_string.clone()),
                                 supports_vision,
                                 repo_id: repo_id.clone(),
+                                source_revision: source_revision.clone(),
+                                file_oid: file_oid.clone(),
+                                replace_existing,
                                 downloaded_bytes: downloaded,
                                 total_bytes,
                                 percent: progress_percent(downloaded, total_bytes),
@@ -2160,6 +2824,9 @@ async fn download_hub_model_inner(
                     partial_path: paused.then(|| partial_path_string.clone()),
                     supports_vision,
                     repo_id: repo_id.clone(),
+                    source_revision: source_revision.clone(),
+                    file_oid: file_oid.clone(),
+                    replace_existing,
                     downloaded_bytes: if paused { downloaded } else { 0 },
                     total_bytes,
                     percent: if paused {
@@ -2202,31 +2869,80 @@ async fn download_hub_model_inner(
             }));
         }
 
-        tokio::fs::rename(&partial_path, &dest_path)
-            .await
-            .map_err(|e| format!("Cannot finalize {}: {e}", dest_path.display()))?;
-
-        if let Some(model_filename) = relative_path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(str::to_string)
+        if let Some(expected_oid) = file_oid
+            .as_deref()
+            .map(str::trim)
+            .map(|oid| oid.trim_start_matches("sha256:"))
+            .filter(|oid| !oid.is_empty())
         {
-            let metadata = HfModelMetadata {
-                repo_id: repo_id.clone(),
-                file: Some(filename.clone()),
-                template_path: None,
-                has_repo_template: false,
-                supports_vision,
-            };
-            if let Err(error) =
-                crate::models::overrides::set_model_hf_metadata_override(&model_filename, metadata)
+            let verify_path = partial_path.clone();
+            let actual_oid = tokio::task::spawn_blocking(move || sha256_file(&verify_path))
+                .await
+                .map_err(|error| format!("Model verifier failed: {error}"))??;
+            if !actual_oid.eq_ignore_ascii_case(expected_oid) {
+                return Err(format!(
+                    "Downloaded model failed SHA-256 verification (expected {expected_oid}, got {actual_oid})"
+                ));
+            }
+        }
+
+        let final_partial = partial_path.clone();
+        let final_dest = dest_path.clone();
+        tokio::task::spawn_blocking(move || {
+            finalize_model_download(&final_partial, &final_dest, replace_existing)
+        })
+        .await
+        .map_err(|error| format!("Model finalizer failed: {error}"))??;
+
+        if !is_mmproj_filename(&filename) {
+            if let Some(model_filename) = relative_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_string)
             {
-                tracing::warn!(
-                    model = %model_filename,
-                    repo = ?repo_id,
-                    error = %error,
-                    "Failed to persist Hugging Face metadata override"
-                );
+                let existing_metadata =
+                    crate::models::overrides::effective_hf_metadata(&model_filename);
+                let same_source = existing_metadata.as_ref().is_some_and(|existing| {
+                    existing.repo_id == repo_id && existing.file.as_deref() == Some(filename.as_str())
+                });
+                let metadata = HfModelMetadata {
+                    repo_id: repo_id.clone(),
+                    file: Some(filename.clone()),
+                    source_revision: source_revision.clone(),
+                    file_oid: file_oid.clone(),
+                    file_size: Some(downloaded),
+                    template_path: same_source
+                        .then(|| {
+                            existing_metadata
+                                .as_ref()
+                                .and_then(|existing| existing.template_path.clone())
+                        })
+                        .flatten(),
+                    has_repo_template: same_source
+                        && existing_metadata
+                            .as_ref()
+                            .is_some_and(|existing| existing.has_repo_template),
+                    supports_vision: supports_vision.or_else(|| {
+                        same_source
+                            .then(|| {
+                                existing_metadata
+                                    .as_ref()
+                                    .and_then(|existing| existing.supports_vision)
+                            })
+                            .flatten()
+                    }),
+                };
+                if let Err(error) = crate::models::overrides::set_model_hf_metadata_override(
+                    &model_filename,
+                    metadata,
+                ) {
+                    tracing::warn!(
+                        model = %model_filename,
+                        repo = ?repo_id,
+                        error = %error,
+                        "Failed to persist Hugging Face metadata override"
+                    );
+                }
             }
         }
 
@@ -2251,6 +2967,9 @@ async fn download_hub_model_inner(
                 partial_path: None,
                 supports_vision,
                 repo_id: repo_id.clone(),
+                source_revision: source_revision.clone(),
+                file_oid: file_oid.clone(),
+                replace_existing,
                 downloaded_bytes: downloaded,
                 total_bytes,
                 percent: 1.0,
@@ -2294,6 +3013,9 @@ async fn download_hub_model_inner(
                     partial_path: Some(partial_path_string),
                     supports_vision,
                     repo_id,
+                    source_revision,
+                    file_oid,
+                    replace_existing,
                     downloaded_bytes,
                     total_bytes,
                     percent: progress_percent(downloaded_bytes, total_bytes),
@@ -2346,6 +3068,10 @@ pub(crate) fn resume_interrupted_downloads(app: tauri::AppHandle, state: SharedS
                     job.filename,
                     job.supports_vision,
                     job.repo_id,
+                    job.source_revision,
+                    job.file_oid,
+                    None,
+                    job.replace_existing,
                     true,
                 )
                 .await
@@ -2436,9 +3162,10 @@ mod tests {
     use super::{
         build_hf_sync_queries, find_repo_chat_template_path, format_parameter_count, hf_api_to_hub,
         hf_supports_vision, is_hf_downloadable, load_persisted_downloads_at, manifest_sibling,
-        parse_content_range, partial_path_for, path_is_inside_any_dir, retain_download_after_clear,
-        sanitize_download_subpath, write_download_manifest_atomic_at, DownloadManifest,
-        DownloadProgress, HfApiModel, HfSibling, ParsedContentRange, DOWNLOAD_MANIFEST_VERSION,
+        parse_content_range, partial_path_for, path_is_inside_any_dir, previous_model_path_for,
+        retain_download_after_clear, sanitize_download_subpath, write_download_manifest_atomic_at,
+        DownloadManifest, DownloadProgress, HfApiModel, HfSibling, ParsedContentRange,
+        DOWNLOAD_MANIFEST_VERSION,
     };
     use std::path::{Path, PathBuf};
 
@@ -2457,6 +3184,9 @@ mod tests {
             partial_path: Some(partial_path_for(dest).to_string_lossy().to_string()),
             supports_vision: Some(false),
             repo_id: Some("owner/repo".to_string()),
+            source_revision: None,
+            file_oid: None,
+            replace_existing: false,
             downloaded_bytes: 0,
             total_bytes: 1_000,
             percent: 0.0,
@@ -2479,6 +3209,38 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn explicit_model_update_keeps_a_rollback_copy() {
+        let root = temp_dir("model-update-swap");
+        let dest = root.join("model.gguf");
+        let partial = partial_path_for(&dest);
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&partial, b"new").unwrap();
+
+        super::finalize_model_download(&partial, &dest, true).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(previous_model_path_for(&dest)).unwrap(),
+            b"old"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn normal_download_refuses_to_replace_an_installed_model() {
+        let root = temp_dir("model-download-no-replace");
+        let dest = root.join("model.gguf");
+        let partial = partial_path_for(&dest);
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&partial, b"new").unwrap();
+
+        assert!(super::finalize_model_download(&partial, &dest, false).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2708,6 +3470,7 @@ mod tests {
         let api_model: HfApiModel = serde_json::from_value(serde_json::json!({
             "id": "huihui-ai/Huihui-Qwen3.6-27B-abliterated-MTP-GGUF",
             "modelId": "huihui-ai/Huihui-Qwen3.6-27B-abliterated-MTP-GGUF",
+            "sha": "0123456789abcdef0123456789abcdef01234567",
             "author": "huihui-ai",
             "createdAt": "2026-05-19T05:52:43.000Z",
             "lastModified": "2026-05-19T06:04:10.000Z",
@@ -2745,7 +3508,11 @@ mod tests {
             "siblings": [
                 {
                     "rfilename": "Huihui-Qwen3.6-27B-abliterated-Q4_K_M.gguf",
-                    "size": 17740000000_u64
+                    "size": 17740000000_u64,
+                    "lfs": {
+                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "size": 17740000000_u64
+                    }
                 },
                 {
                     "rfilename": "mmproj-model-f16.gguf",
@@ -2767,6 +3534,17 @@ mod tests {
         assert_eq!(hub.params, "27.3B");
         assert!(hub.supports_vision);
         assert_eq!(hub.quants.len(), 1, "mmproj files are not model quants");
+        assert_eq!(
+            hub.quants[0].source_revision.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(
+            hub.quants[0].file_oid.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(hub.quants[0]
+            .url
+            .contains("/resolve/0123456789abcdef0123456789abcdef01234567/"));
         assert_eq!(hub.tags.len(), 12);
         assert_eq!(
             hub.tags
@@ -2791,6 +3569,7 @@ mod tests {
     fn public_mode_rejects_gated_models() {
         let model = HfApiModel {
             model_id: "owner/model".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             created_at: None,
@@ -2813,6 +3592,7 @@ mod tests {
     fn authenticated_mode_allows_gated_models() {
         let model = HfApiModel {
             model_id: "owner/model".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             created_at: None,
@@ -2835,6 +3615,7 @@ mod tests {
     fn authenticated_mode_allows_private_models_returned_by_hf() {
         let model = HfApiModel {
             model_id: "owner/private".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             created_at: None,
@@ -2908,6 +3689,7 @@ mod tests {
     fn detects_vision_from_hugging_face_pipeline_tag() {
         let model = HfApiModel {
             model_id: "Qwen/Qwen3.5-35B-A3B".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             created_at: None,
@@ -2930,6 +3712,7 @@ mod tests {
     fn detects_vision_from_hugging_face_tags() {
         let model = HfApiModel {
             model_id: "HauhauCS/Qwen3.5-35B-A3B-Uncensored".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             created_at: None,
@@ -2956,6 +3739,7 @@ mod tests {
     fn detects_actual_repo_chat_template_sibling() {
         let model = HfApiModel {
             model_id: "owner/model".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             likes: 0,
@@ -2992,6 +3776,7 @@ mod tests {
     fn leaves_repo_template_empty_when_sibling_is_absent() {
         let model = HfApiModel {
             model_id: "owner/model".to_string(),
+            sha: None,
             author: None,
             downloads: 0,
             likes: 0,

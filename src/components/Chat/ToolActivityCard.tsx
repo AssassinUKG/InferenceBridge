@@ -1,5 +1,16 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronRight, Copy, TerminalSquare, Wrench } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronRight,
+  Clock3,
+  Copy,
+  Image as ImageIcon,
+  Loader2,
+  ShieldCheck,
+  TerminalSquare,
+  Wrench,
+} from "lucide-react";
 import type { ToolCallInfo } from "../../lib/types";
 
 function prettyJson(value: string | null) {
@@ -25,15 +36,51 @@ function capabilityRejection(value: string | null): CapabilityRejection | null {
   return null;
 }
 
+function toolResultStatus(value: string | null) {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as { status?: unknown };
+    return typeof parsed.status === "string" ? parsed.status : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ToolActivityCard({ call }: { call: ToolCallInfo }) {
   const [open, setOpen] = useState(false);
   const argumentsText = useMemo(() => prettyJson(call.arguments), [call.arguments]);
   const rejection = useMemo(() => capabilityRejection(call.result), [call.result]);
-  const complete = call.result != null && rejection == null;
+  const resultStatus = useMemo(() => toolResultStatus(call.result), [call.result]);
+  const resultText = useMemo(() => prettyJson(call.result), [call.result]);
+  const failed = resultStatus === "failed" || resultStatus === "cancelled" || resultStatus === "rejected";
+  const requested = resultStatus === "requested";
+  const approved = resultStatus === "approved";
+  const running = resultStatus === "running";
+  const complete = call.result != null && rejection == null && !failed && !requested && !approved && !running;
   const toolName = call.name.toLowerCase();
+  const imageTool = toolName.includes("image") || toolName.includes("text2im");
+  const statusLabel = rejection
+    ? "Blocked · capability unavailable"
+    : requested
+      ? "Requested · awaiting approval"
+      : approved
+        ? "Approved · running now"
+        : running
+          ? "Running"
+    : failed
+      ? resultStatus === "rejected"
+        ? "Request denied"
+        : resultStatus === "cancelled"
+          ? "Cancelled"
+          : "Failed"
+      : complete && imageTool
+        ? "Image generated · chat restored"
+        : complete
+          ? "Completed"
+          : "Requested";
 
   return (
-    <section className={`my-2 overflow-hidden rounded-xl border bg-black/10 ${rejection ? "border-amber-400/20" : "border-white/8"}`}>
+    <section className={`my-2 overflow-hidden rounded-xl border bg-black/10 ${rejection || failed ? "border-amber-400/20" : "border-white/8"}`}>
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
@@ -41,16 +88,28 @@ export function ToolActivityCard({ call }: { call: ToolCallInfo }) {
         className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-white/[0.025]"
       >
         <ChevronRight size={13} className={`shrink-0 text-[var(--text-3)] transition-transform ${open ? "rotate-90" : ""}`} />
-        <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${rejection ? "bg-amber-400/10 text-amber-300" : "bg-white/5 text-[var(--text-2)]"}`}>
-          {rejection ? <AlertTriangle size={13} /> : toolName.includes("bash") || toolName.includes("command") ? <TerminalSquare size={13} /> : <Wrench size={13} />}
+        <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${rejection || failed ? "bg-amber-400/10 text-amber-300" : imageTool ? "bg-violet-400/10 text-violet-300" : "bg-white/5 text-[var(--text-2)]"}`}>
+          {rejection || failed
+            ? <AlertTriangle size={13} />
+            : requested
+              ? <Clock3 size={13} />
+              : approved
+                ? <ShieldCheck size={13} />
+                : running
+                  ? <Loader2 size={13} className="animate-spin" />
+                  : imageTool
+                    ? <ImageIcon size={13} />
+                    : toolName.includes("bash") || toolName.includes("command")
+                      ? <TerminalSquare size={13} />
+                      : <Wrench size={13} />}
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-xs font-medium text-[var(--text-0)]">{call.name}</span>
-          <span className={`block text-[10px] ${rejection ? "text-amber-300/80" : "text-[var(--text-3)]"}`}>
-            {rejection ? "Blocked · capability unavailable" : complete ? "Tool result captured" : "Tool selected · not executed by IB chat"}
+          <span className={`block text-[10px] ${rejection || failed ? "text-amber-300/80" : "text-[var(--text-3)]"}`}>
+            {statusLabel}
           </span>
         </span>
-        {rejection && <AlertTriangle size={14} className="text-amber-300" />}
+        {(rejection || failed) && <AlertTriangle size={14} className="text-amber-300" />}
         {complete && <CheckCircle2 size={14} className="text-emerald-300" />}
       </button>
       {open && (
@@ -68,7 +127,7 @@ export function ToolActivityCard({ call }: { call: ToolCallInfo }) {
           {call.result != null && rejection == null && (
             <>
               <div className="mb-1 mt-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--text-3)]">Result</div>
-              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/20 p-2.5 text-[11px] leading-5 text-[var(--text-1)]">{call.result}</pre>
+              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/20 p-2.5 text-[11px] leading-5 text-[var(--text-1)]">{resultText}</pre>
             </>
           )}
           {call.call_id && <div className="mt-2 truncate font-mono text-[9px] text-[var(--text-3)]">{call.call_id}</div>}

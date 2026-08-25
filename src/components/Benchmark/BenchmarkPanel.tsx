@@ -827,9 +827,13 @@ function InlineDeleteConfirmation({
 export function BenchmarkPanel({
   models,
   processStatus,
+  focusModel = null,
+  focusRequest = 0,
 }: {
   models: ModelInfo[];
   processStatus: ProcessStatusInfo | null;
+  focusModel?: string | null;
+  focusRequest?: number;
 }) {
   const loaded = processStatus?.model ?? null;
   const [selectedModels, setSelectedModels] = useState<string[]>(() => models.slice(0, 1).map((model) => model.filename));
@@ -854,6 +858,16 @@ export function BenchmarkPanel({
     Cyber: false,
   });
   const cancelRef = useRef(false);
+  const handledFocusRequest = useRef(0);
+
+  useEffect(() => {
+    if (focusRequest <= 0 || handledFocusRequest.current === focusRequest) return;
+    handledFocusRequest.current = focusRequest;
+    if (focusModel && models.some((model) => model.filename === focusModel)) {
+      setSelectedModels([focusModel]);
+    }
+    setActiveView("setup");
+  }, [focusModel, focusRequest, models]);
 
   const selectedModelObjects = useMemo(
     () => models.filter((model) => selectedModels.includes(model.filename)),
@@ -1276,7 +1290,7 @@ export function BenchmarkPanel({
           </div>
         </aside>}
 
-        <section className="min-h-0 overflow-y-auto p-4">
+        <section className={`min-h-0 min-w-0 p-4 ${activeView === "results" ? "overflow-hidden" : "overflow-y-auto"}`}>
           {activeView === "setup" && <div className="grid gap-3 xl:grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]">
             <div className="rounded p-4" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
               <div className="flex items-center justify-between gap-3">
@@ -1399,10 +1413,13 @@ export function BenchmarkPanel({
             </div>
           </div>}
 
-          {activeView === "results" && <div className="overflow-hidden rounded" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
-            <div className="border-b px-4 py-3" style={{ borderColor: "var(--border)" }}>
+          {activeView === "results" && <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
+            <div className="shrink-0 border-b px-4 py-3" style={{ borderColor: "var(--border)" }}>
               <div className="flex items-center justify-between gap-3">
-                <h3 className="text-sm font-semibold">Results</h3>
+                <div>
+                  <h3 className="text-sm font-semibold">Results</h3>
+                  <div className="mt-0.5 text-[10px]" style={{ color: "var(--text-2)" }}>Scroll sideways to see every metric and action.</div>
+                </div>
                 {pendingDeletion?.scope === "current-results" ? (
                   <InlineDeleteConfirmation
                     message={`Clear ${results.length} results?`}
@@ -1422,9 +1439,14 @@ export function BenchmarkPanel({
                 )}
               </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[1080px] text-left text-xs">
-                <thead style={{ color: "var(--text-2)" }}>
+            <div
+              data-testid="benchmark-results-scroller"
+              aria-label="Benchmark results table"
+              tabIndex={0}
+              className="ib-benchmark-results-scroll min-h-0 min-w-0 flex-1 overflow-auto"
+            >
+              <table className="w-full min-w-[2000px] text-left text-xs">
+                <thead className="sticky top-0 z-10" style={{ background: "var(--surface-1)", color: "var(--text-2)" }}>
                   <tr>
                     {["Model", "Settings", "Requested ctx", "Actual prompt", "Test", "Status", "Quality", "Score", "Reliability", "Load", "TTFT", "Prompt eval", "Generation", "E2E", "Latency", "Completion", "Advice", "Actions"].map((heading) => <th key={heading} className={`border-b px-3 py-2 font-medium ${heading === "Actions" ? "min-w-[96px]" : ""}`} style={{ borderColor: "var(--border)" }}>{heading}</th>)}
                   </tr>

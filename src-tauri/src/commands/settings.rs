@@ -18,6 +18,7 @@ pub struct AppSettings {
     pub backend_preference: String,
     pub server_host: String,
     pub server_port: u16,
+    pub api_model_autoload_enabled: bool,
     /// Directories scanned for .gguf model files (absolute paths as strings).
     pub scan_dirs: Vec<String>,
     // llama.cpp inference settings
@@ -41,6 +42,9 @@ pub struct AppSettings {
     pub template_name: Option<String>,
     pub custom_template_path: Option<String>,
     pub chat_template_kwargs_json: Option<String>,
+    pub kv_cache_precision: String,
+    pub cache_type_k: String,
+    pub cache_type_v: String,
     pub draft_model_path: String,
     pub spec_type: String,
     pub spec_draft_n_max: u32,
@@ -62,6 +66,7 @@ pub struct AppSettings {
     pub image_vae_path: String,
     pub image_warn_temperature_c: f32,
     pub image_cooldown_temperature_c: f32,
+    pub image_max_queued_jobs: usize,
     /// API key for Bearer token auth. None / empty string = no auth required.
     pub api_key: Option<String>,
     pub active_provider: String,
@@ -118,6 +123,7 @@ pub async fn get_settings(state: tauri::State<'_, SharedState>) -> Result<AppSet
         backend_preference: s.config.process.backend_preference.clone(),
         server_host: s.config.server.host.clone(),
         server_port: s.config.server.port,
+        api_model_autoload_enabled: s.config.server.api_model_autoload_enabled,
         scan_dirs: s
             .config
             .models
@@ -145,6 +151,9 @@ pub async fn get_settings(state: tauri::State<'_, SharedState>) -> Result<AppSet
         template_name: s.config.process.template_name.clone(),
         custom_template_path: s.config.process.custom_template_path.clone(),
         chat_template_kwargs_json: s.config.process.chat_template_kwargs_json.clone(),
+        kv_cache_precision: s.config.process.kv_cache_precision.clone(),
+        cache_type_k: s.config.process.cache_type_k.clone(),
+        cache_type_v: s.config.process.cache_type_v.clone(),
         draft_model_path: s.config.process.draft_model_path.clone(),
         spec_type: s.config.process.spec_type.clone(),
         spec_draft_n_max: s.config.process.spec_draft_n_max,
@@ -172,6 +181,7 @@ pub async fn get_settings(state: tauri::State<'_, SharedState>) -> Result<AppSet
             .unwrap_or_default(),
         image_warn_temperature_c: s.config.image_generation.warn_temperature_c,
         image_cooldown_temperature_c: s.config.image_generation.cooldown_temperature_c,
+        image_max_queued_jobs: s.config.image_generation.max_queued_jobs,
         api_key: s.config.server.api_key.clone(),
         active_provider: s.config.providers.active.clone(),
         lm_studio_enabled: s.config.providers.lm_studio.enabled,
@@ -271,6 +281,7 @@ pub async fn update_settings(
     image_generation.default_profile = settings.image_default_profile.trim().to_string();
     image_generation.warn_temperature_c = settings.image_warn_temperature_c;
     image_generation.cooldown_temperature_c = settings.image_cooldown_temperature_c;
+    image_generation.max_queued_jobs = settings.image_max_queued_jobs.clamp(1, 32);
     let default_bundle_id = image_generation.default_bundle.clone();
     let configured_bundle = crate::config::ImageModelBundleConfig {
         id: default_bundle_id.clone(),
@@ -330,6 +341,7 @@ pub async fn update_settings(
         s.config.process.backend_preference = settings.backend_preference;
         s.config.server.host = host.clone();
         s.config.server.port = settings.server_port;
+        s.config.server.api_model_autoload_enabled = settings.api_model_autoload_enabled;
         // Update model scan directories (deduplicate, filter non-empty paths).
         s.config.models.scan_dirs = settings
             .scan_dirs
@@ -378,6 +390,12 @@ pub async fn update_settings(
             .clone()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        s.config.process.kv_cache_precision =
+            crate::engine::process::normalize_kv_cache_precision(&settings.kv_cache_precision);
+        s.config.process.cache_type_k =
+            crate::engine::process::normalize_kv_cache_type(&settings.cache_type_k);
+        s.config.process.cache_type_v =
+            crate::engine::process::normalize_kv_cache_type(&settings.cache_type_v);
         s.config.process.draft_model_path = settings.draft_model_path.trim().to_string();
         s.config.process.spec_type = settings.spec_type.trim().to_string();
         s.config.process.spec_draft_n_max = settings.spec_draft_n_max;
@@ -540,6 +558,12 @@ pub struct LlamaServerInfo {
     pub update_available: bool,
     /// llama-server CLI flag support detected from --help / -h.
     pub flag_support: LlamaFlagSupport,
+    /// Verifiable details recorded for the active managed install.
+    pub install_metadata: Option<download::ManagedRuntimeInstall>,
+    /// Details for the build that can be restored without downloading.
+    pub previous_install: Option<download::ManagedRuntimeInstall>,
+    /// Whether a complete previous runtime snapshot is ready to restore.
+    pub rollback_available: bool,
 }
 
 #[tauri::command]
@@ -552,6 +576,9 @@ pub async fn get_llama_info(
     let managed_dir = LlamaProcess::managed_binary_dir();
     let has_managed = managed_dir.join("llama-server.exe").exists();
     let version = download::current_version();
+    let install_metadata = download::ensure_current_install_metadata();
+    let previous_install = download::previous_install_metadata();
+    let rollback_available = download::rollback_available();
 
     // Try to check latest version (quick timeout).
     let (latest_version, update_available) = match download::check_for_update().await {
@@ -568,6 +595,9 @@ pub async fn get_llama_info(
         latest_version,
         update_available,
         flag_support,
+        install_metadata,
+        previous_install,
+        rollback_available,
     })
 }
 
@@ -678,7 +708,7 @@ pub async fn download_llama_build(
 
     // For CUDA: also download CUDA runtime DLLs if available (cudart-* packages).
     if backend.to_lowercase() == "cuda" {
-        match download::find_cuda_runtime_asset().await {
+        match download::find_cuda_runtime_asset(&tag, &url).await {
             Ok(Some((rt_tag, rt_url, rt_size))) => {
                 tracing::info!(
                     version = %rt_tag,
@@ -715,5 +745,65 @@ pub async fn download_llama_build(
         "Installed {backend} build {} at {}",
         tag,
         server_path.display()
+    ))
+}
+
+/// Restore the previously preserved managed llama.cpp runtime. The currently
+/// installed runtime becomes the next rollback target.
+#[tauri::command]
+pub async fn rollback_llama_build(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SharedState>,
+) -> Result<String, String> {
+    let load_mutex = {
+        let s = state.read().await;
+        s.model_load_mutex.clone()
+    };
+    let _load_guard = load_mutex.lock().await;
+
+    let stopped_model =
+        crate::commands::model::stop_model_for_binary_update(state.inner().clone()).await?;
+    if let Some(model) = stopped_model {
+        let _ = app.emit(
+            "model-load-progress",
+            crate::state::LoadProgress {
+                stage: "downloading".to_string(),
+                message: format!("Stopped {model} before restoring the previous llama.cpp build"),
+                progress: 0.2,
+                done: false,
+                error: None,
+            },
+        );
+    }
+
+    let _ = app.emit(
+        "model-load-progress",
+        crate::state::LoadProgress {
+            stage: "downloading".to_string(),
+            message: "Restoring the previous managed llama.cpp build...".to_string(),
+            progress: 0.5,
+            done: false,
+            error: None,
+        },
+    );
+    let restored = download::rollback_managed_runtime(&app)
+        .await
+        .map_err(|error| format!("Rollback failed: {error}"))?;
+    let server_path = LlamaProcess::managed_binary_dir().join("llama-server.exe");
+    state.write().await.process.set_server_path(server_path);
+
+    let _ = app.emit(
+        "model-load-progress",
+        crate::state::LoadProgress {
+            stage: "ready".to_string(),
+            message: format!("Restored llama.cpp {}", restored.tag),
+            progress: 1.0,
+            done: true,
+            error: None,
+        },
+    );
+    Ok(format!(
+        "Restored llama.cpp {} ({})",
+        restored.tag, restored.backend_flavor
     ))
 }

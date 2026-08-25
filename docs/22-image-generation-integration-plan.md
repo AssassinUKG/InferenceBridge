@@ -28,13 +28,34 @@ The release desktop build was tested through the InferenceBridge chat UI on 23 J
 
 The cancellation result verifies the no-chat-model Phase 1 path. It does not certify automatic restoration because the chat runtime was intentionally unloaded and the production swap gate remained off.
 
+The automatic restoration suite was then completed on 23 July 2026 with
+`Qwen3.6-27B-Fable-Fus-711-UnHeretic-NM-DAU-NEO-MAX-NEO-Q4_K_M.gguf` at a
+32,768-token context:
+
+- cancellation, 30-second timeout, native crash, simulated CUDA OOM, and corrupt-PNG output all failed or cancelled safely;
+- every failure restored the exact model, context, template, vision projector, reasoning mode, cache settings, and runtime arguments;
+- ten consecutive successful image/chat swap cycles restored the same snapshot;
+- all 15 checks passed in 252 seconds;
+- no `llama-server`, image runner, active generation, or GPU reservation was left behind by the suite;
+- the host gate was enabled only after the final check passed.
+
+A subsequent natural-language chat request completed the full production path:
+
+- Qwen selected IB's code-owned `generate_image` tool and refined the user's lighthouse prompt;
+- IB unloaded Qwen, generated with Qwen-Image-2512 Q6 at 1024x1024, 50 steps, CFG 2.5, and Euler sampling, then restored Qwen at the same 32K context;
+- the render completed in 216.57 seconds, produced a valid 2,140,269-byte PNG, and was persisted as a session image with seed `2052725948`;
+- the generated image and tool result were displayed in chat, the chat runtime was healthy afterward, and no image process remained.
+
+The full per-scenario timings and real-render provenance are recorded in
+[`image-gen-lab/reports/IB_SWAP_CERTIFICATION_2026-07-23.md`](../image-gen-lab/reports/IB_SWAP_CERTIFICATION_2026-07-23.md).
+
 ## Capability boundary
 
 Image generation is an InferenceBridge tool, not an ability inherited by whichever language model is loaded.
 
 - The image runtime owns the Qwen-Image transformer, Qwen2.5-VL text encoder, and VAE as one validated bundle.
-- A chat model may request the tool only after a code router and tool executor are connected.
-- Capability truth remains `false` for ordinary desktop chat until that executable tool path exists.
+- A chat model may request the tool only through the code-owned router and typed executor.
+- Capability truth becomes `true` for ordinary desktop chat only when the image bundle validates and the host-specific automatic-swap certification gate is enabled.
 - Prompts do not advertise DALL-E, image generation, or tools IB cannot execute.
 - The image runner receives an allowlist of typed arguments. Arbitrary command-line arguments are not accepted.
 
@@ -75,7 +96,7 @@ The chat progress card is driven by native runner output:
 
 The UI advances its elapsed clock locally between native events, but it does not invent generation steps. Loading displays "estimating" until the runner provides enough data. Stream updates do not force the conversation back to the bottom after the user scrolls upward.
 
-Cancellation kills and waits for the child process, drains its output pipes, and removes a partial PNG. Output is accepted only when it has a valid PNG header and the configured dimensions.
+Cancellation kills and waits for the child process, drains its output pipes, and removes a partial PNG. Output is accepted only when the complete PNG chunk structure, chunk integrity checks, terminal IEND chunk, and configured dimensions all validate.
 
 ## Size and quality controls
 
@@ -95,7 +116,11 @@ The default remains Q6, 1024x1024, 50 steps, CFG 2.5, and Euler sampling because
 - Do not begin another unattended queued job until the GPU has cooled below 70 C.
 - Keep 1328x1328 maximum quality opt-in.
 - Do not change GPU fan, voltage, or power settings from IB.
-- Record temperature and VRAM samples in a later telemetry phase; the current settings store the thresholds but do not yet enforce the cooldown.
+- IB samples `nvidia-smi` before a render. A first job waits only at the warning
+  threshold; consecutive jobs in the same queue worker wait until the configured
+  cooldown threshold. The `cooling_down` stage, live temperature, and elapsed
+  time are visible and cancellable. Broader temperature/VRAM history remains a
+  later telemetry phase.
 
 ## Delivery phases
 
@@ -125,31 +150,41 @@ In that mode, the primary composer button and Enter key immediately generate wit
 - [x] Restore the same context, template, reasoning, sampler, projector, MTP, and extra runtime arguments.
 - [x] Route success, cancellation, timeout, native crash, invalid output, and OOM-style process failure through restoration.
 - [x] Surface "restoring chat" as a distinct progress stage.
-- [ ] Run and record cancellation, timeout, crash, OOM, and invalid-output recovery tests.
-- [ ] Pass and record ten consecutive image/chat swap cycles without a ghost process or lost chat configuration.
+- [x] Run and record cancellation, timeout, crash, OOM, and invalid-output recovery tests.
+- [x] Pass and record ten consecutive image/chat swap cycles without a ghost process or lost chat configuration.
 
-The production safety gate `automatic_model_swap_enabled` defaults to `false`. Automatic swapping remains disabled until every open recovery test above passes. Users can unload the chat model manually and use direct image generation in the meantime.
+The production safety gate `automatic_model_swap_enabled` defaults to `false` on an uncertified host. The Settings recovery suite and CLI harness enable it only after every recovery check passes. This host is certified and enabled.
 
 ### Phase 3 - chat tool and attachments
 
-- [ ] Add an explicit image-generation tool schema to the code-owned router.
-- [ ] Permit only models and sessions whose runtime policy allows tool use to request it.
+- [x] Add an explicit image-generation tool schema to the code-owned router.
+- [x] Permit the image tool only when the validated runtime and certified swap policy allow it; unrelated tool names remain rejected.
 - [x] Store direct generated images as session attachments with prompt, seed, profile, and bundle provenance.
 - [x] Render generated images in the conversation with save and reveal-in-folder actions.
 - [x] Present generated images as result cards with model/quantization, dimensions/aspect, steps, CFG, sampler, seed, render time, file size, completion time, and expandable prompt provenance.
 - [ ] Add a reuse-seed action.
-- [ ] Return a concise tool result to the chat model after the original model is restored.
+- [x] Store a concise structured tool result after the original model is restored.
+- [ ] Feed that tool result into an automatic second assistant turn; the restored model is currently ready for the user's next message without an extra completion.
 - [x] Add a direct UI action so image generation does not depend on a model making a tool call.
 
-Once the router work is complete, any competent chat model can use IB to make images through the validated tool. The chat model plans and describes; Qwen-Image renders.
+Any competent chat model with a compatible tool-call format can now use IB to make images through the validated tool. The chat model plans and describes; Qwen-Image renders.
 
 ### Phase 4 - API and queue
 
-- [ ] Add `POST /v1/images/generations`.
-- [ ] Add job status and cancellation endpoints or events.
-- [ ] Support one active GPU job and a bounded queue.
-- [ ] Apply the thermal cooldown gate between unattended jobs.
-- [ ] Keep image capability metadata separate from chat-model metadata.
+The API, shared queue, cross-client visibility, and Mauler integration are
+specified separately in
+[23-image-generation-api-queue-plan.md](23-image-generation-api-queue-plan.md).
+
+- [x] Add `POST /v1/images/generations`.
+- [x] Add capability, list, status, cancellation, content, and SSE endpoints.
+- [x] Support one active GPU job and a bounded, visible FIFO queue.
+- [x] Show identical queue positions and progress in IB chat and API clients.
+- [x] Apply the thermal cooldown gate between unattended jobs.
+- [x] Keep image capability metadata separate from chat-model metadata.
+- [x] Add the dedicated desktop Image Jobs/history view.
+- [ ] Finish Mauler's client-side integration.
+- [ ] Rebuild and run the concurrent API/reference-image/restoration
+  certification matrix.
 
 ## Acceptance tests
 

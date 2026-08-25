@@ -33,6 +33,7 @@ fn binary_command(program: &Path) -> std::process::Command {
 }
 
 pub const LLAMA_FLAG_DETECTION_TARGETS: &[&str] = &[
+    "--load-mode",
     "--jinja",
     "--reasoning",
     "--reasoning-preserve",
@@ -62,12 +63,54 @@ pub const LLAMA_FLAG_DETECTION_TARGETS: &[&str] = &[
     "--draft-p-min",
 ];
 
+fn append_model_load_mode_args(
+    args: &mut Vec<String>,
+    use_mmap: bool,
+    use_mlock: bool,
+    supports_load_mode: bool,
+    supports_mmap_mlock_mode: bool,
+) {
+    if supports_load_mode {
+        // b10105 consolidated loading behind --load-mode and treated `mlock`
+        // as mmap + lock. b10145 split lock-only (`mlock`) from the combined
+        // behavior (`mmap+mlock`), so select the combined spelling when the
+        // selected runtime advertises it.
+        let mode = if use_mmap && use_mlock {
+            if supports_mmap_mlock_mode {
+                "mmap+mlock"
+            } else {
+                "mlock"
+            }
+        } else if use_mlock {
+            "mlock"
+        } else if use_mmap {
+            "mmap"
+        } else {
+            "none"
+        };
+        args.extend(["--load-mode".to_string(), mode.to_string()]);
+        return;
+    }
+
+    // Older managed and custom runtimes still use the legacy flags.
+    if !use_mmap {
+        args.push("--no-mmap".to_string());
+    }
+    if use_mlock {
+        args.push("--mlock".to_string());
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LlamaFlagSupport {
     pub checked: bool,
     pub binary_path: Option<String>,
     pub supported_flags: Vec<String>,
     pub missing_critical_flags: Vec<String>,
+    #[serde(default)]
+    pub supports_mmap_mlock_mode: bool,
+    #[serde(default)]
+    pub supports_bf16_cache: bool,
     pub error: Option<String>,
 }
 
@@ -81,6 +124,8 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
                 .iter()
                 .map(|flag| (*flag).to_string())
                 .collect(),
+            supports_mmap_mlock_mode: false,
+            supports_bf16_cache: false,
             error: Some("llama-server binary not found".to_string()),
         };
     };
@@ -117,6 +162,8 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
                 binary_path: Some(binary_path.to_string_lossy().to_string()),
                 supported_flags,
                 missing_critical_flags,
+                supports_mmap_mlock_mode: text.contains("mmap+mlock"),
+                supports_bf16_cache: text.to_ascii_lowercase().contains("bf16"),
                 error: None,
             }
         }
@@ -125,6 +172,8 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
             binary_path: Some(binary_path.to_string_lossy().to_string()),
             supported_flags: Vec::new(),
             missing_critical_flags: Vec::new(),
+            supports_mmap_mlock_mode: false,
+            supports_bf16_cache: false,
             error: Some(format!(
                 "Unable to inspect llama-server flags{}",
                 last_error
@@ -132,6 +181,84 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
                     .unwrap_or_default()
             )),
         },
+    }
+}
+
+pub const ALLOWED_CACHE_TYPES: &[&str] = &["f16", "bf16", "q8_0", "q4_0"];
+pub const ALLOWED_KV_CACHE_PRECISIONS: &[&str] = &["auto", "f16", "bf16", "q8_0", "q4_0", "custom"];
+
+pub fn normalize_kv_cache_precision(value: &str) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    if ALLOWED_KV_CACHE_PRECISIONS.contains(&normalized.as_str()) {
+        normalized
+    } else {
+        "auto".to_string()
+    }
+}
+
+pub fn normalize_kv_cache_type(value: &str) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    if ALLOWED_CACHE_TYPES.contains(&normalized.as_str()) {
+        normalized
+    } else {
+        "f16".to_string()
+    }
+}
+
+pub fn resolve_kv_cache_types(
+    precision: &str,
+    cache_type_k: &str,
+    cache_type_v: &str,
+) -> anyhow::Result<(String, Option<String>, Option<String>)> {
+    let precision = normalize_kv_cache_precision(precision);
+    match precision.as_str() {
+        "auto" => Ok((precision, None, None)),
+        "custom" => {
+            let cache_type_k = cache_type_k.trim().to_ascii_lowercase();
+            let cache_type_v = cache_type_v.trim().to_ascii_lowercase();
+            if !ALLOWED_CACHE_TYPES.contains(&cache_type_k.as_str())
+                || !ALLOWED_CACHE_TYPES.contains(&cache_type_v.as_str())
+            {
+                anyhow::bail!(
+                    "Custom KV cache precision requires valid K and V values: f16, bf16, q8_0, or q4_0"
+                );
+            }
+            Ok((precision, Some(cache_type_k), Some(cache_type_v)))
+        }
+        selected => Ok((
+            precision.clone(),
+            Some(selected.to_string()),
+            Some(selected.to_string()),
+        )),
+    }
+}
+
+pub fn strip_cache_type_args(args: &[String]) -> Vec<String> {
+    let mut stripped = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let flag = arg.split('=').next().unwrap_or(arg);
+        if flag == "--cache-type-k" || flag == "--cache-type-v" {
+            index += if arg.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        stripped.push(arg.clone());
+        index += 1;
+    }
+    stripped
+}
+
+fn append_resolved_kv_cache_args(
+    args: &mut Vec<String>,
+    cache_type_k: Option<&str>,
+    cache_type_v: Option<&str>,
+) {
+    if let Some(cache_type_k) = cache_type_k {
+        args.extend(["--cache-type-k".to_string(), cache_type_k.to_string()]);
+    }
+    if let Some(cache_type_v) = cache_type_v {
+        args.extend(["--cache-type-v".to_string(), cache_type_v.to_string()]);
     }
 }
 
@@ -216,6 +343,74 @@ fn effective_profile_for_model_path(path: &Path) -> ModelProfile {
 const DEFAULT_SELF_MTP_SPEC_TYPE: &str = "draft-mtp";
 const DEFAULT_SELF_MTP_DRAFT_N_MAX: u32 = 2;
 
+fn normalized_model_identity(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_qwen38_model_name(value: &str) -> bool {
+    normalized_model_identity(value).contains("qwen38")
+}
+
+fn parameter_scale(value: &str) -> Option<String> {
+    let captures = regex::Regex::new(r"(?i)(?:^|[^\d.])(\d+(?:\.\d+)?)b(?:[^a-z]|$)")
+        .ok()?
+        .captures(value)?;
+    Some(captures.get(1)?.as_str().to_string())
+}
+
+fn looks_like_mtp_companion(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|name| {
+            name.split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|part| part == "mtp")
+        })
+}
+
+fn validate_mtp_companion_pair(target_path: &Path, draft_path: &Path) -> anyhow::Result<()> {
+    if target_path == draft_path {
+        anyhow::bail!(
+            "The MTP companion must be a separate MTP-only GGUF, not the target model itself"
+        );
+    }
+    if !looks_like_mtp_companion(draft_path) {
+        anyhow::bail!(
+            "The selected draft does not look like an MTP-only companion GGUF. Choose a file whose name identifies it as MTP"
+        );
+    }
+
+    let target_name = target_path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    if !is_qwen38_model_name(&target_name) {
+        return Ok(());
+    }
+
+    let draft_name = draft_path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    if !is_qwen38_model_name(&draft_name) {
+        anyhow::bail!(
+            "Qwen3.8 requires an exact Qwen3.8 MTP companion from the same model release"
+        );
+    }
+
+    if let Some(target_scale) = parameter_scale(&target_name) {
+        if parameter_scale(&draft_name).as_deref() != Some(target_scale.as_str()) {
+            anyhow::bail!(
+                "Qwen3.8 target is {target_scale}B; choose the matching Qwen3.8 {target_scale}B MTP companion"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn launch_config_supports_self_mtp(config: &LaunchConfig) -> bool {
     if !config.draft_model_path.trim().is_empty() {
         return false;
@@ -226,6 +421,12 @@ fn launch_config_supports_self_mtp(config: &LaunchConfig) -> bool {
 
 fn effective_spec_type(config: &LaunchConfig, supports_self_mtp: bool) -> Option<String> {
     let explicit = config.spec_type.trim();
+    if matches!(
+        explicit.to_ascii_lowercase().as_str(),
+        "disabled" | "off" | "none"
+    ) {
+        return None;
+    }
     if !explicit.is_empty() {
         return Some(explicit.to_string());
     }
@@ -341,7 +542,11 @@ fn is_mmproj_candidate(path: &Path) -> bool {
             || filename.contains("-mmproj")
             || filename.contains("_mmproj")
             || filename.contains(".mmproj")
-            || filename.contains("mmproj-model"))
+            || filename.contains("mmproj-model")
+            // JonathanColetti's Qwen3.8 conversions publish the vision
+            // projector as `Qwen3.8-27B-...-vision-f16.gguf` rather than
+            // using the conventional mmproj prefix.
+            || (filename.starts_with("qwen3.8-") && filename.ends_with("-vision-f16.gguf")))
 }
 
 fn shared_token_score(model_path: &Path, candidate: &Path) -> usize {
@@ -410,7 +615,20 @@ fn best_mmproj_candidate(model_path: &Path, candidates: &[PathBuf]) -> Option<Pa
     // Tess's canonical projector name (`mmproj-Tess-4-27B-F16.gguf`)
     // shares only the stable `tess` and `27b` tokens with a quantized main
     // model. Requiring the family token keeps that lower threshold precise.
-    let min_score = if model_family == Some("tess") { 2 } else { 4 };
+    let model_name = model_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let min_score = if model_family == Some("tess") {
+        2
+    } else if model_name.contains("qwen3.8") {
+        // The canonical uncensored sidecar shares qwen3, 27b, and
+        // uncensored with its main model. Requiring all three prevents a
+        // projector from an adjacent Qwen3.8 repository being borrowed.
+        3
+    } else {
+        4
+    };
     let mut scored = candidates
         .iter()
         .filter_map(|candidate| {
@@ -449,7 +667,12 @@ fn is_generic_mmproj_candidate(path: &Path) -> bool {
         return false;
     };
 
-    matches!(suffix, "bf16" | "f16" | "f32") || suffix.starts_with('q') || suffix.starts_with("iq")
+    // Hugging Face conversions commonly use `mmproj-model-f16.gguf`
+    // instead of the shorter `mmproj-f16.gguf`. It is safe to accept both
+    // here because generic projectors are only selected when colocated with
+    // one unambiguous main model.
+    let format = suffix.strip_prefix("model-").unwrap_or(suffix);
+    matches!(format, "bf16" | "f16" | "f32") || format.starts_with('q') || format.starts_with("iq")
 }
 
 fn colocated_generic_mmproj_is_unambiguous(model_path: &Path) -> bool {
@@ -524,11 +747,80 @@ pub(crate) fn find_mmproj_for_model(model_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
+        append_model_load_mode_args, append_resolved_kv_cache_args,
         effective_profile_for_model_path, find_mmproj_for_model, llama_flags_from_help_text,
-        normalize_reasoning_configuration, parse_llama_load_progress, sampling_defaults_from_args,
-        LaunchConfig, LlamaProcess, SamplingDefaults,
+        normalize_reasoning_configuration, parse_llama_load_progress, resolve_kv_cache_types,
+        sampling_defaults_from_args, strip_cache_type_args, LaunchConfig, LlamaProcess,
+        SamplingDefaults,
     };
     use crate::models::profiles::ModelProfile;
+
+    #[test]
+    fn kv_cache_precision_modes_resolve_to_expected_types() {
+        for (precision, expected_k, expected_v) in [
+            ("auto", None, None),
+            ("f16", Some("f16"), Some("f16")),
+            ("bf16", Some("bf16"), Some("bf16")),
+            ("q8_0", Some("q8_0"), Some("q8_0")),
+            ("q4_0", Some("q4_0"), Some("q4_0")),
+        ] {
+            let (resolved_precision, cache_type_k, cache_type_v) =
+                resolve_kv_cache_types(precision, "q4_0", "f16").unwrap();
+            let mut args = Vec::new();
+            append_resolved_kv_cache_args(
+                &mut args,
+                cache_type_k.as_deref(),
+                cache_type_v.as_deref(),
+            );
+            let expected_args = match (expected_k, expected_v) {
+                (Some(k), Some(v)) => vec!["--cache-type-k", k, "--cache-type-v", v],
+                _ => Vec::new(),
+            };
+            assert_eq!(resolved_precision, precision);
+            assert_eq!(args, expected_args);
+        }
+        let (precision, cache_type_k, cache_type_v) =
+            resolve_kv_cache_types("custom", "q8_0", "f16").unwrap();
+        let mut args = Vec::new();
+        append_resolved_kv_cache_args(&mut args, cache_type_k.as_deref(), cache_type_v.as_deref());
+        assert_eq!(precision, "custom");
+        assert_eq!(args, ["--cache-type-k", "q8_0", "--cache-type-v", "f16"]);
+    }
+
+    #[test]
+    fn invalid_kv_precision_falls_back_to_auto_and_invalid_custom_types_fail() {
+        assert_eq!(
+            resolve_kv_cache_types("q2_k", "q2_k", "q2_k").unwrap(),
+            ("auto".to_string(), None, None)
+        );
+        assert!(resolve_kv_cache_types("custom", "f32", "q4_1").is_err());
+    }
+
+    #[test]
+    fn manual_cache_arguments_are_removed_before_module_values_are_applied() {
+        let manual = vec![
+            "--temp".to_string(),
+            "0.7".to_string(),
+            "--cache-type-k".to_string(),
+            "q8_0".to_string(),
+            "--cache-type-v=f16".to_string(),
+        ];
+        let mut args = strip_cache_type_args(&manual);
+        let (_, cache_type_k, cache_type_v) = resolve_kv_cache_types("q4_0", "f16", "f16").unwrap();
+        append_resolved_kv_cache_args(&mut args, cache_type_k.as_deref(), cache_type_v.as_deref());
+
+        assert_eq!(
+            args,
+            [
+                "--temp",
+                "0.7",
+                "--cache-type-k",
+                "q4_0",
+                "--cache-type-v",
+                "q4_0"
+            ]
+        );
+    }
 
     #[test]
     fn gemma4_12b_filename_is_vision_capable() {
@@ -551,6 +843,40 @@ mod tests {
 
         assert_eq!(supported, vec!["--jinja", "--reasoning"]);
         assert_eq!(missing, vec!["--kv-unified"]);
+    }
+
+    #[test]
+    fn b10105_load_mode_maps_existing_memory_settings() {
+        let cases = [
+            ((true, false), "mmap"),
+            ((false, false), "none"),
+            ((true, true), "mlock"),
+            ((false, true), "mlock"),
+        ];
+
+        for ((use_mmap, use_mlock), expected) in cases {
+            let mut args = Vec::new();
+            append_model_load_mode_args(&mut args, use_mmap, use_mlock, true, false);
+            assert_eq!(args, vec!["--load-mode", expected]);
+        }
+    }
+
+    #[test]
+    fn b10145_load_mode_distinguishes_mmap_plus_mlock() {
+        let mut combined_args = Vec::new();
+        append_model_load_mode_args(&mut combined_args, true, true, true, true);
+        assert_eq!(combined_args, vec!["--load-mode", "mmap+mlock"]);
+
+        let mut lock_only_args = Vec::new();
+        append_model_load_mode_args(&mut lock_only_args, false, true, true, true);
+        assert_eq!(lock_only_args, vec!["--load-mode", "mlock"]);
+    }
+
+    #[test]
+    fn legacy_load_flags_remain_compatible() {
+        let mut args = Vec::new();
+        append_model_load_mode_args(&mut args, false, true, false, false);
+        assert_eq!(args, vec!["--no-mmap", "--mlock"]);
     }
 
     #[test]
@@ -694,6 +1020,40 @@ mod tests {
     }
 
     #[test]
+    fn finds_official_qwen3_8_27b_mmproj_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-qwen38-mmproj-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create Qwen3.8 model dir");
+        let model = dir.join("Qwen3.8-27B-Q4_K_M.gguf");
+        let mmproj = dir.join("mmproj-Qwen3.8-27B-BF16.gguf");
+        std::fs::write(&model, b"").expect("write Qwen3.8 model placeholder");
+        std::fs::write(&mmproj, b"").expect("write Qwen3.8 mmproj placeholder");
+
+        assert_eq!(find_mmproj_for_model(&model), Some(mmproj));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_qwen3_8_uncensored_vision_named_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-qwen38-uncensored-mmproj-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create Qwen3.8 uncensored model dir");
+        let model = dir.join("Qwen3.8-27B-Uncensored-Q4_K_M.gguf");
+        let mmproj = dir.join("Qwen3.8-27B-Uncensored-vision-f16.gguf");
+        std::fs::write(&model, b"").expect("write Qwen3.8 uncensored model placeholder");
+        std::fs::write(&mmproj, b"").expect("write Qwen3.8 uncensored projector placeholder");
+
+        assert_eq!(find_mmproj_for_model(&model), Some(mmproj));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn finds_dot_mmproj_sidecar() {
         let dir = std::env::temp_dir().join(format!(
             "inference-bridge-mmproj-test-{}",
@@ -727,6 +1087,26 @@ mod tests {
 
         let found = find_mmproj_for_model(&model).expect("generic mmproj should be found");
         assert_eq!(found, mmproj);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_huihui_model_named_mmproj_in_dedicated_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "inference-bridge-huihui-mmproj-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir = root
+            .join("huihui-ai")
+            .join("Huihui-Qwen3.6-27B-abliterated-MTP-GGUF");
+        std::fs::create_dir_all(&dir).expect("create Huihui model dir");
+        let model = dir.join("Huihui-Qwen3.6-27B-abliterated-ggml-model-Q4_K.gguf");
+        let mmproj = dir.join("mmproj-model-f16.gguf");
+        std::fs::write(&model, b"").expect("write Huihui model placeholder");
+        std::fs::write(&mmproj, b"").expect("write Huihui mmproj placeholder");
+
+        assert_eq!(find_mmproj_for_model(&model), Some(mmproj));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -878,6 +1258,7 @@ mod tests {
                 template_name: None,
                 chat_template_kwargs_json: None,
                 extra_args: vec![],
+                kv_cache_precision: "auto".to_string(),
                 cache_type_k: "q8_0".to_string(),
                 cache_type_v: "q8_0".to_string(),
                 kv_unified: true,
@@ -960,6 +1341,7 @@ mod tests {
             template_name: None,
             chat_template_kwargs_json: None,
             extra_args: vec![],
+            kv_cache_precision: "auto".to_string(),
             cache_type_k: "q8_0".to_string(),
             cache_type_v: "q8_0".to_string(),
             kv_unified: true,
@@ -1086,6 +1468,42 @@ mod tests {
     }
 
     #[test]
+    fn qwen38_mtp_companion_must_match_generation_and_parameter_scale() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-qwen38-mtp-pair-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let model = dir.join("Qwen3.8-27B-Q4_K_M.gguf");
+        let wrong_generation = dir.join("mtp-Qwen3.6-27B-Q4_0.gguf");
+        let wrong_scale = dir.join("mtp-Qwen3.8-9B-Q4_0.gguf");
+        let matching = dir.join("mtp-Qwen3.8-27B-Q4_0.gguf");
+        for path in [&model, &wrong_generation, &wrong_scale, &matching] {
+            std::fs::write(path, b"placeholder").expect("write placeholder");
+        }
+
+        let mut config = test_launch_config(model);
+        config.spec_type = "draft-mtp".to_string();
+        config.draft_model_path = wrong_generation.to_string_lossy().to_string();
+        let error = LlamaProcess::validate_launch_config(&config)
+            .expect_err("wrong Qwen generation must fail")
+            .to_string();
+        assert!(error.contains("exact Qwen3.8 MTP companion"));
+
+        config.draft_model_path = wrong_scale.to_string_lossy().to_string();
+        let error = LlamaProcess::validate_launch_config(&config)
+            .expect_err("wrong parameter scale must fail")
+            .to_string();
+        assert!(error.contains("27B"));
+
+        config.draft_model_path = matching.to_string_lossy().to_string();
+        LlamaProcess::validate_launch_config(&config)
+            .expect("matching Qwen3.8 MTP companion should pass");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn self_mtp_emits_spec_type_without_draft_model() {
         // A single MTP GGUF (no separate -md draft model) must still produce
         // --spec-type / --spec-draft-n-max, otherwise self-MTP never activates.
@@ -1175,6 +1593,33 @@ mod tests {
             "expected auto --spec-draft-n-max 2, got {:?}",
             preview.args
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_disabled_spec_type_suppresses_auto_mtp() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-disabled-mtp-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let model = dir.join("Qwen3.8-27B-Q4_K_M.gguf");
+        write_test_gguf(&model, &["blk.64.nextn.shared_head_norm.weight"]);
+        let server = dir.join("llama-server.exe");
+        std::fs::write(&server, b"").expect("write server placeholder");
+
+        let mut process = LlamaProcess::new();
+        process.set_server_path(server);
+        let mut config = test_launch_config(model);
+        config.spec_type = "disabled".to_string();
+
+        let preview = process
+            .build_args_preview(&config)
+            .expect("build no-speculation preview");
+        assert!(preview.spec_type.is_empty());
+        assert_eq!(preview.spec_draft_n_max, 0);
+        assert!(!preview.args.iter().any(|arg| arg == "--spec-type"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1420,6 +1865,7 @@ pub struct LaunchConfig {
     pub template_name: Option<String>,
     pub chat_template_kwargs_json: Option<String>,
     pub extra_args: Vec<String>,
+    pub kv_cache_precision: String,
     pub cache_type_k: String,
     pub cache_type_v: String,
     pub kv_unified: bool,
@@ -1456,6 +1902,8 @@ pub struct LaunchPreview {
     pub fit_mode: Option<String>,
     pub cache_ram_mb: Option<u32>,
     pub ctxcp: Option<u32>,
+    pub use_mmap: bool,
+    pub use_mlock: bool,
     pub use_jinja: bool,
     pub reasoning_mode: Option<String>,
     pub reasoning_preserve: bool,
@@ -1464,6 +1912,12 @@ pub struct LaunchPreview {
     pub template_path: Option<String>,
     pub template_name: Option<String>,
     pub chat_template_kwargs_json: Option<String>,
+    #[serde(default = "default_kv_cache_precision")]
+    pub kv_cache_precision: String,
+    #[serde(default)]
+    pub cache_type_k: Option<String>,
+    #[serde(default)]
+    pub cache_type_v: Option<String>,
     pub draft_model_path: String,
     pub spec_type: String,
     pub spec_draft_n_max: u32,
@@ -1475,6 +1929,10 @@ pub struct LaunchPreview {
     #[serde(default)]
     pub sampling_defaults: SamplingDefaults,
     pub args: Vec<String>,
+}
+
+fn default_kv_cache_precision() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1670,6 +2128,9 @@ impl LlamaProcess {
             if !draft_path.is_file() {
                 anyhow::bail!("Draft model path is not a file: {}", draft_path.display());
             }
+            if spec_type == DEFAULT_SELF_MTP_SPEC_TYPE {
+                validate_mtp_companion_pair(&config.model_path, draft_path)?;
+            }
         }
         if config.context_size == Some(0) {
             anyhow::bail!("Context size must be greater than 0 when specified");
@@ -1697,6 +2158,11 @@ impl LlamaProcess {
                 anyhow::bail!("ctxcp must be greater than 0 when specified");
             }
         }
+        resolve_kv_cache_types(
+            &config.kv_cache_precision,
+            &config.cache_type_k,
+            &config.cache_type_v,
+        )?;
         Ok(())
     }
 
@@ -1725,6 +2191,12 @@ impl LlamaProcess {
         let server_path = self
             .find_server_binary_with_preference(&config.backend_preference)
             .ok_or_else(|| anyhow::anyhow!("llama-server binary not found"))?;
+        let flag_support = detect_llama_flag_support(Some(&server_path));
+        let supports_load_mode = flag_support
+            .supported_flags
+            .iter()
+            .any(|flag| flag == "--load-mode");
+        let supports_mmap_mlock_mode = flag_support.supports_mmap_mlock_mode;
 
         // Sidecar discovery is deliberately independent of filename/profile
         // heuristics. Derivative names such as Tess do not advertise `vision`
@@ -1740,6 +2212,12 @@ impl LlamaProcess {
             config.reasoning_mode.as_deref(),
             &profile,
         )?;
+        let (kv_cache_precision, cache_type_k, cache_type_v) = resolve_kv_cache_types(
+            &config.kv_cache_precision,
+            &config.cache_type_k,
+            &config.cache_type_v,
+        )?;
+        let extra_args = strip_cache_type_args(&config.extra_args);
 
         let mut args = vec![];
 
@@ -1856,12 +2334,13 @@ impl LlamaProcess {
             args.push("--flash-attn".to_string());
             args.push("on".to_string());
         }
-        if !config.use_mmap {
-            args.push("--no-mmap".to_string());
-        }
-        if config.use_mlock {
-            args.push("--mlock".to_string());
-        }
+        append_model_load_mode_args(
+            &mut args,
+            config.use_mmap,
+            config.use_mlock,
+            supports_load_mode,
+            supports_mmap_mlock_mode,
+        );
         if config.cont_batching {
             args.push("--cont-batching".to_string());
         }
@@ -1877,14 +2356,7 @@ impl LlamaProcess {
             args.push("--rope-freq-scale".to_string());
             args.push(format!("{:.6}", config.rope_freq_scale));
         }
-        if !config.cache_type_k.is_empty() {
-            args.push("--cache-type-k".to_string());
-            args.push(config.cache_type_k.clone());
-        }
-        if !config.cache_type_v.is_empty() {
-            args.push("--cache-type-v".to_string());
-            args.push(config.cache_type_v.clone());
-        }
+        append_resolved_kv_cache_args(&mut args, cache_type_k.as_deref(), cache_type_v.as_deref());
         if config.kv_unified {
             args.push("--kv-unified".to_string());
         }
@@ -1947,7 +2419,7 @@ impl LlamaProcess {
                 args.push(format!("{:.4}", config.draft_p_min));
             }
         }
-        args.extend(config.extra_args.iter().cloned());
+        args.extend(extra_args);
 
         let sampling_defaults = sampling_defaults_from_args(&args);
 
@@ -1965,6 +2437,8 @@ impl LlamaProcess {
             fit_mode: config.fit_mode.clone(),
             cache_ram_mb: config.cache_ram_mb,
             ctxcp: config.ctxcp,
+            use_mmap: config.use_mmap,
+            use_mlock: config.use_mlock,
             use_jinja: config.use_jinja,
             reasoning_mode,
             reasoning_preserve: config.reasoning_preserve,
@@ -1976,6 +2450,9 @@ impl LlamaProcess {
                 .map(|path| path.to_string_lossy().to_string()),
             template_name: config.template_name.clone(),
             chat_template_kwargs_json,
+            kv_cache_precision,
+            cache_type_k,
+            cache_type_v,
             draft_model_path: config.draft_model_path.clone(),
             spec_type: spec_type.unwrap_or_default(),
             spec_draft_n_max,
@@ -2042,6 +2519,8 @@ impl LlamaProcess {
             fit_mode: config.fit_mode.clone(),
             cache_ram_mb: config.cache_ram_mb,
             ctxcp: config.ctxcp,
+            use_mmap: config.use_mmap,
+            use_mlock: config.use_mlock,
             use_jinja: false,
             reasoning_mode: config.reasoning_mode.clone(),
             reasoning_preserve: false,
@@ -2050,6 +2529,9 @@ impl LlamaProcess {
             template_path: None,
             template_name: None,
             chat_template_kwargs_json: None,
+            kv_cache_precision: "auto".to_string(),
+            cache_type_k: None,
+            cache_type_v: None,
             draft_model_path: String::new(),
             spec_type: String::new(),
             spec_draft_n_max: 0,

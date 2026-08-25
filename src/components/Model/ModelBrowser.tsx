@@ -1040,6 +1040,8 @@ export function ModelBrowser({ models, onRefresh }: Props) {
         partial_path: null,
         supports_vision: model.supports_vision,
         repo_id: model.id,
+        source_revision: quant.source_revision ?? null,
+        file_oid: quant.file_oid ?? null,
         downloaded_bytes: 0,
         total_bytes: 0,
         percent: 0,
@@ -1052,7 +1054,14 @@ export function ModelBrowser({ models, onRefresh }: Props) {
         error: null,
       },
     }));
-    void api.downloadHubModel(quant.url, quant.filename, model.supports_vision, model.id).catch((downloadError) => {
+    void api.downloadHubModel(
+      quant.url,
+      quant.filename,
+      model.supports_vision,
+      model.id,
+      quant.source_revision ?? undefined,
+      quant.file_oid ?? undefined,
+    ).catch((downloadError) => {
       const message = String(downloadError);
       if (message.toLowerCase().includes("cancelled") || message.toLowerCase().includes("paused")) return;
       setDownloads((prev) => ({
@@ -1079,7 +1088,14 @@ export function ModelBrowser({ models, onRefresh }: Props) {
 
   async function handleResumeDownload(entry: DownloadProgress) {
     setDownloads((prev) => ({ ...prev, [entry.id]: { ...entry, done: false, status: "Resuming", error: null } }));
-    void api.downloadHubModel(entry.id, entry.filename, entry.supports_vision ?? undefined, entry.repo_id ?? undefined).catch((downloadError) => {
+    void api.downloadHubModel(
+      entry.id,
+      entry.filename,
+      entry.supports_vision ?? undefined,
+      entry.repo_id ?? undefined,
+      entry.source_revision ?? undefined,
+      entry.file_oid ?? undefined,
+    ).catch((downloadError) => {
       const message = String(downloadError);
       if (message.toLowerCase().includes("cancelled") || message.toLowerCase().includes("paused")) return;
       setDownloads((prev) => prev[entry.id] ? { ...prev, [entry.id]: { ...prev[entry.id], done: true, status: "Failed", error: message } } : prev);

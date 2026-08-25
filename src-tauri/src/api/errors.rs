@@ -6,7 +6,7 @@
 //! OpenAI client libraries can parse them correctly.
 
 use axum::{
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use serde::Serialize;
@@ -81,42 +81,54 @@ impl ApiError {
 pub type ApiResult<T> = Result<T, ApiErrorResponse>;
 
 /// Newtype wrapping `(StatusCode, Json<ApiError>)` so it implements `IntoResponse`.
-pub struct ApiErrorResponse(pub StatusCode, pub Json<ApiError>);
+#[derive(Debug)]
+pub struct ApiErrorResponse(pub StatusCode, pub Json<ApiError>, pub HeaderMap);
 
 impl IntoResponse for ApiErrorResponse {
     fn into_response(self) -> Response {
-        (self.0, self.1).into_response()
+        (self.0, self.2, self.1).into_response()
     }
 }
 
 impl ApiErrorResponse {
+    fn from_parts(parts: (StatusCode, Json<ApiError>)) -> Self {
+        Self(parts.0, parts.1, HeaderMap::new())
+    }
+
     pub fn no_model() -> Self {
-        let (s, j) = ApiError::no_model();
-        Self(s, j)
+        Self::from_parts(ApiError::no_model())
     }
 
     pub fn model_not_found(name: &str) -> Self {
-        let (s, j) = ApiError::model_not_found(name);
-        Self(s, j)
+        Self::from_parts(ApiError::model_not_found(name))
     }
 
     pub fn inference_failed(detail: &str) -> Self {
-        let (s, j) = ApiError::inference_failed(detail);
-        Self(s, j)
+        Self::from_parts(ApiError::inference_failed(detail))
     }
 
     pub fn bad_request(detail: impl Into<String>) -> Self {
-        let (s, j) = ApiError::bad_request(detail);
-        Self(s, j)
+        Self::from_parts(ApiError::bad_request(detail))
     }
 
     pub fn not_supported(detail: impl Into<String>) -> Self {
-        let (s, j) = ApiError::new(StatusCode::NOT_IMPLEMENTED, detail);
-        Self(s, j)
+        Self::from_parts(ApiError::new(StatusCode::NOT_IMPLEMENTED, detail))
     }
 
     pub fn service_unavailable(detail: impl Into<String>) -> Self {
-        let (s, j) = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, detail);
-        Self(s, j)
+        Self::from_parts(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, detail))
+    }
+
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::from_parts(ApiError::new(StatusCode::NOT_FOUND, detail))
+    }
+
+    pub fn too_many_requests(detail: impl Into<String>) -> Self {
+        let mut response = Self::from_parts(ApiError::new(StatusCode::TOO_MANY_REQUESTS, detail));
+        response.2.insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("5"),
+        );
+        response
     }
 }

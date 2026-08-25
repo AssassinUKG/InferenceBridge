@@ -243,7 +243,8 @@ Available on both `/v1/models/load` and `/api/v1/models/load`.
 Load a model into the llama-server backend. An explicit context size is passed
 directly to `--ctx-size`. When omitted, InferenceBridge uses the detected
 model-profile recommendation first, then the configured server default. For
-Tess/Qwen3.6 this resolves to the approved 32K local default.
+Tess/Qwen3.6/Qwen3.8 this resolves to the approved 35,000-token local request
+(35,072 effective after llama.cpp alignment).
 
 **Request:**
 
@@ -296,8 +297,8 @@ Also extracted from nested objects: `load_config.context_size`, `options.num_ctx
 - If the same model is already loaded with the same context, the request returns immediately (coalesce).
 - If the same model is loaded but with a different context, it **reloads** with the new context.
 - If no `context_size` is sent, InferenceBridge uses the detected model-profile
-  recommendation first, then the configured server default. Tess/Qwen3.6 uses
-  the approved local 32,768-token recommendation.
+  recommendation first, then the configured server default. Tess/Qwen3.6/Qwen3.8
+  use the approved local 35,000-token recommendation.
 - Path-style model names (e.g. `"qwen/qwen3.5-4b"`) are resolved by extracting the last segment and matching against scanned filenames.
 
 **Response:**

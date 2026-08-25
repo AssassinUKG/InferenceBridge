@@ -3,6 +3,7 @@ pub mod embeddings;
 pub mod errors;
 pub mod extensions;
 pub mod health;
+pub mod images;
 pub mod messages;
 pub mod metrics;
 pub mod models;

@@ -156,6 +156,59 @@ fn resolve_launch_context_size(
         .or_else(|| normalize_requested_context_size(server_default))
 }
 
+fn with_agent_stability_sampling(args: &[String]) -> Vec<String> {
+    const FLAGS: &[&str] = &[
+        "--temp",
+        "--temperature",
+        "--top-p",
+        "--top_p",
+        "--top-k",
+        "--top_k",
+        "--min-p",
+        "--min_p",
+        "--presence-penalty",
+        "--presence_penalty",
+        "--repeat-penalty",
+        "--repeat_penalty",
+    ];
+
+    let mut clean = Vec::with_capacity(args.len() + 12);
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index]
+            .split_once('=')
+            .map(|(flag, _)| flag)
+            .unwrap_or(&args[index]);
+        if FLAGS.contains(&flag) {
+            if !args[index].contains('=') && index + 1 < args.len() {
+                index += 1;
+            }
+        } else {
+            clean.push(args[index].clone());
+        }
+        index += 1;
+    }
+
+    clean.extend(
+        [
+            "--temp",
+            "0.1",
+            "--top-p",
+            "0.95",
+            "--top-k",
+            "20",
+            "--min-p",
+            "0",
+            "--presence-penalty",
+            "0",
+            "--repeat-penalty",
+            "1",
+        ]
+        .map(str::to_string),
+    );
+    clean
+}
+
 fn sanitize_hf_cache_segment(value: &str) -> String {
     value
         .chars()
@@ -384,6 +437,9 @@ fn preview_matches_effective_launch(
     use_jinja: bool,
     reasoning_mode: Option<&str>,
     reasoning_preserve: bool,
+    kv_cache_precision: &str,
+    cache_type_k: &str,
+    cache_type_v: &str,
     draft_model_path: &str,
     spec_type: &str,
     spec_draft_n_max: u32,
@@ -396,6 +452,17 @@ fn preview_matches_effective_launch(
     diffusion_extra_args: &[String],
     extra_args: &[String],
 ) -> bool {
+    let kv_cache_matches = crate::engine::process::resolve_kv_cache_types(
+        kv_cache_precision,
+        cache_type_k,
+        cache_type_v,
+    )
+    .map(|(precision, cache_type_k, cache_type_v)| {
+        preview.kv_cache_precision == precision
+            && preview.cache_type_k == cache_type_k
+            && preview.cache_type_v == cache_type_v
+    })
+    .unwrap_or(false);
     let model_ok = names_match(&preview.model_path, model_filename)
         || preview
             .model_path
@@ -452,6 +519,7 @@ fn preview_matches_effective_launch(
         && preview.use_jinja == use_jinja
         && preview.reasoning_mode.as_deref() == reasoning_mode
         && preview.reasoning_preserve == reasoning_preserve
+        && kv_cache_matches
         && preview.draft_model_path == draft_model_path
         && preview.spec_type == spec_type
         && preview.spec_draft_n_max == spec_draft_n_max
@@ -487,6 +555,17 @@ fn disable_fit_for_explicit_context(context_size: Option<u32>, fit_mode: &mut St
     } else {
         false
     }
+}
+
+fn stderr_reports_unsupported_bf16_cache(stderr: &[String]) -> bool {
+    let text = stderr.join("\n").to_ascii_lowercase();
+    text.contains("bf16")
+        && (text.contains("cache-type") || text.contains("kv cache") || text.contains("cache type"))
+        && (text.contains("unsupported")
+            || text.contains("not support")
+            || text.contains("invalid")
+            || text.contains("unknown")
+            || text.contains("unrecognized"))
 }
 
 fn effective_api_endpoint<'a>(
@@ -539,7 +618,8 @@ mod tests {
     use super::{
         api_port_owner_info, classify_api_port_owner, disable_fit_for_explicit_context,
         effective_api_endpoint, loaded_context_satisfies_request, recovery_target_matches,
-        resolve_launch_context_size,
+        resolve_launch_context_size, stderr_reports_unsupported_bf16_cache,
+        with_agent_stability_sampling,
     };
 
     #[test]
@@ -556,6 +636,16 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_backend_rejection_of_bf16_kv_cache() {
+        assert!(stderr_reports_unsupported_bf16_cache(&[
+            "error: invalid value 'bf16' for '--cache-type-k'".to_string()
+        ]));
+        assert!(!stderr_reports_unsupported_bf16_cache(&[
+            "CUDA out of memory while loading tensors".to_string()
+        ]));
+    }
+
+    #[test]
     fn ignores_zero() {
         assert_eq!(resolve_launch_context_size(Some(0), None, None), None);
     }
@@ -566,6 +656,28 @@ mod tests {
             resolve_launch_context_size(None, Some(32768), Some(16384)),
             Some(32768)
         );
+    }
+
+    #[test]
+    fn agent_stability_sampling_replaces_stale_sampler_flags() {
+        let args = vec![
+            "--flash-attn".to_string(),
+            "--temp=0.7".to_string(),
+            "--top-p".to_string(),
+            "0.8".to_string(),
+            "--presence_penalty".to_string(),
+            "1.5".to_string(),
+        ];
+        let updated = with_agent_stability_sampling(&args);
+        assert!(updated.contains(&"--flash-attn".to_string()));
+        assert!(!updated.contains(&"0.7".to_string()));
+        assert!(!updated.contains(&"0.8".to_string()));
+        assert!(!updated.contains(&"1.5".to_string()));
+        assert!(updated.windows(2).any(|pair| pair == ["--temp", "0.1"]));
+        assert!(updated.windows(2).any(|pair| pair == ["--top-p", "0.95"]));
+        assert!(updated
+            .windows(2)
+            .any(|pair| pair == ["--presence-penalty", "0"]));
     }
 
     #[test]
@@ -713,9 +825,20 @@ async fn mark_model_reused_loaded(
     };
     let app_handle = {
         let mut s = state.write().await;
+        let next_ref = crate::models::runtime_ref::RuntimeModelRef::from_launch(
+            model_filename,
+            &launch_preview,
+        );
+        if s.loaded_model_ref
+            .as_ref()
+            .is_none_or(|current| !current.same_source(&next_ref))
+        {
+            s.loaded_model_ref = Some(next_ref);
+        }
         s.loaded_model = Some(model_filename.to_string());
         s.last_launch_preview = Some(launch_preview);
         s.last_model_restore = Some(restore_snapshot);
+        s.image_queue_blocked_reason = None;
         s.model_load_state = crate::state::ModelLoadState::Loaded;
         s.model_load_progress = Some(payload.clone());
         s.app_handle.clone()
@@ -759,6 +882,7 @@ fn clear_runtime_after_backend_exit(
     if let Some(loaded) = state.loaded_model.take() {
         state.previous_model = Some(loaded);
     }
+    state.loaded_model_ref = None;
     state.model_stats = None;
     state.last_context_status = Some(crate::context::tracker::ContextStatus::empty());
 
@@ -817,7 +941,7 @@ pub fn get_effective_profile_for_shared(
     effective_profile_info_from_state(state, model_name)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeLoadOverrides {
     pub gpu_layers: Option<i32>,
     pub threads: Option<u32>,
@@ -832,6 +956,7 @@ pub struct RuntimeLoadOverrides {
     pub main_gpu: Option<i32>,
     pub defrag_thold: Option<f32>,
     pub rope_freq_scale: Option<f32>,
+    pub kv_cache_precision: Option<String>,
     pub cache_type_k: Option<String>,
     pub cache_type_v: Option<String>,
     pub kv_unified: Option<bool>,
@@ -860,7 +985,7 @@ pub struct RuntimeLoadOverrides {
     pub force_reload: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelRestoreSnapshot {
     pub model_name: String,
     pub context_size: Option<u32>,
@@ -886,6 +1011,7 @@ impl ModelRestoreSnapshot {
                 main_gpu: Some(config.main_gpu),
                 defrag_thold: Some(config.defrag_thold),
                 rope_freq_scale: Some(config.rope_freq_scale),
+                kv_cache_precision: Some(config.kv_cache_precision.clone()),
                 cache_type_k: Some(config.cache_type_k.clone()),
                 cache_type_v: Some(config.cache_type_v.clone()),
                 kv_unified: Some(config.kv_unified),
@@ -951,10 +1077,22 @@ pub struct RuntimeLoadRequest {
     pub defrag_thold: Option<f32>,
     #[serde(default)]
     pub rope_freq_scale: Option<f32>,
-    #[serde(default)]
-    pub cache_type_k: Option<String>,
-    #[serde(default)]
-    pub cache_type_v: Option<String>,
+    #[serde(default, alias = "kv_cache_precision")]
+    pub kv_cache_precision: Option<String>,
+    #[serde(
+        default,
+        alias = "cacheTypeK",
+        alias = "cache_type_k",
+        alias = "kv_cache_type_k"
+    )]
+    pub kv_cache_type_k: Option<String>,
+    #[serde(
+        default,
+        alias = "cacheTypeV",
+        alias = "cache_type_v",
+        alias = "kv_cache_type_v"
+    )]
+    pub kv_cache_type_v: Option<String>,
     #[serde(default)]
     pub kv_unified: Option<bool>,
     #[serde(default)]
@@ -1025,8 +1163,9 @@ impl RuntimeLoadRequest {
             main_gpu: self.main_gpu,
             defrag_thold: self.defrag_thold,
             rope_freq_scale: self.rope_freq_scale,
-            cache_type_k: self.cache_type_k,
-            cache_type_v: self.cache_type_v,
+            kv_cache_precision: self.kv_cache_precision,
+            cache_type_k: self.kv_cache_type_k,
+            cache_type_v: self.kv_cache_type_v,
             kv_unified: self.kv_unified,
             no_warmup: self.no_warmup,
             ctx_shift: self.ctx_shift,
@@ -1209,6 +1348,45 @@ async fn backend_load_model_with_overrides_internal(
             s.config.server.default_ctx_size,
         );
         let mut process_config = s.config.process.clone();
+        let normalized_model_name = model.filename.to_ascii_lowercase().replace('_', "-");
+        let uses_agentic_qwen_defaults = normalized_model_name.contains("qwen3.8");
+        if uses_agentic_qwen_defaults {
+            // Capability-aware defaults for headless/API loads. Explicit REST,
+            // CLI or remembered UI values below always win.
+            if overrides.parallel_slots.is_none() {
+                process_config.parallel_slots = 1;
+            }
+            if overrides.kv_cache_precision.is_none()
+                && overrides.cache_type_k.is_none()
+                && overrides.cache_type_v.is_none()
+            {
+                process_config.kv_cache_precision = "f16".to_string();
+                process_config.cache_type_k = "f16".to_string();
+                process_config.cache_type_v = "f16".to_string();
+            }
+            if overrides.kv_unified.is_none() {
+                process_config.kv_unified = true;
+            }
+            if overrides.reasoning_mode.is_none() {
+                process_config.reasoning_mode = "off".to_string();
+            }
+            if overrides.reasoning_preserve.is_none() {
+                process_config.reasoning_preserve = false;
+            }
+            if overrides.extra_args.is_none() {
+                process_config.extra_args =
+                    with_agent_stability_sampling(&process_config.extra_args);
+            }
+            if model.supports_mtp
+                && overrides.draft_model_path.is_none()
+                && overrides.spec_type.is_none()
+                && overrides.spec_draft_n_max.is_none()
+            {
+                process_config.draft_model_path.clear();
+                process_config.spec_type = "draft-mtp".to_string();
+                process_config.spec_draft_n_max = 2;
+            }
+        }
         if let Some(gpu_layers) = overrides.gpu_layers {
             process_config.gpu_layers = gpu_layers;
         }
@@ -1248,11 +1426,15 @@ async fn backend_load_model_with_overrides_internal(
         if let Some(rope_freq_scale) = overrides.rope_freq_scale {
             process_config.rope_freq_scale = rope_freq_scale.max(0.0);
         }
+        if let Some(kv_cache_precision) = overrides.kv_cache_precision.as_ref() {
+            process_config.kv_cache_precision =
+                crate::engine::process::normalize_kv_cache_precision(kv_cache_precision);
+        }
         if let Some(cache_type_k) = overrides.cache_type_k.as_ref() {
-            process_config.cache_type_k = cache_type_k.trim().to_string();
+            process_config.cache_type_k = cache_type_k.trim().to_ascii_lowercase();
         }
         if let Some(cache_type_v) = overrides.cache_type_v.as_ref() {
-            process_config.cache_type_v = cache_type_v.trim().to_string();
+            process_config.cache_type_v = cache_type_v.trim().to_ascii_lowercase();
         }
         if let Some(kv_unified) = overrides.kv_unified {
             process_config.kv_unified = kv_unified;
@@ -1318,8 +1500,10 @@ async fn backend_load_model_with_overrides_internal(
             process_config.draft_p_min = draft_p_min;
         }
         if let Some(extra_args) = overrides.extra_args.as_ref() {
-            process_config.extra_args = extra_args.clone();
+            process_config.extra_args = crate::engine::process::strip_cache_type_args(extra_args);
         }
+        process_config.extra_args =
+            crate::engine::process::strip_cache_type_args(&process_config.extra_args);
 
         let mut forced_jinja_for_tool_profile = false;
         if profile_needs_jinja(&effective_profile) && !process_config.use_jinja {
@@ -1422,6 +1606,7 @@ async fn backend_load_model_with_overrides_internal(
                 .clone()
                 .filter(|value| !value.trim().is_empty()),
             extra_args: process_config.extra_args.clone(),
+            kv_cache_precision: process_config.kv_cache_precision.clone(),
             cache_type_k: process_config.cache_type_k.clone(),
             cache_type_v: process_config.cache_type_v.clone(),
             kv_unified: process_config.kv_unified,
@@ -1487,7 +1672,11 @@ async fn backend_load_model_with_overrides_internal(
             if let (Some(loaded), Some(last_preview)) =
                 (s.loaded_model.clone(), s.last_launch_preview.as_ref())
             {
-                let model_matches = names_match(&loaded, &model.filename);
+                let model_matches = s
+                    .loaded_model_ref
+                    .as_ref()
+                    .map(|runtime_ref| runtime_ref.matches_local_path(&model.path))
+                    .unwrap_or_else(|| names_match(&loaded, &model.filename));
                 let loaded_context = s.model_stats.as_ref().map(|stats| stats.context_size);
                 let exact_launch_matches = preview_matches_effective_launch(
                     last_preview,
@@ -1504,6 +1693,9 @@ async fn backend_load_model_with_overrides_internal(
                     config.use_jinja,
                     config.reasoning_mode.as_deref(),
                     config.reasoning_preserve,
+                    &config.kv_cache_precision,
+                    &config.cache_type_k,
+                    &config.cache_type_v,
                     &config.draft_model_path,
                     &config.spec_type,
                     config.spec_draft_n_max,
@@ -1747,19 +1939,27 @@ async fn backend_load_model_with_overrides_internal(
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("\n");
-            let msg = format!(
-                "llama-server crashed on startup. Exit: {}. Crash report: {}\n{}",
-                exit_status.as_deref().unwrap_or("unknown"),
-                report_path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "not written".to_string()),
-                if last_lines.is_empty() {
-                    "No stderr output captured.".to_string()
-                } else {
-                    last_lines
-                }
-            );
+            let bf16_selected = preview.as_ref().is_some_and(|preview| {
+                preview.cache_type_k.as_deref() == Some("bf16")
+                    || preview.cache_type_v.as_deref() == Some("bf16")
+            });
+            let msg = if bf16_selected && stderr_reports_unsupported_bf16_cache(&stderr) {
+                "The selected backend does not support BF16 KV cache. Select FP16, Q8_0, Q4_0 or update the backend.".to_string()
+            } else {
+                format!(
+                    "llama-server crashed on startup. Exit: {}. Crash report: {}\n{}",
+                    exit_status.as_deref().unwrap_or("unknown"),
+                    report_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "not written".to_string()),
+                    if last_lines.is_empty() {
+                        "No stderr output captured.".to_string()
+                    } else {
+                        last_lines
+                    }
+                )
+            };
             tracing::error!("{msg}");
             emit_load_progress(&app_handle, "error", &msg, 0.0, true, Some(msg.clone()));
             clear_runtime_after_backend_exit(&mut s, Some(msg.clone()));
@@ -1863,12 +2063,17 @@ async fn backend_load_model_with_overrides_internal(
             }
         }
         s.loaded_model = Some(model_filename.clone());
+        s.loaded_model_ref = Some(crate::models::runtime_ref::RuntimeModelRef::from_launch(
+            &model_filename,
+            &launch_preview,
+        ));
         s.process.set_state_running();
         s.request_scheduler = std::sync::Arc::new(crate::engine::scheduler::RequestScheduler::new(
             launch_preview.parallel_slots,
         ));
         s.last_known_good_config = Some(launch_preview);
         s.last_model_restore = Some(restore_snapshot);
+        s.image_queue_blocked_reason = None;
         s.last_startup_duration_ms = Some(start.elapsed().as_millis() as u64);
     }
 
@@ -2102,6 +2307,10 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                     .map(|path| path.to_string_lossy().to_string())
             });
             let mmproj_available = mmproj_candidate_path.is_some();
+            let mtp_companion_candidate_path =
+                crate::models::scanner::find_mtp_companion_for_model(&m.path)
+                    .map(|path| path.to_string_lossy().to_string());
+            let mtp_companion_available = mtp_companion_candidate_path.is_some();
             let vision_runtime_ready = is_loaded
                 && last_launch_preview
                     .as_ref()
@@ -2121,6 +2330,9 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                 family: m.profile.family.to_string(),
                 supports_tools,
                 supports_reasoning,
+                supports_mtp: m.supports_mtp,
+                mtp_companion_available,
+                mtp_companion_candidate_path,
                 supports_vision: m.profile.supports_vision,
                 supports_parallel_tools: m.profile.supports_parallel_tools,
                 context_window: if is_loaded {
@@ -2273,6 +2485,9 @@ async fn list_active_external_provider_models(state: SharedState) -> Option<Vec<
                     family: provider.name.clone(),
                     supports_tools: false,
                     supports_reasoning: false,
+                    supports_mtp: false,
+                    mtp_companion_available: false,
+                    mtp_companion_candidate_path: None,
                     supports_vision: false,
                     supports_parallel_tools: false,
                     context_window: context,
@@ -2398,7 +2613,32 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
     };
 
     if let Some(shutdown) = pending {
+        publish_model_load_progress(
+            &state,
+            crate::state::ModelLoadState::Unloading,
+            "unloading",
+            "Stopping llama-server and releasing the model...",
+            0.35,
+            false,
+            None,
+        )
+        .await;
         shutdown.complete().await;
+        publish_model_load_progress(
+            &state,
+            crate::state::ModelLoadState::Unloading,
+            "unloading",
+            "llama-server stopped; finalizing runtime state...",
+            0.85,
+            false,
+            None,
+        )
+        .await;
+    } else {
+        tracing::info!(
+            model = ?unloaded_model,
+            "Model unload found no live child process; treating it as a clean stop"
+        );
     }
 
     {
@@ -2505,6 +2745,7 @@ pub async fn collect_process_status(state: SharedState) -> Result<ProcessStatusI
         is_running,
         _port,
         loaded_model,
+        loaded_model_ref,
         previous_model,
         crash_count,
         configured_server_path,
@@ -2559,6 +2800,7 @@ pub async fn collect_process_status(state: SharedState) -> Result<ProcessStatusI
             is_running,
             s.process.port(),
             s.loaded_model.clone(),
+            s.loaded_model_ref.clone(),
             s.previous_model.clone(),
             s.process.crash_count(),
             s.config.process.llama_server_path.clone(),
@@ -2723,6 +2965,7 @@ pub async fn collect_process_status(state: SharedState) -> Result<ProcessStatusI
     Ok(ProcessStatusInfo {
         state: state_str,
         model: effective_loaded_model,
+        model_ref: loaded_model_ref,
         previous_model,
         crash_count,
         server_version,
@@ -3157,6 +3400,11 @@ pub struct ModelInfo {
     pub family: String,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
+    /// Native self-MTP capability verified from the GGUF tensor table.
+    pub supports_mtp: bool,
+    /// A conservative exact-family MTP-only GGUF was found beside the target.
+    pub mtp_companion_available: bool,
+    pub mtp_companion_candidate_path: Option<String>,
     pub supports_vision: bool,
     pub supports_parallel_tools: bool,
     pub context_window: Option<u32>,
@@ -3197,6 +3445,7 @@ pub struct ModelInfo {
 pub struct ProcessStatusInfo {
     pub state: String,
     pub model: Option<String>,
+    pub model_ref: Option<crate::models::runtime_ref::RuntimeModelRef>,
     pub previous_model: Option<String>,
     pub model_load_state: String,
     pub model_load_progress: Option<LoadProgress>,

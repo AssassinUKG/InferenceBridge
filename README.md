@@ -50,9 +50,11 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
 - Auto-detect local model directories and scan for `.gguf` files
 - Load and unload models from the GUI or API
 - Shared desktop UI and OpenAI-compatible API on the same local app state
+- Windows notification-area icon for GUI and headless service mode; launching
+  IB again opens the already-running instance instead of competing for its port
 - Streaming chat, session history, and context monitoring
 - Vision image paste support for compatible models
-- Experimental validated Qwen-Image native runner foundation with cancellable, measured in-chat progress
+- Validated Qwen-Image generation with reference images, measured progress, a dedicated Image Jobs workspace, and an OpenAI-style shared queue/API
 - Interactive in-app API editor and logs workspace
 - Optional API key protection for the public endpoint
 
@@ -67,6 +69,15 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
 
 If you already have GGUF files on disk, add their folder under `Settings > Model Directories`.
 
+### Windows tray and headless mode
+
+On Windows, `inference-bridge serve` runs as one hidden, tray-capable IB
+instance. The **IB** icon confirms that the API is still running. Left-click it
+to open the full interface; right-click it for status and **Exit
+InferenceBridge**. Closing the window hides it back to the notification area.
+Launching InferenceBridge again focuses this same API/model instance, so a
+HelixClaw-started service does not create a second process or port conflict.
+
 ### Restart-safe model downloads
 
 InferenceBridge saves model download jobs and writes incoming data to `.part` files. Closing and reopening the app automatically resumes transfers that were active. Downloads you explicitly paused remain paused until you choose **Resume** in Download Manager; cancelling or discarding a transfer removes its partial file and prevents it from returning.
@@ -75,11 +86,13 @@ If Windows temporarily blocks deletion, the job is shown as **Cleanup pending** 
 
 The partial file length on disk is treated as the source of truth, so restored progress reflects bytes that were actually written. If a partial file predates this job registry, reselecting the exact repository file once supplies its missing source URL and resumes it instead of discarding the existing bytes.
 
-### Template and metadata updates without model downloads
+### Revision-aware model and companion updates
 
-For a local model linked to a Hugging Face repository, the Models page can check for newer chat templates and small tokenizer/config files without touching the GGUF weights. Choose **Check HF files** for one model, review the update state, then choose **Update HF files** to apply a detected change. Reload an active model after a template update so llama.cpp reads the new Jinja file.
+For a local model linked to a Hugging Face repository, the Models page separately checks small inference companion files and large model files. Choose **Check HF files** to review and atomically apply template/config/processor changes. Choose **Check model files** to verify the installed GGUF, matching vision projector, and any configured external MTP/draft GGUF; IB shows the exact files, revision, and total size before asking whether to download.
 
-InferenceBridge follows a quantized repository's declared upstream base model when available, records the exact source repository and commit, accepts only `chat_template.jinja`, `tokenizer_config.json`, `config.json`, `generation_config.json`, and `special_tokens_map.json`, and caps every file at 2 MiB. It also recognises templates stored inside `tokenizer_config.json`. Each applied update keeps the previous snapshot available through **Restore previous**; model weights and arbitrary repository files are always blocked from this updater.
+InferenceBridge follows a quantized repository's declared upstream base model when available and records the exact source repository and commit. The small-file snapshot covers Jinja/JSON chat templates plus tokenizer, generation, processor, preprocessor, video-preprocessor, special-token, and architecture configs; every file is capped at 2 MiB and stale files removed upstream are retired locally. Each applied companion update keeps the previous snapshot available through **Restore previous**.
+
+Weights and projectors never change silently. A confirmed model-bundle update is pinned to one commit, streams to a partial file, verifies the Hugging Face LFS SHA-256 identity, and switches only after verification. Replaced files keep a `.ib-previous` copy beside the model.
 
 ## OpenAI-Compatible API
 
@@ -106,6 +119,12 @@ If you set an API key in Settings, pass it as a Bearer token. Anthropic-compatib
 | `POST` | `/v1/responses` | OpenAI Responses-style completions |
 | `POST` | `/v1/embeddings` | OpenAI-style embeddings, proxied to the loaded llama-server |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible chat |
+| `GET` | `/v1/images/capabilities` | Discover the configured image engine, presets, and current availability |
+| `POST` | `/v1/images/generations` | Generate immediately or enqueue with `Prefer: respond-async` |
+| `GET` | `/v1/images/generations` | List the active, FIFO queued, and recent image jobs |
+| `GET` | `/v1/images/generations/{id}` | Read image progress, ETA, result, and chat-restore state |
+| `DELETE` | `/v1/images/generations/{id}` | Cancel a queued or running image job |
+| `GET` | `/v1/images/events` | Stream shared image queue/job updates over SSE |
 | `POST` | `/v1/reliability/agent-action/validate` | Clean, repair, and validate strict agent action JSON |
 | `GET` | `/v1/context/status` | Context and KV-cache status |
 | `GET` | `/v1/runtime/doctor` | Local provider preflight diagnostics |
@@ -113,6 +132,20 @@ If you set an API key in Settings, pass it as a Bearer token. Anthropic-compatib
 | `POST` | `/v1/sessions` | Create a chat session |
 | `DELETE` | `/v1/sessions/{id}` | Delete a chat session |
 | `GET` | `/v1/sessions/{id}/messages` | Get session messages |
+
+For a queue-visible image job:
+
+```bash
+curl -X POST "http://127.0.0.1:8800/v1/images/generations" \
+  -H "Content-Type: application/json" \
+  -H "Prefer: respond-async" \
+  -H "Idempotency-Key: project-card-001" \
+  -d "{\"prompt\":\"A polished architecture illustration of a local AI runtime\",\"size\":\"1024x1024\",\"quality\":\"quality\",\"metadata\":{\"client\":\"mauler\",\"correlation_id\":\"project:card:001\"}}"
+```
+
+The response includes the job ID, queue position, progress/status URL, SSE
+events URL, and cancellation URL. Reference images can be supplied as
+`reference_image` with a data URL/base64 payload or a public HTTP(S) URL.
 
 ### OpenAI Provider Mode
 
@@ -204,6 +237,9 @@ thinking/tool presets, vision projector, and MTP requirements, see
 The measured Qwen-Image-2512 decision, native runtime design, progress contract,
 and staged chat swap/restore plan are in
 [docs/22-image-generation-integration-plan.md](docs/22-image-generation-integration-plan.md).
+The OpenAI-compatible image API, shared visible job queue, live updates, and
+the remaining Mauler client integration/certification work are tracked in
+[docs/23-image-generation-api-queue-plan.md](docs/23-image-generation-api-queue-plan.md).
 
 ## Configuration
 
@@ -225,6 +261,7 @@ host = "127.0.0.1"
 port = 8800
 api_key = ""
 autostart = true
+api_model_autoload_enabled = false
 
 [models]
 scan_dirs = [
@@ -315,8 +352,15 @@ That will run the `Release` workflow and create a draft release with platform in
 - [docs/05-inference-runtime-roadmap.md](docs/05-inference-runtime-roadmap.md)
 - [docs/08-local-provider-runtime-improvement-plan.md](docs/08-local-provider-runtime-improvement-plan.md)
 - [docs/09-agent-reliability-tracker.md](docs/09-agent-reliability-tracker.md)
+- [docs/11-benchmark-section-plan.md](docs/11-benchmark-section-plan.md) — canonical benchmark scope and status
+- [docs/15-next-work-checklist.md](docs/15-next-work-checklist.md) — current cross-feature work tracker
 - [docs/20-tess-4-27b-runtime-guide.md](docs/20-tess-4-27b-runtime-guide.md)
+- [docs/21-chaty-to-inferencebridge-integration-plan.md](docs/21-chaty-to-inferencebridge-integration-plan.md) — adopted Chaty UI scope and exclusions
 - [docs/22-image-generation-integration-plan.md](docs/22-image-generation-integration-plan.md)
+- [docs/23-image-generation-api-queue-plan.md](docs/23-image-generation-api-queue-plan.md)
+
+Superseded plans remain in `docs/` as clearly labelled historical context; they
+are not active implementation checklists.
 
 ## License
 

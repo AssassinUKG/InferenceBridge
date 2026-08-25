@@ -13,6 +13,9 @@ host = "127.0.0.1"
 autostart = true
 default_ctx_size = 32768
 tool_argument_repair_enabled = true
+# Ordinary chat/completion calls reuse the active model by default. Set true
+# only when API clients are allowed to load or switch the managed model.
+api_model_autoload_enabled = false
 # Empty or omitted means no Bearer auth is required.
 api_key = ""
 # Optional server defaults can be added when needed:
@@ -25,6 +28,37 @@ api_key = ""
 # Add absolute model directories here. Leave empty to let the app auto-detect
 # common LM Studio / Hugging Face cache locations.
 scan_dirs = []
+
+[desktop_tools]
+# Chat tools are disabled until the user chooses a mode in the composer.
+# Valid modes: off, read_only, developer, custom.
+mode = "off"
+# Local path tools are not exposed until at least one existing absolute folder
+# is approved. The UI canonicalizes these paths before saving them.
+allowed_roots = []
+# Explicit escape hatch. Sensitive files remain blocked and risky operations
+# still require one-call approval.
+allow_outside_roots = false
+# Emergency/autonomous override. Enables every built-in tool and all paths,
+# and skips per-call approval for network, writes and terminal commands.
+# Keep this false unless you explicitly want the model to act as your account.
+full_access_override = false
+max_file_bytes = 1048576
+max_tool_calls = 8
+timeout_seconds = 30
+# Individual switches are used by Custom mode.
+read_file = true
+list_directory = true
+search_files = true
+inspect_json = true
+fetch_url = false
+git_tools = true
+write_file = false
+terminal = false
+# MCP configuration is reserved for the audited connector phase. Enabling
+# ordinary chat tools does not start an MCP server.
+mcp_enabled = false
+mcp_servers = []
 
 [process]
 llama_server_path = ""
@@ -55,8 +89,11 @@ template_mode = "repo"
 # custom_template_path = "C:\\path\\to\\template.jinja"
 # Model-specific template kwargs only; use reasoning_mode for thinking on/off.
 # chat_template_kwargs_json = "{}"
-cache_type_k = "q8_0"
-cache_type_v = "q8_0"
+# Leave KV precision on auto to use the backend default. Per-model settings can
+# select f16, bf16, q8_0, q4_0, or custom K/V types.
+kv_cache_precision = "f16"
+cache_type_k = "f16"
+cache_type_v = "f16"
 kv_unified = true
 no_warmup = false
 ctx_shift = false

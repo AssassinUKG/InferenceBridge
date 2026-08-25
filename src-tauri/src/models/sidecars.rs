@@ -1,20 +1,27 @@
 //! Revision-aware Hugging Face metadata and chat-template updates.
 //!
 //! Model weights are deliberately outside this module. Only a short allowlist
-//! of small tokenizer/config files can be fetched, each with a hard size cap.
+//! of small tokenizer/processor/config files can be fetched, each with a hard
+//! size cap. Weight and projector updates use the explicit model downloader.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 pub const HF_SIDECAR_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const HF_SIDECAR_DEFAULT_FILES: &[&str] = &[
     "tokenizer_config.json",
     "config.json",
+    "configuration.json",
     "generation_config.json",
     "special_tokens_map.json",
+    "added_tokens.json",
+    "processor_config.json",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+    "chat_template.json",
 ];
 const CANONICAL_TEMPLATE_FILE: &str = "chat_template.jinja";
 
@@ -204,10 +211,16 @@ pub fn is_allowed_hf_sidecar_path(path: &str) -> bool {
     matches!(
         filename.as_str(),
         "chat_template.jinja"
+            | "chat_template.json"
             | "tokenizer_config.json"
             | "config.json"
+            | "configuration.json"
             | "generation_config.json"
             | "special_tokens_map.json"
+            | "added_tokens.json"
+            | "processor_config.json"
+            | "preprocessor_config.json"
+            | "video_preprocessor_config.json"
     )
 }
 
@@ -477,7 +490,9 @@ fn upstream_base_repo(tags: &[String], linked_has_template_metadata: bool) -> Op
 
 fn descriptor_has_template_metadata(descriptor: &HfRepoDescriptor) -> bool {
     choose_repo_file(&descriptor.siblings, CANONICAL_TEMPLATE_FILE, None).is_some()
+        || choose_repo_file(&descriptor.siblings, "chat_template.json", None).is_some()
         || choose_repo_file(&descriptor.siblings, "tokenizer_config.json", None).is_some()
+        || choose_repo_file(&descriptor.siblings, "processor_config.json", None).is_some()
 }
 
 async fn fetch_small_file(
@@ -586,18 +601,31 @@ fn template_from_named_collection(value: &serde_json::Value) -> Option<String> {
 }
 
 fn extract_tokenizer_chat_template(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    extract_json_chat_template("tokenizer_config.json", bytes, true)
+}
+
+fn extract_json_chat_template(
+    source: &str,
+    bytes: &[u8],
+    require_chat_template_key: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let config = serde_json::from_slice::<serde_json::Value>(bytes)
-        .map_err(|error| format!("Rejected invalid tokenizer_config.json: {error}"))?;
-    let Some(value) = config.get("chat_template") else {
-        return Ok(None);
+        .map_err(|error| format!("Rejected invalid {source}: {error}"))?;
+    let value = match config.get("chat_template") {
+        Some(value) => value,
+        None if require_chat_template_key => return Ok(None),
+        None => &config,
     };
     let Some(template) = template_from_named_collection(value) else {
-        return Err(
-            "tokenizer_config.json contains an unsupported chat_template shape".to_string(),
-        );
+        if require_chat_template_key {
+            return Err(format!(
+                "{source} contains an unsupported chat_template shape"
+            ));
+        }
+        return Ok(None);
     };
     let bytes = template.into_bytes();
-    validate_template("tokenizer_config.json#chat_template", &bytes)?;
+    validate_template(&format!("{source}#chat_template"), &bytes)?;
     Ok(Some(bytes))
 }
 
@@ -664,16 +692,33 @@ async fn fetch_remote_bundle(
     });
     let template = if standalone_template.is_some() {
         standalone_template
-    } else if let Some(tokenizer) = assets
-        .iter()
-        .find(|asset| basename_lower(&asset.source_path) == "tokenizer_config.json")
-    {
-        extract_tokenizer_chat_template(&tokenizer.bytes)?.map(|bytes| RemoteTemplate {
-            source: "tokenizer_config.json#chat_template".to_string(),
-            bytes,
-        })
     } else {
-        None
+        let mut extracted = None;
+        for (filename, require_key) in [
+            ("chat_template.json", false),
+            ("processor_config.json", true),
+            ("tokenizer_config.json", true),
+        ] {
+            let Some(asset) = assets
+                .iter()
+                .find(|asset| basename_lower(&asset.source_path) == filename)
+            else {
+                continue;
+            };
+            let candidate = if filename == "tokenizer_config.json" {
+                extract_tokenizer_chat_template(&asset.bytes)?
+            } else {
+                extract_json_chat_template(filename, &asset.bytes, require_key)?
+            };
+            if let Some(bytes) = candidate {
+                extracted = Some(RemoteTemplate {
+                    source: format!("{filename}#chat_template"),
+                    bytes,
+                });
+                break;
+            }
+        }
+        extracted
     };
 
     let found_names = assets
@@ -706,7 +751,54 @@ fn file_differs(path: &Path, bytes: &[u8]) -> bool {
     std::fs::read(path).map_or(true, |current| current != bytes)
 }
 
-fn bundle_change_count(repo_id: &str, bundle: &RemoteBundle) -> usize {
+fn snapshot_removed_paths(previous: &SnapshotRecord, next: &SnapshotRecord) -> Vec<String> {
+    let next_paths = next
+        .files
+        .iter()
+        .map(|file| file.source_path.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    previous
+        .files
+        .iter()
+        .filter(|file| !next_paths.contains(&file.source_path.to_ascii_lowercase()))
+        .filter(|file| is_allowed_hf_sidecar_path(&file.source_path))
+        .map(|file| file.source_path.clone())
+        .collect()
+}
+
+fn bundle_removed_paths(previous: Option<&SnapshotRecord>, bundle: &RemoteBundle) -> Vec<String> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let remote_paths = bundle
+        .assets
+        .iter()
+        .filter(|asset| {
+            !asset
+                .source_path
+                .to_ascii_lowercase()
+                .ends_with("chat_template.jinja")
+        })
+        .map(|asset| asset.source_path.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    let mut removed = previous
+        .files
+        .iter()
+        .filter(|file| !remote_paths.contains(&file.source_path.to_ascii_lowercase()))
+        .filter(|file| is_allowed_hf_sidecar_path(&file.source_path))
+        .map(|file| file.source_path.clone())
+        .collect::<Vec<_>>();
+    if previous.template.is_some() && bundle.template.is_none() {
+        removed.push(CANONICAL_TEMPLATE_FILE.to_string());
+    }
+    removed
+}
+
+fn bundle_change_count(
+    repo_id: &str,
+    bundle: &RemoteBundle,
+    previous: Option<&SnapshotRecord>,
+) -> usize {
     let files = bundle
         .assets
         .iter()
@@ -724,7 +816,7 @@ fn bundle_change_count(repo_id: &str, bundle: &RemoteBundle) -> usize {
             &template.bytes,
         ))
     });
-    files + template
+    files + template + bundle_removed_paths(previous, bundle).len()
 }
 
 fn snapshot_asset_path(snapshot_root: &Path, source_path: &str) -> PathBuf {
@@ -735,7 +827,7 @@ fn store_remote_snapshot(
     repo_id: &str,
     bundle: &RemoteBundle,
 ) -> Result<(String, SnapshotRecord), String> {
-    let snapshot_id = format!("remote-{}", bundle.revision);
+    let snapshot_id = format!("remote-v{}-{}", SCHEMA_VERSION, bundle.revision);
     let root = snapshot_dir(repo_id, &snapshot_id);
     let record_path = snapshot_record_path(repo_id, &snapshot_id);
     if record_path.exists() {
@@ -860,29 +952,123 @@ fn capture_legacy_snapshot(
     Ok(Some((snapshot_id, record)))
 }
 
+fn legacy_snapshot_shape(
+    repo_id: &str,
+    preferred_template_path: Option<&str>,
+) -> Option<SnapshotRecord> {
+    let files = HF_SIDECAR_DEFAULT_FILES
+        .iter()
+        .filter(|filename| hf_sidecar_cache_path(repo_id, filename).exists())
+        .map(|filename| SnapshotFile {
+            source_path: filename.to_string(),
+            snapshot_path: String::new(),
+            size_bytes: 0,
+        })
+        .collect::<Vec<_>>();
+    let template_exists = std::iter::once(canonical_template_cache_path(repo_id))
+        .chain(
+            preferred_template_path
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|path| hf_template_cache_path(repo_id, path)),
+        )
+        .any(|path| path.exists());
+    if files.is_empty() && !template_exists {
+        return None;
+    }
+    Some(SnapshotRecord {
+        schema_version: SCHEMA_VERSION,
+        repo_id: repo_id.to_string(),
+        source_repo_id: None,
+        revision: "unmanaged-local-cache".to_string(),
+        created_at: String::new(),
+        files,
+        template: template_exists.then(|| SnapshotTemplate {
+            source: "unmanaged-local-cache".to_string(),
+            snapshot_path: String::new(),
+            size_bytes: 0,
+        }),
+    })
+}
+
 fn activate_snapshot(
     repo_id: &str,
     snapshot_id: &str,
     record: &SnapshotRecord,
+    replacing: Option<&SnapshotRecord>,
 ) -> Result<(), String> {
     let root = snapshot_dir(repo_id, snapshot_id);
+    let mut ready_files = Vec::with_capacity(record.files.len());
     for file in &record.files {
+        if !is_allowed_hf_sidecar_path(&file.source_path) {
+            return Err(format!(
+                "Snapshot contains a blocked sidecar path: {}",
+                file.source_path
+            ));
+        }
         let source = root.join(&file.snapshot_path);
         let bytes = std::fs::read(&source)
             .map_err(|error| format!("Failed to read snapshot {}: {error}", source.display()))?;
-        atomic_write(&hf_sidecar_cache_path(repo_id, &file.source_path), &bytes)?;
+        if file.source_path.to_ascii_lowercase().ends_with(".json") {
+            validate_json_sidecar(&file.source_path, &bytes)?;
+        }
+        ready_files.push((file.source_path.clone(), bytes));
     }
-    if let Some(template) = record.template.as_ref() {
+    let ready_template = if let Some(template) = record.template.as_ref() {
         let source = root.join(&template.snapshot_path);
         let bytes = std::fs::read(&source)
             .map_err(|error| format!("Failed to read snapshot {}: {error}", source.display()))?;
         validate_template(&template.source, &bytes)?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    for (source_path, bytes) in ready_files {
+        atomic_write(&hf_sidecar_cache_path(repo_id, &source_path), &bytes)?;
+    }
+    if let Some(bytes) = ready_template {
         atomic_write(&canonical_template_cache_path(repo_id), &bytes)?;
+    }
+
+    if let Some(previous) = replacing {
+        for path in snapshot_removed_paths(previous, record) {
+            let destination = hf_sidecar_cache_path(repo_id, &path);
+            if destination.exists() {
+                std::fs::remove_file(&destination).map_err(|error| {
+                    format!(
+                        "Failed to remove retired sidecar {}: {error}",
+                        destination.display()
+                    )
+                })?;
+            }
+        }
+        if previous.template.is_some() && record.template.is_none() {
+            let destination = canonical_template_cache_path(repo_id);
+            if destination.exists() {
+                std::fs::remove_file(&destination).map_err(|error| {
+                    format!(
+                        "Failed to remove retired template {}: {error}",
+                        destination.display()
+                    )
+                })?;
+            }
+        }
     }
     Ok(())
 }
 
-fn result_rows(repo_id: &str, bundle: &RemoteBundle, apply: bool) -> Vec<HfSidecarSyncFile> {
+fn result_rows(
+    repo_id: &str,
+    bundle: &RemoteBundle,
+    previous: Option<&SnapshotRecord>,
+    apply: bool,
+) -> Vec<HfSidecarSyncFile> {
+    let removed_paths = bundle_removed_paths(previous, bundle);
+    let removed_names = removed_paths
+        .iter()
+        .map(|path| basename_lower(path))
+        .collect::<HashSet<_>>();
     let mut rows = Vec::new();
     for asset in bundle.assets.iter().filter(|asset| {
         !asset
@@ -929,14 +1115,32 @@ fn result_rows(repo_id: &str, bundle: &RemoteBundle, apply: bool) -> Vec<HfSidec
             message: Some("Effective llama.cpp Jinja template".to_string()),
         });
     }
+    for path in removed_paths {
+        let cached_path = if path == CANONICAL_TEMPLATE_FILE {
+            canonical_template_cache_path(repo_id)
+        } else {
+            hf_sidecar_cache_path(repo_id, &path)
+        };
+        rows.push(HfSidecarSyncFile {
+            repo_id: bundle.source_repo_id.clone(),
+            path,
+            cached_path: Some(cached_path.display().to_string()),
+            status: if apply { "removed" } else { "would_remove" }.to_string(),
+            message: Some("Retired upstream; removed with the revision snapshot.".to_string()),
+        });
+    }
     for path in &bundle.missing {
+        if removed_names.contains(&basename_lower(path)) {
+            continue;
+        }
         rows.push(HfSidecarSyncFile {
             repo_id: bundle.source_repo_id.clone(),
             path: path.clone(),
             cached_path: None,
             status: "missing".to_string(),
             message: Some(
-                "Not published by this repository; no model weights were requested.".to_string(),
+                "Not published by this repository; large model files are checked separately."
+                    .to_string(),
             ),
         });
     }
@@ -997,10 +1201,6 @@ pub async fn update_targets(
                 continue;
             }
         };
-        let changed = bundle_change_count(repo_id, &bundle);
-        if changed > 0 {
-            repos_with_updates += 1;
-        }
         let mut manifest = match read_manifest(repo_id) {
             Ok(manifest) => manifest,
             Err(error) => {
@@ -1014,6 +1214,19 @@ pub async fn update_targets(
                 continue;
             }
         };
+        let active_record = manifest
+            .active_snapshot
+            .as_deref()
+            .map(|snapshot| read_snapshot(repo_id, snapshot))
+            .transpose()
+            .map_err(|error| {
+                format!("Failed to read the active sidecar snapshot for {repo_id}: {error}")
+            })?
+            .or_else(|| legacy_snapshot_shape(repo_id, preferred_template_path.as_deref()));
+        let changed = bundle_change_count(repo_id, &bundle, active_record.as_ref());
+        if changed > 0 {
+            repos_with_updates += 1;
+        }
         manifest.remote_revision = Some(bundle.revision.clone());
         manifest.source_repo_id = Some(bundle.source_repo_id.clone());
         manifest.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
@@ -1026,7 +1239,12 @@ pub async fn update_targets(
                 .map(|template| template.source.clone());
         }
 
-        let rows = result_rows(repo_id, &bundle, apply && changed > 0);
+        let rows = result_rows(
+            repo_id,
+            &bundle,
+            active_record.as_ref(),
+            apply && changed > 0,
+        );
         if apply && changed > 0 {
             if manifest.active_snapshot.is_none() {
                 match capture_legacy_snapshot(repo_id, preferred_template_path.as_deref()) {
@@ -1049,6 +1267,13 @@ pub async fn update_targets(
             }
             let old_snapshot = manifest.active_snapshot.clone();
             let old_revision = manifest.active_revision.clone();
+            let old_record = old_snapshot
+                .as_deref()
+                .map(|snapshot| read_snapshot(repo_id, snapshot))
+                .transpose()
+                .map_err(|error| {
+                    format!("Failed to read rollback snapshot for {repo_id}: {error}")
+                })?;
             let (new_snapshot, record) = match store_remote_snapshot(repo_id, &bundle) {
                 Ok(value) => value,
                 Err(error) => {
@@ -1062,11 +1287,13 @@ pub async fn update_targets(
                     continue;
                 }
             };
-            if let Err(error) = activate_snapshot(repo_id, &new_snapshot, &record) {
-                if let Some(old_snapshot) = old_snapshot.as_deref() {
-                    if let Ok(old_record) = read_snapshot(repo_id, old_snapshot) {
-                        let _ = activate_snapshot(repo_id, old_snapshot, &old_record);
-                    }
+            if let Err(error) =
+                activate_snapshot(repo_id, &new_snapshot, &record, old_record.as_ref())
+            {
+                if let (Some(old_snapshot), Some(old_record)) =
+                    (old_snapshot.as_deref(), old_record.as_ref())
+                {
+                    let _ = activate_snapshot(repo_id, old_snapshot, old_record, Some(&record));
                 }
                 results.push(HfSidecarSyncFile {
                     repo_id: repo_id.clone(),
@@ -1084,10 +1311,10 @@ pub async fn update_targets(
             manifest.template_source = record.template.as_ref().map(|item| item.source.clone());
             manifest.update_available = false;
             if let Err(error) = write_json_atomic(&manifest_path(repo_id), &manifest) {
-                if let Some(old_snapshot) = old_snapshot.as_deref() {
-                    if let Ok(old_record) = read_snapshot(repo_id, old_snapshot) {
-                        let _ = activate_snapshot(repo_id, old_snapshot, &old_record);
-                    }
+                if let (Some(old_snapshot), Some(old_record)) =
+                    (old_snapshot.as_deref(), old_record.as_ref())
+                {
+                    let _ = activate_snapshot(repo_id, old_snapshot, old_record, Some(&record));
                 }
                 results.push(HfSidecarSyncFile {
                     repo_id: repo_id.clone(),
@@ -1114,7 +1341,7 @@ pub async fn update_targets(
 
     let files_updated = results
         .iter()
-        .filter(|result| result.status == "updated")
+        .filter(|result| matches!(result.status.as_str(), "updated" | "removed"))
         .count();
     let files_unchanged = results
         .iter()
@@ -1190,10 +1417,26 @@ pub fn get_cache_status(targets: Vec<SidecarTarget>) -> Result<Vec<HfSidecarCach
         } else {
             legacy_template.filter(|path| path.exists())
         };
-        let sidecar_cached_count = HF_SIDECAR_DEFAULT_FILES
-            .iter()
-            .filter(|path| hf_sidecar_cache_path(repo_id_value, path).exists())
-            .count();
+        let sidecar_cached_count = manifest
+            .active_snapshot
+            .as_deref()
+            .and_then(|snapshot| read_snapshot(repo_id_value, snapshot).ok())
+            .map(|record| {
+                record
+                    .files
+                    .iter()
+                    .filter(|file| {
+                        is_allowed_hf_sidecar_path(&file.source_path)
+                            && hf_sidecar_cache_path(repo_id_value, &file.source_path).exists()
+                    })
+                    .count()
+            })
+            .unwrap_or_else(|| {
+                HF_SIDECAR_DEFAULT_FILES
+                    .iter()
+                    .filter(|path| hf_sidecar_cache_path(repo_id_value, path).exists())
+                    .count()
+            });
         statuses.push(HfSidecarCacheStatus {
             filename: target.filename,
             repo_id: repo_id.clone(),
@@ -1266,10 +1509,18 @@ pub fn rollback_target(target: SidecarTarget) -> Result<HfSidecarRollbackSummary
         .clone()
         .ok_or_else(|| format!("No previous metadata/template snapshot exists for {repo_id}"))?;
     let record = read_snapshot(repo_id, &previous_snapshot)?;
-    activate_snapshot(repo_id, &previous_snapshot, &record)?;
-
     let replaced_snapshot = manifest.active_snapshot.clone();
     let replaced_revision = manifest.active_revision.clone();
+    let replaced_record = replaced_snapshot
+        .as_deref()
+        .map(|snapshot| read_snapshot(repo_id, snapshot))
+        .transpose()?;
+    activate_snapshot(
+        repo_id,
+        &previous_snapshot,
+        &record,
+        replaced_record.as_ref(),
+    )?;
     manifest.active_snapshot = Some(previous_snapshot);
     manifest.active_revision = Some(record.revision.clone());
     manifest.previous_snapshot = replaced_snapshot;
@@ -1292,8 +1543,10 @@ pub fn rollback_target(target: SidecarTarget) -> Result<HfSidecarRollbackSummary
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_repo_file, extract_tokenizer_chat_template, is_allowed_hf_sidecar_path,
-        template_from_named_collection, upstream_base_repo, HfRepoSibling,
+        bundle_removed_paths, choose_repo_file, extract_json_chat_template,
+        extract_tokenizer_chat_template, is_allowed_hf_sidecar_path,
+        template_from_named_collection, upstream_base_repo, HfRepoSibling, RemoteBundle,
+        SnapshotFile, SnapshotRecord, SnapshotTemplate,
     };
 
     #[test]
@@ -1301,7 +1554,13 @@ mod tests {
         assert!(is_allowed_hf_sidecar_path("chat_template.jinja"));
         assert!(is_allowed_hf_sidecar_path("tokenizer/chat_template.jinja"));
         assert!(is_allowed_hf_sidecar_path("config.json"));
+        assert!(is_allowed_hf_sidecar_path("processor_config.json"));
+        assert!(is_allowed_hf_sidecar_path(
+            "vision/video_preprocessor_config.json"
+        ));
+        assert!(is_allowed_hf_sidecar_path("chat_template.json"));
         assert!(!is_allowed_hf_sidecar_path("model-Q4_K_M.gguf"));
+        assert!(!is_allowed_hf_sidecar_path("tokenizer.json"));
         assert!(!is_allowed_hf_sidecar_path("../chat_template.jinja"));
         assert!(!is_allowed_hf_sidecar_path("folder\\config.json"));
     }
@@ -1343,6 +1602,52 @@ mod tests {
             template_from_named_collection(&named).as_deref(),
             Some("default")
         );
+
+        let json_file = br#"{"chat_template":"{% for message in messages %}{{ message.content }}{% endfor %}"}"#;
+        assert!(
+            extract_json_chat_template("chat_template.json", json_file, false)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn removed_sidecars_and_templates_are_part_of_the_next_snapshot() {
+        let previous = SnapshotRecord {
+            schema_version: 1,
+            repo_id: "owner/model".to_string(),
+            source_repo_id: Some("owner/model".to_string()),
+            revision: "old".to_string(),
+            created_at: String::new(),
+            files: vec![
+                SnapshotFile {
+                    source_path: "config.json".to_string(),
+                    snapshot_path: "files/config.json".to_string(),
+                    size_bytes: 1,
+                },
+                SnapshotFile {
+                    source_path: "processor_config.json".to_string(),
+                    snapshot_path: "files/processor_config.json".to_string(),
+                    size_bytes: 1,
+                },
+            ],
+            template: Some(SnapshotTemplate {
+                source: "chat_template.jinja".to_string(),
+                snapshot_path: "effective/chat_template.jinja".to_string(),
+                size_bytes: 1,
+            }),
+        };
+        let next = RemoteBundle {
+            source_repo_id: "owner/model".to_string(),
+            revision: "new".to_string(),
+            assets: Vec::new(),
+            template: None,
+            missing: Vec::new(),
+        };
+        let removed = bundle_removed_paths(Some(&previous), &next);
+        assert!(removed.contains(&"config.json".to_string()));
+        assert!(removed.contains(&"processor_config.json".to_string()));
+        assert!(removed.contains(&"chat_template.jinja".to_string()));
     }
 
     #[test]

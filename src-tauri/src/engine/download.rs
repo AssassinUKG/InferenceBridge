@@ -4,6 +4,8 @@
 //! Stores them in `%LOCALAPPDATA%/InferenceBridge/bin/`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use super::process::LlamaProcess;
@@ -12,9 +14,108 @@ use super::process::LlamaProcess;
 /// since some releases may not include Windows builds.
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
+const RELEASE_CHECK_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const RELEASE_CHECK_ERROR_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Default)]
+struct GithubReleaseCache {
+    releases: Option<Arc<Vec<GithubRelease>>>,
+    checked_at: Option<Instant>,
+    last_attempt_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+static GITHUB_RELEASE_CACHE: OnceLock<tokio::sync::Mutex<GithubReleaseCache>> = OnceLock::new();
+
+fn github_release_cache() -> &'static tokio::sync::Mutex<GithubReleaseCache> {
+    GITHUB_RELEASE_CACHE.get_or_init(|| tokio::sync::Mutex::new(GithubReleaseCache::default()))
+}
+
+/// Share one GitHub release lookup across the status badge, Settings, model
+/// controls, and the automatic updater. The mutex deliberately remains held
+/// during a refresh so simultaneous startup callers cannot stampede GitHub.
+async fn github_releases() -> anyhow::Result<Arc<Vec<GithubRelease>>> {
+    let now = Instant::now();
+    let mut cache = github_release_cache().lock().await;
+
+    if let (Some(releases), Some(checked_at)) = (&cache.releases, cache.checked_at) {
+        if now.duration_since(checked_at) < RELEASE_CHECK_CACHE_TTL {
+            return Ok(Arc::clone(releases));
+        }
+    }
+
+    if let (Some(last_attempt_at), Some(last_error)) = (cache.last_attempt_at, &cache.last_error) {
+        if now.duration_since(last_attempt_at) < RELEASE_CHECK_ERROR_TTL {
+            if let Some(releases) = &cache.releases {
+                return Ok(Arc::clone(releases));
+            }
+            return Err(anyhow::anyhow!(last_error.clone()));
+        }
+    }
+
+    cache.last_attempt_at = Some(now);
+    let client = reqwest::Client::builder()
+        .user_agent("InferenceBridge/0.1")
+        .timeout(Duration::from_secs(15))
+        .build()?;
+
+    match client.get(GITHUB_RELEASES_API).send().await {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => match response.json::<Vec<GithubRelease>>().await {
+                Ok(releases) => {
+                    let releases = Arc::new(releases);
+                    tracing::info!(
+                        release_count = releases.len(),
+                        refresh_after_minutes = RELEASE_CHECK_CACHE_TTL.as_secs() / 60,
+                        "Checked llama.cpp release packages"
+                    );
+                    cache.releases = Some(Arc::clone(&releases));
+                    cache.checked_at = Some(now);
+                    cache.last_error = None;
+                    Ok(releases)
+                }
+                Err(error) => cache_release_error(&mut cache, error.into()),
+            },
+            Err(error) => cache_release_error(&mut cache, error.into()),
+        },
+        Err(error) => cache_release_error(&mut cache, error.into()),
+    }
+}
+
+fn cache_release_error(
+    cache: &mut GithubReleaseCache,
+    error: anyhow::Error,
+) -> anyhow::Result<Arc<Vec<GithubRelease>>> {
+    let message = error.to_string();
+    cache.last_error = Some(message.clone());
+    if let Some(releases) = &cache.releases {
+        tracing::warn!(
+            error = %message,
+            retry_after_minutes = RELEASE_CHECK_ERROR_TTL.as_secs() / 60,
+            "Could not refresh llama.cpp packages; using the previous result"
+        );
+        return Ok(Arc::clone(releases));
+    }
+    Err(anyhow::anyhow!(message))
+}
 
 /// Version file stored alongside the binary.
 const VERSION_FILE: &str = "llama-server.version";
+const INSTALL_METADATA_FILE: &str = "llama-server.install.json";
+const PREVIOUS_RUNTIME_DIR: &str = "bin-previous";
+const ROLLBACK_SWAP_DIR: &str = "bin-rollback-swap";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ManagedRuntimeInstall {
+    pub tag: String,
+    pub server_asset: String,
+    pub runtime_asset: Option<String>,
+    pub backend_flavor: String,
+    pub server_sha256: String,
+    pub runtime_sha256: Option<String>,
+    pub installed_at: String,
+    pub feature_probe: Option<super::process::LlamaFlagSupport>,
+}
 
 /// Patterns that match llama-server binary archives (contain llama-server.exe).
 /// `cudart-*` packages are excluded — they only contain CUDA runtime DLLs.
@@ -22,9 +123,13 @@ fn server_binary_patterns() -> Vec<&'static str> {
     if cfg!(target_os = "windows") {
         if cfg!(target_arch = "x86_64") {
             vec![
-                "llama-b*-bin-win-cuda",     // CUDA build with server binary
-                "llama-b*-bin-win-avx2-x64", // CPU/AVX2 build
-                "llama-b*-bin-win*x64",      // Any Windows x64 build
+                // Prefer CUDA 12.4 for broad NVIDIA compatibility. Keep CUDA
+                // 13.3 as a fallback without relying on GitHub asset ordering.
+                "llama-b*-bin-win-cuda-12.4-x64",
+                "llama-b*-bin-win-cuda-13.3-x64",
+                "llama-b*-bin-win-cuda",     // Future CUDA package version
+                "llama-b*-bin-win-cpu-x64",  // Current CPU package name
+                "llama-b*-bin-win-avx2-x64", // Older CPU package name
             ]
         } else {
             vec!["llama-b*-bin-win-arm64"]
@@ -36,25 +141,21 @@ fn server_binary_patterns() -> Vec<&'static str> {
     }
 }
 
-/// Patterns for CUDA runtime DLL packages (no llama-server.exe inside).
-fn cuda_runtime_patterns() -> Vec<&'static str> {
-    vec!["cudart-llama*win*cuda*x64"]
-}
-
 /// Get the asset patterns for a specific backend preference.
-/// Returns (server_patterns, cuda_runtime_patterns).
+/// Pipe-separated patterns are ordered by preference.
 pub fn asset_pattern_for(backend: &str) -> String {
     match backend {
         "cuda" => {
             if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
-                "llama-b*-bin-win-cuda|llama-b*-bin-win*x64".to_string()
+                "llama-b*-bin-win-cuda-12.4-x64|llama-b*-bin-win-cuda-13.3-x64|llama-b*-bin-win-cuda"
+                    .to_string()
             } else {
                 server_binary_patterns().first().unwrap_or(&"").to_string()
             }
         }
         "cpu" | "avx2" => {
             if cfg!(target_os = "windows") {
-                "llama-b*-bin-win-avx2-x64".to_string()
+                "llama-b*-bin-win-cpu-x64|llama-b*-bin-win-avx2-x64".to_string()
             } else {
                 "llama-b*-bin-ubuntu-x64".to_string()
             }
@@ -68,19 +169,14 @@ pub fn asset_pattern_for(backend: &str) -> String {
 /// Pattern can be pipe-separated to try multiple patterns in order.
 /// Returns (tag, download_url, size).
 pub async fn find_release_asset(pattern: &str) -> anyhow::Result<(String, String, u64)> {
-    let client = reqwest::Client::builder()
-        .user_agent("InferenceBridge/0.1")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-
-    let releases: Vec<GithubRelease> = client.get(GITHUB_RELEASES_API).send().await?.json().await?;
+    let releases = github_releases().await?;
 
     let patterns: Vec<&str> = pattern.split('|').map(|p| p.trim()).collect();
 
-    for release in &releases {
+    for release in releases.iter() {
         for p in &patterns {
             if let Some(asset) = find_matching_asset(&release.assets, p) {
-                tracing::info!(
+                tracing::debug!(
                     version = %release.tag_name,
                     asset = %asset.name,
                     "Found matching server binary"
@@ -107,28 +203,55 @@ pub async fn find_release_asset(pattern: &str) -> anyhow::Result<(String, String
     ))
 }
 
-/// Find the CUDA runtime DLLs package from the latest release (if available).
+fn cuda_package_flavor(name_or_url: &str) -> Option<&str> {
+    let lower = name_or_url.to_ascii_lowercase();
+    let marker = lower.find("cuda-")?;
+    let flavor_start = marker + "cuda-".len();
+    let flavor_end = lower[flavor_start..].find("-x64")? + flavor_start;
+    let flavor = &name_or_url[flavor_start..flavor_end];
+    if flavor.is_empty()
+        || !flavor
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    Some(flavor)
+}
+
+fn matching_cuda_runtime_asset<'a>(
+    assets: &'a [GithubAsset],
+    server_url: &str,
+) -> Option<&'a GithubAsset> {
+    let server_flavor = cuda_package_flavor(server_url)?;
+    assets.iter().find(|asset| {
+        asset.name.to_ascii_lowercase().starts_with("cudart-")
+            && cuda_package_flavor(&asset.name) == Some(server_flavor)
+    })
+}
+
+/// Find the CUDA runtime DLL package that exactly matches the selected server
+/// release and CUDA flavor. This prevents a CUDA 12 server from being paired
+/// with CUDA 13 DLLs if upstream changes release-asset ordering.
 /// Returns (tag, download_url, size) or None.
-pub async fn find_cuda_runtime_asset() -> anyhow::Result<Option<(String, String, u64)>> {
-    let client = reqwest::Client::builder()
-        .user_agent("InferenceBridge/0.1")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
+pub async fn find_cuda_runtime_asset(
+    server_tag: &str,
+    server_url: &str,
+) -> anyhow::Result<Option<(String, String, u64)>> {
+    let releases = github_releases().await?;
 
-    let releases: Vec<GithubRelease> = client.get(GITHUB_RELEASES_API).send().await?.json().await?;
-
-    let patterns = cuda_runtime_patterns();
-
-    for release in &releases {
-        for p in &patterns {
-            if let Some(asset) = find_matching_asset(&release.assets, p) {
-                return Ok(Some((
-                    release.tag_name.clone(),
-                    asset.browser_download_url.clone(),
-                    asset.size,
-                )));
-            }
+    for release in releases.iter() {
+        if !release.tag_name.eq_ignore_ascii_case(server_tag) {
+            continue;
         }
+        if let Some(asset) = matching_cuda_runtime_asset(&release.assets, server_url) {
+            return Ok(Some((
+                release.tag_name.clone(),
+                asset.browser_download_url.clone(),
+                asset.size,
+            )));
+        }
+        return Ok(None);
     }
 
     Ok(None)
@@ -141,6 +264,287 @@ pub fn current_version() -> Option<String> {
     std::fs::read_to_string(version_path)
         .ok()
         .map(|s| s.trim().to_string())
+}
+
+fn managed_runtime_sibling(name: &str) -> PathBuf {
+    let current = LlamaProcess::managed_binary_dir();
+    current
+        .parent()
+        .map(|parent| parent.join(name))
+        .unwrap_or_else(|| current.with_file_name(name))
+}
+
+pub fn previous_runtime_dir() -> PathBuf {
+    managed_runtime_sibling(PREVIOUS_RUNTIME_DIR)
+}
+
+fn rollback_swap_dir() -> PathBuf {
+    managed_runtime_sibling(ROLLBACK_SWAP_DIR)
+}
+
+fn read_install_metadata_from(dir: &Path) -> Option<ManagedRuntimeInstall> {
+    let bytes = std::fs::read(dir.join(INSTALL_METADATA_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_install_metadata_to(dir: &Path, metadata: &ManagedRuntimeInstall) -> anyhow::Result<()> {
+    let path = dir.join(INSTALL_METADATA_FILE);
+    let temporary = dir.join(format!("{INSTALL_METADATA_FILE}.tmp"));
+    std::fs::write(&temporary, serde_json::to_vec_pretty(metadata)?)?;
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+pub fn current_install_metadata() -> Option<ManagedRuntimeInstall> {
+    read_install_metadata_from(&LlamaProcess::managed_binary_dir())
+}
+
+pub fn ensure_current_install_metadata() -> Option<ManagedRuntimeInstall> {
+    if let Some(metadata) = current_install_metadata() {
+        return Some(metadata);
+    }
+    let dir = LlamaProcess::managed_binary_dir();
+    if !dir.join("llama-server.exe").is_file() {
+        return None;
+    }
+    match synthesize_legacy_install_metadata(&dir) {
+        Ok(metadata) => {
+            if let Err(error) = write_install_metadata_to(&dir, &metadata) {
+                tracing::warn!(%error, "Could not persist migrated llama.cpp install metadata");
+            }
+            Some(metadata)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not inspect the managed llama.cpp install");
+            None
+        }
+    }
+}
+
+pub fn previous_install_metadata() -> Option<ManagedRuntimeInstall> {
+    read_install_metadata_from(&previous_runtime_dir())
+}
+
+pub fn rollback_available() -> bool {
+    previous_runtime_dir().join("llama-server.exe").is_file()
+}
+
+/// Atomically swap the managed runtime with the most recent preserved install.
+/// The runtime being replaced becomes the next rollback target, so the user can
+/// switch back if the older build does not solve their problem.
+pub async fn rollback_managed_runtime(
+    app: &tauri::AppHandle,
+) -> anyhow::Result<ManagedRuntimeInstall> {
+    let current = LlamaProcess::managed_binary_dir();
+    let previous = previous_runtime_dir();
+    let swap = rollback_swap_dir();
+
+    if !previous.join("llama-server.exe").is_file() {
+        return Err(anyhow::anyhow!(
+            "No previous managed llama.cpp install is available"
+        ));
+    }
+
+    wait_for_managed_binary_release(app, &current).await?;
+    if swap.exists() {
+        std::fs::remove_dir_all(&swap)?;
+    }
+
+    let had_current = current.exists();
+    if had_current {
+        std::fs::rename(&current, &swap)?;
+    }
+
+    if let Err(error) = std::fs::rename(&previous, &current) {
+        if had_current {
+            let _ = std::fs::rename(&swap, &current);
+        }
+        return Err(anyhow::anyhow!(
+            "Could not restore the previous llama.cpp install: {error}"
+        ));
+    }
+
+    if had_current {
+        if let Err(error) = std::fs::rename(&swap, &previous) {
+            // Best-effort reversal keeps the pre-rollback runtime active when
+            // the complete two-way swap cannot be committed.
+            let reverse_previous = std::fs::rename(&current, &previous);
+            let reverse_current = std::fs::rename(&swap, &current);
+            return Err(anyhow::anyhow!(
+                "Could not finish the llama.cpp rollback: {error}. Reversal results: previous={reverse_previous:?}, current={reverse_current:?}"
+            ));
+        }
+    }
+
+    let server_path = current.join("llama-server.exe");
+    let mut metadata = read_install_metadata_from(&current)
+        .map(Ok)
+        .unwrap_or_else(|| synthesize_legacy_install_metadata(&current))?;
+    metadata.feature_probe = Some(super::process::detect_llama_flag_support(Some(
+        &server_path,
+    )));
+    write_install_metadata_to(&current, &metadata)?;
+    Ok(metadata)
+}
+
+fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn asset_name_from_url(url: &str) -> String {
+    url.rsplit('/')
+        .next()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn backend_flavor_from_asset(asset: &str) -> String {
+    let lower = asset.to_ascii_lowercase();
+    if let Some(flavor) = cuda_package_flavor(asset) {
+        return format!("cuda-{flavor}");
+    }
+    if lower.contains("cpu") || lower.contains("avx") {
+        return "cpu".to_string();
+    }
+    "unknown".to_string()
+}
+
+fn installed_at_for(path: &Path) -> String {
+    let timestamp = std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(chrono::DateTime::<chrono::Utc>::from)
+        .unwrap_or_else(chrono::Utc::now);
+    timestamp.to_rfc3339()
+}
+
+fn synthesize_legacy_install_metadata(dir: &Path) -> anyhow::Result<ManagedRuntimeInstall> {
+    let server_path = dir.join("llama-server.exe");
+    let tag = std::fs::read_to_string(dir.join(VERSION_FILE))
+        .unwrap_or_else(|_| "unknown".to_string())
+        .trim()
+        .to_string();
+    let backend_flavor = if dir.join("cudart64_12.dll").exists() {
+        "cuda-12.4"
+    } else if dir.join("cudart64_13.dll").exists() {
+        "cuda-13.3"
+    } else {
+        "cpu"
+    }
+    .to_string();
+    Ok(ManagedRuntimeInstall {
+        tag,
+        server_asset: "legacy-managed-install".to_string(),
+        runtime_asset: None,
+        backend_flavor,
+        server_sha256: sha256_file(&server_path)?,
+        runtime_sha256: None,
+        installed_at: installed_at_for(&server_path),
+        feature_probe: Some(super::process::detect_llama_flag_support(Some(
+            &server_path,
+        ))),
+    })
+}
+
+fn is_transient_runtime_entry(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.ends_with(".part")
+        || name.ends_with(".download")
+        || name.ends_with(".extracting")
+        || name.ends_with(".tmp")
+}
+
+fn copy_runtime_snapshot(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        if is_transient_runtime_entry(&path) {
+            continue;
+        }
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&path, &target)?;
+        } else {
+            std::fs::copy(path, target)?;
+        }
+    }
+    Ok(())
+}
+
+fn preserve_previous_runtime(current: &Path, incoming_tag: &str) -> anyhow::Result<()> {
+    let server = current.join("llama-server.exe");
+    if !server.is_file() {
+        return Ok(());
+    }
+
+    if read_install_metadata_from(current).is_none() {
+        write_install_metadata_to(current, &synthesize_legacy_install_metadata(current)?)?;
+    }
+
+    let previous = previous_runtime_dir();
+    let staging = managed_runtime_sibling("bin-previous-staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    copy_runtime_snapshot(current, &staging)?;
+    if previous.exists() {
+        std::fs::remove_dir_all(&previous)?;
+    }
+    std::fs::rename(staging, previous)?;
+    tracing::info!(
+        incoming_tag,
+        "Preserved managed llama.cpp rollback snapshot"
+    );
+    Ok(())
+}
+
+fn activate_staged_runtime(current: &Path, staged: &Path) -> anyhow::Result<()> {
+    let displaced = managed_runtime_sibling("bin-install-displaced");
+    if displaced.exists() {
+        std::fs::remove_dir_all(&displaced)?;
+    }
+
+    let had_current = current.exists();
+    if had_current {
+        std::fs::rename(current, &displaced)?;
+    }
+    if let Err(error) = std::fs::rename(staged, current) {
+        if had_current {
+            let _ = std::fs::rename(&displaced, current);
+        }
+        return Err(anyhow::anyhow!(
+            "Could not activate the staged llama.cpp runtime: {error}"
+        ));
+    }
+
+    if displaced.exists() {
+        if let Err(error) = std::fs::remove_dir_all(&displaced) {
+            tracing::warn!(%error, path = %displaced.display(), "Could not remove displaced llama.cpp install");
+        }
+    }
+    Ok(())
 }
 
 fn llama_build_number(version: &str) -> Option<u64> {
@@ -171,14 +575,14 @@ pub fn release_is_newer(current: Option<&str>, candidate: &str) -> bool {
 }
 
 /// Represent a release asset from GitHub.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct GithubAsset {
     name: String,
     browser_download_url: String,
     size: u64,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct GithubRelease {
     tag_name: String,
     assets: Vec<GithubAsset>,
@@ -188,22 +592,17 @@ struct GithubRelease {
 /// Scans multiple recent releases in case the latest doesn't have Windows binaries.
 /// Returns (tag, download_url, size) if an update is available, or None if up-to-date.
 pub async fn check_for_update() -> anyhow::Result<Option<(String, String, u64)>> {
-    let client = reqwest::Client::builder()
-        .user_agent("InferenceBridge/0.1")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-
-    let releases: Vec<GithubRelease> = client.get(GITHUB_RELEASES_API).send().await?.json().await?;
+    let releases = github_releases().await?;
 
     let current = current_version();
     let patterns = server_binary_patterns();
 
     // Scan releases for the first one with a matching Windows server binary
-    for release in &releases {
+    for release in releases.iter() {
         // Releases are newest-first. If the installed build is equal to or
         // ahead of this release, every remaining stable release is older too.
         if !release_is_newer(current.as_deref(), &release.tag_name) {
-            tracing::info!(
+            tracing::debug!(
                 installed = ?current,
                 available = %release.tag_name,
                 "llama-server is up-to-date or ahead of the stable channel"
@@ -216,7 +615,7 @@ pub async fn check_for_update() -> anyhow::Result<Option<(String, String, u64)>>
             .iter()
             .find_map(|p| find_matching_asset(&release.assets, p))
         {
-            tracing::info!(
+            tracing::debug!(
                 version = %release.tag_name,
                 asset = %asset.name,
                 size_mb = asset.size / (1024 * 1024),
@@ -324,7 +723,7 @@ pub async fn download_llama_server(
     let download_name = safe_download_name(url, tag);
     let temp_file = dir.join(format!("{download_name}.part"));
     let complete_file = dir.join(format!("{download_name}.download"));
-    let stage_dir = dir.join(format!("{download_name}.extracting"));
+    let stage_dir = managed_runtime_sibling("bin-install-staging");
     let _ = std::fs::remove_file(&complete_file);
 
     let client = reqwest::Client::builder()
@@ -472,6 +871,8 @@ pub async fn download_llama_server(
         return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Download failed")));
     }
 
+    let archive_sha256 = sha256_file(&complete_file)?;
+
     emit_download(final_total, final_total);
 
     // Extract
@@ -500,19 +901,35 @@ pub async fn download_llama_server(
 
     if !is_cuda_runtime {
         wait_for_managed_binary_release(app, &dir).await?;
-        copy_dir_all(&stage_dir, &dir)?;
-        let _ = std::fs::remove_dir_all(&stage_dir);
-    }
-
-    // Clean up temp file
-    let _ = std::fs::remove_file(&complete_file);
-
-    // Write version file only for server binaries. CUDA runtime sidecar
-    // packages must not overwrite the installed llama-server version.
-    if !is_cuda_runtime {
-        let version_path = dir.join(VERSION_FILE);
+        preserve_previous_runtime(&dir, tag)?;
+        let version_path = stage_dir.join(VERSION_FILE);
         std::fs::write(version_path, tag)?;
+        let server_asset = asset_name_from_url(url);
+        write_install_metadata_to(
+            &stage_dir,
+            &ManagedRuntimeInstall {
+                tag: tag.to_string(),
+                backend_flavor: backend_flavor_from_asset(&server_asset),
+                server_asset,
+                runtime_asset: None,
+                server_sha256: archive_sha256,
+                runtime_sha256: None,
+                installed_at: chrono::Utc::now().to_rfc3339(),
+                feature_probe: Some(super::process::detect_llama_flag_support(Some(
+                    &server_path,
+                ))),
+            },
+        )?;
+        activate_staged_runtime(&dir, &stage_dir)?;
+    } else if let Some(mut metadata) = read_install_metadata_from(&dir) {
+        metadata.runtime_asset = Some(asset_name_from_url(url));
+        metadata.runtime_sha256 = Some(archive_sha256);
+        write_install_metadata_to(&dir, &metadata)?;
     }
+
+    // A server-package activation moves the old download directory out of the
+    // way; a CUDA sidecar remains in place and needs its archive removed here.
+    let _ = std::fs::remove_file(&complete_file);
 
     tracing::info!(
         path = %dir.join("llama-server.exe").display(),
@@ -590,7 +1007,18 @@ fn file_is_locked(error: &std::io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_is_locked, release_is_newer};
+    use super::{
+        asset_pattern_for, cuda_package_flavor, file_is_locked, find_matching_asset,
+        matching_cuda_runtime_asset, release_is_newer, GithubAsset,
+    };
+
+    fn asset(name: &str) -> GithubAsset {
+        GithubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 1,
+        }
+    }
 
     #[test]
     fn newer_llama_build_is_an_update() {
@@ -610,6 +1038,39 @@ mod tests {
     #[test]
     fn missing_runtime_can_install_latest_build() {
         assert!(release_is_newer(None, "b9983"));
+    }
+
+    #[test]
+    fn current_windows_cpu_package_name_is_supported() {
+        assert!(asset_pattern_for("cpu").contains("bin-win-cpu-x64"));
+    }
+
+    #[test]
+    fn cuda_12_is_preferred_even_if_cuda_13_appears_first() {
+        let assets = vec![
+            asset("llama-b10273-bin-win-cuda-13.3-x64.zip"),
+            asset("llama-b10273-bin-win-cuda-12.4-x64.zip"),
+        ];
+        let selected = asset_pattern_for("cuda")
+            .split('|')
+            .find_map(|pattern| find_matching_asset(&assets, pattern))
+            .expect("a CUDA package should match");
+        assert!(selected.name.contains("cuda-12.4"));
+    }
+
+    #[test]
+    fn cuda_runtime_must_match_selected_server_flavor() {
+        let assets = vec![
+            asset("cudart-llama-bin-win-cuda-13.3-x64.zip"),
+            asset("cudart-llama-bin-win-cuda-12.4-x64.zip"),
+        ];
+        let selected = matching_cuda_runtime_asset(
+            &assets,
+            "https://example.invalid/llama-b10273-bin-win-cuda-12.4-x64.zip",
+        )
+        .expect("matching CUDA runtime should exist");
+        assert!(selected.name.contains("cuda-12.4"));
+        assert_eq!(cuda_package_flavor(&selected.name), Some("12.4"));
     }
 
     #[test]

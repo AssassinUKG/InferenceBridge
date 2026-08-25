@@ -7,6 +7,7 @@ import {
   Download,
   Gauge,
   Library,
+  Image,
   MessageSquare,
   MoreHorizontal,
   PanelLeftClose,
@@ -30,6 +31,7 @@ export type AppNavId =
   | "benchmark"
   | "context"
   | "logs"
+  | "images"
   | "debug"
   | "settings";
 
@@ -61,6 +63,7 @@ const workspaceNavigation = [
   { id: "benchmark" as const, label: "Benchmarks", icon: Gauge },
   { id: "context" as const, label: "Context", icon: Library },
   { id: "logs" as const, label: "Logs", icon: ScrollText },
+  { id: "images" as const, label: "Image Jobs", icon: Image },
   { id: "debug" as const, label: "API", icon: Braces },
 ];
 

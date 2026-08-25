@@ -340,6 +340,20 @@ impl SessionDb {
         Ok(())
     }
 
+    pub fn update_message_content(
+        &self,
+        message_id: i64,
+        content: &str,
+        display_content: Option<&str>,
+        reasoning_content: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET content = ?2, display_content = ?3, reasoning_content = ?4 WHERE id = ?1",
+            rusqlite::params![message_id, content, display_content, reasoning_content],
+        )?;
+        Ok(())
+    }
+
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<MessageInfo>> {
         let mut messages = {
             let mut stmt = self.conn.prepare(
@@ -396,6 +410,30 @@ impl SessionDb {
             rusqlite::params![message_id, call_id, name, arguments, result],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_tool_call_result(&self, tool_call_id: i64, result: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tool_calls SET result = ?2 WHERE id = ?1",
+            rusqlite::params![tool_call_id, result],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_tool_call_result_by_call_id(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        result: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tool_calls
+             SET result = ?3
+             WHERE call_id = ?2
+               AND message_id IN (SELECT id FROM messages WHERE session_id = ?1)",
+            rusqlite::params![session_id, call_id, result],
+        )?;
+        Ok(())
     }
 
     pub fn add_context_snapshot(

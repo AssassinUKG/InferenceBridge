@@ -1,4 +1,28 @@
-# Benchmark Improvements Plan
+# Benchmark Improvements Plan (Superseded)
+
+**Status:** superseded historical implementation brief
+**Superseded on:** 2026-07-28
+**Current authority:** `docs/11-benchmark-section-plan.md` and
+`docs/15-next-work-checklist.md`
+
+Do not implement this document as written. It captured an early source review,
+and several assumptions below no longer match InferenceBridge: the Benchmark
+panel is wired into the application, true streaming TTFT is measured and
+exported, the quality suites are broader, and reproducibility is handled through
+explicit sampling candidates rather than forcing every run to one hidden
+temperature.
+
+Disposition of the original items:
+
+| Original item | Current disposition |
+|---|---|
+| Fix 1 - force one seed/temperature globally | Superseded by profile-free, recorded sampling candidates and deterministic presets. |
+| Fix 2 - streaming TTFT | Implemented in the benchmark engine and results UI. |
+| Fixes 3-6 - improve the test set and scoring | Implemented through the current throughput, instruction, reasoning, coding, agent, and quality suites. |
+| Fix 7 - wire the panel into the app | Implemented; the original claim is obsolete. |
+| Fix 8 - export TTFT | Implemented in CSV and result data. |
+
+The remaining text is preserved only to explain the earlier rationale.
 
 ## Context
 
@@ -6,7 +30,7 @@
 `src-tauri/src/engine/benchmark.rs` runs a single completion and returns `ModelTestStats`.  
 `src-tauri/src/commands/benchmark.rs` is the Tauri command layer that loads the model and calls the engine.
 
-The benchmarks are structured well but have the following concrete problems that need fixing.
+At the time of this review, the benchmarks had the following concrete problems.
 
 ---
 

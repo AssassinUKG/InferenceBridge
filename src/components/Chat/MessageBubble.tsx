@@ -22,6 +22,7 @@ import {
 import { CopyButton, MarkdownContent } from "./MarkdownContent";
 import { ReasoningPanel } from "./ReasoningPanel";
 import { ToolActivityCard } from "./ToolActivityCard";
+import { stripToolEnvelopesForDisplay } from "../../lib/conversationUi";
 
 interface Props {
   message: MessageInfo;
@@ -95,7 +96,9 @@ export function MessageBubble({ message, onOpenHtml }: Props) {
   const legacyReasoning = legacyParts?.filter((part) => part.type === "think").map((part) => part.text).join("\n\n") ?? "";
   const storedCalls = message.tool_calls ?? [];
   const legacyTools = storedCalls.length === 0 ? extractLegacyToolCards(message.display_content ?? legacyVisible) : null;
-  const textContent = legacyTools?.visible ?? message.display_content ?? legacyVisible;
+  const textContent = stripToolEnvelopesForDisplay(
+    legacyTools?.visible ?? message.display_content ?? legacyVisible,
+  );
   const reasoning = message.reasoning_content ?? legacyReasoning;
   const toolCalls = storedCalls.length > 0 ? storedCalls : legacyTools?.calls ?? [];
   const copyText = textContent.trim();
@@ -231,7 +234,7 @@ function GeneratedImageAttachment({
 
   return (
     <div className="mb-4 max-w-4xl overflow-hidden rounded-2xl border border-white/10 bg-[var(--surface-2)] shadow-[0_14px_40px_rgba(0,0,0,0.16)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-400/10 text-violet-300">
             <ImageIcon size={14} />
@@ -284,7 +287,7 @@ function GeneratedImageAttachment({
           />
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/8 pt-3">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
           <div className="flex flex-wrap items-center gap-2">
             <a
               href={source}
@@ -310,11 +313,11 @@ function GeneratedImageAttachment({
           )}
         </div>
 
-        <details className="group mt-3 rounded-xl border border-white/8 bg-black/10">
+        <details className="group mt-3 rounded-xl border border-[var(--border)] bg-black/10">
           <summary className="cursor-pointer select-none px-3 py-2 text-[11px] font-medium text-[var(--text-2)] hover:text-white">
             Prompt and generation details
           </summary>
-          <div className="space-y-3 border-t border-white/8 px-3 py-3 text-xs">
+          <div className="space-y-3 border-t border-[var(--border)] px-3 py-3 text-xs">
             <div>
               <div className="mb-1 text-[10px] font-medium uppercase tracking-wide text-[var(--text-3)]">
                 Prompt
@@ -333,7 +336,7 @@ function GeneratedImageAttachment({
                 </div>
               </div>
             )}
-            <dl className="grid gap-x-5 gap-y-2 border-t border-white/8 pt-3 sm:grid-cols-2">
+            <dl className="grid gap-x-5 gap-y-2 border-t border-[var(--border)] pt-3 sm:grid-cols-2">
               <ImageDetail label="Model" value={imageModelLabel(metadata)} />
               <ImageDetail label="Profile" value={metadata?.profile_id || "Not recorded"} />
               <ImageDetail label="Sampler" value={sampler || "Not recorded"} />
@@ -361,7 +364,7 @@ function ImageMetric({
   value: string;
 }) {
   return (
-    <div className="rounded-xl border border-white/8 bg-black/10 px-2.5 py-2">
+    <div className="rounded-xl border border-[var(--border)] bg-black/10 px-2.5 py-2">
       <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-3)]">
         {icon}
         {label}

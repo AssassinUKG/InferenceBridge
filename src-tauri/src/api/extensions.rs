@@ -217,6 +217,7 @@ pub async fn get_session_messages(
                         param: Some("session_id".to_string()),
                     },
                 }),
+                axum::http::HeaderMap::new(),
             )
         } else {
             ApiErrorResponse::service_unavailable(format!("Failed to fetch messages: {e}"))

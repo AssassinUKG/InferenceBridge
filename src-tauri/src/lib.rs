@@ -2,6 +2,7 @@ pub mod api;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod desktop_tools;
 pub mod engine;
 pub mod image_generation;
 pub mod logging;
@@ -46,7 +47,7 @@ impl Drop for SingleInstanceGuard {
 #[cfg(windows)]
 fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
     const ERROR_ALREADY_EXISTS: u32 = 183;
-    let name = wide_null("Local\\InferenceBridge.Gui.SingleInstance");
+    let name = wide_null("Local\\InferenceBridge.PrimaryInstance");
 
     unsafe {
         let handle = create_mutex_w(std::ptr::null_mut(), 0, name.as_ptr());
@@ -59,7 +60,9 @@ fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
         if error == ERROR_ALREADY_EXISTS {
             let _ = close_handle(handle);
             tracing_single_instance_conflict();
-            show_single_instance_message();
+            if !focus_existing_windows_instance() {
+                show_single_instance_message();
+            }
             return None;
         }
 
@@ -74,7 +77,7 @@ fn try_acquire_single_instance() -> Option<()> {
 
 #[cfg(windows)]
 fn tracing_single_instance_conflict() {
-    eprintln!("InferenceBridge is already running. Reusing the existing GUI instance.");
+    eprintln!("InferenceBridge is already running. Opening the existing instance.");
 }
 
 #[cfg(windows)]
@@ -83,7 +86,7 @@ fn show_single_instance_message() {
     const MB_ICONINFORMATION: u32 = 0x0000_0040;
     let title = wide_null("InferenceBridge");
     let body = wide_null(
-        "InferenceBridge is already running.\n\nUse the existing window. The embedded API stays on the first app instance.",
+        "InferenceBridge is already running in the Windows notification area.\n\nClick the IB tray icon and choose Open InferenceBridge.",
     );
 
     unsafe {
@@ -94,6 +97,24 @@ fn show_single_instance_message() {
             MB_OK | MB_ICONINFORMATION,
         );
     }
+}
+
+#[cfg(windows)]
+fn focus_existing_windows_instance() -> bool {
+    const SW_RESTORE: i32 = 9;
+    let title = wide_null("InferenceBridge");
+    for _ in 0..20 {
+        let hwnd = unsafe { find_window_w(std::ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = show_window(hwnd, SW_RESTORE);
+                let _ = set_foreground_window(hwnd);
+            }
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -121,6 +142,9 @@ unsafe extern "system" {
         lp_caption: *const u16,
         u_type: u32,
     ) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut std::ffi::c_void;
+    fn ShowWindow(h_wnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+    fn SetForegroundWindow(h_wnd: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(windows)]
@@ -157,21 +181,109 @@ unsafe fn message_box_w(
     MessageBoxW(hwnd, text, caption, ty)
 }
 
+#[cfg(windows)]
+unsafe fn find_window_w(class_name: *const u16, window_name: *const u16) -> *mut std::ffi::c_void {
+    FindWindowW(class_name, window_name)
+}
+
+#[cfg(windows)]
+unsafe fn show_window(hwnd: *mut std::ffi::c_void, command: i32) -> i32 {
+    ShowWindow(hwnd, command)
+}
+
+#[cfg(windows)]
+unsafe fn set_foreground_window(hwnd: *mut std::ffi::c_void) -> i32 {
+    SetForegroundWindow(hwnd)
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn configure_tray(
+    app: &tauri::App,
+    api_port: u16,
+    starts_hidden: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let open = MenuItem::with_id(app, "tray_open", "Open InferenceBridge", true, None::<&str>)?;
+    let status = MenuItem::with_id(
+        app,
+        "tray_status",
+        format!("API configured on port {api_port}"),
+        false,
+        None::<&str>,
+    )?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "tray_quit", "Exit InferenceBridge", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &status, &separator, &quit])?;
+    if let Some(tray) = app.tray_by_id("main") {
+        tray.set_menu(Some(menu))?;
+        tray.set_tooltip(Some(if starts_hidden {
+            format!("InferenceBridge headless service — API {api_port}")
+        } else {
+            format!("InferenceBridge — API {api_port}")
+        }))?;
+    }
+    Ok(())
+}
+
 /// Run InferenceBridge in GUI mode (Tauri window + API server).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logging::init("inference_bridge_lib=info", false);
+
+    // Load config (this is sync, safe outside tokio)
+    let app_config = config::AppConfig::load();
+    run_desktop(app_config, false, None, None);
+}
+
+fn run_desktop(
+    app_config: config::AppConfig,
+    starts_hidden: bool,
+    auto_model: Option<String>,
+    auto_model_ctx_size: Option<u32>,
+) {
     let _single_instance = match try_acquire_single_instance() {
         Some(guard) => guard,
         None => return,
     };
 
-    logging::init("inference_bridge_lib=info", false);
-
-    // Load config (this is sync, safe outside tokio)
-    let app_config = config::AppConfig::load();
-
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_open" => show_main_window(app),
+            "tray_quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|app, event| {
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                show_main_window(app);
+            }
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::model::list_models,
             commands::model::scan_models,
@@ -214,6 +326,10 @@ pub fn run() {
             commands::settings::get_llama_info,
             commands::settings::list_runtime_packs,
             commands::settings::download_llama_build,
+            commands::settings::rollback_llama_build,
+            commands::tools::get_desktop_tool_settings,
+            commands::tools::update_desktop_tool_settings,
+            commands::tools::respond_desktop_tool_approval,
             commands::benchmark::run_model_test,
             commands::benchmark::run_agent_tool_loop,
             commands::model::get_hf_sidecar_cache_status,
@@ -221,6 +337,8 @@ pub fn run() {
             commands::model::sync_hf_sidecar_cache,
             commands::model::rollback_hf_sidecar_cache,
             commands::browse::download_hub_model,
+            commands::browse::check_hub_model_update,
+            commands::browse::update_hub_model_bundle,
             commands::browse::list_downloads,
             commands::browse::cancel_download,
             commands::browse::pause_download,
@@ -233,13 +351,28 @@ pub fn run() {
             commands::browse::search_hub_models,
             commands::browse::show_in_folder,
             commands::image::get_image_generation_status,
+            commands::image::get_image_jobs,
             commands::image::detect_image_lab_setup,
             commands::image::preview_image_generation,
             commands::image::generate_image,
             commands::image::cancel_image_generation,
+            commands::image::cancel_image_job,
+            commands::image::certify_image_model_swap,
             commands::image::read_generated_image_data_url,
         ])
         .setup(move |app| {
+            configure_tray(app, app_config.server.port, starts_hidden)?;
+            if starts_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                let exit_handle = app.handle().clone();
+                ctrlc::set_handler(move || {
+                    eprintln!("\nShutting down InferenceBridge...");
+                    exit_handle.exit(0);
+                })?;
+            }
+
             // Warn if existing llama-server processes may cause port conflicts
             warn_existing_processes();
 
@@ -270,6 +403,10 @@ pub fn run() {
             // Mirror headless mode: populate the model registry on GUI launch so
             // the public API can answer /v1/models immediately.
             let scan_state = shared_state.clone();
+            let scan_auto_model = auto_model.clone();
+            let scan_auto_model_ctx_size = auto_model_ctx_size;
+            let start_api_after_scan = starts_hidden && api_autostart;
+            let scan_api_host = api_host.clone();
             tauri::async_runtime::spawn(async move {
                 let scan_dirs = {
                     let s = scan_state.read().await;
@@ -283,12 +420,32 @@ pub fn run() {
                 .unwrap_or_default();
                 let count = models.len();
 
-                let mut s = scan_state.write().await;
-                s.model_registry.update(models);
-                tracing::info!(count, "GUI startup auto-scan completed");
+                {
+                    let mut s = scan_state.write().await;
+                    s.model_registry.update(models);
+                }
+                tracing::info!(count, "Desktop startup auto-scan completed");
+
+                if let Some(model_name) = scan_auto_model {
+                    headless_load_model(&scan_state, &model_name, scan_auto_model_ctx_size).await;
+                }
+                if start_api_after_scan {
+                    tracing::info!(
+                        pid = std::process::id(),
+                        host = %scan_api_host,
+                        port = api_port,
+                        "Headless tray startup scheduling embedded API server"
+                    );
+                    crate::api::runtime::start_managed(
+                        scan_state,
+                        scan_api_host,
+                        api_port,
+                        "headless-tray",
+                    );
+                }
             });
 
-            if api_autostart {
+            if api_autostart && !starts_hidden {
                 tracing::info!(
                     pid = std::process::id(),
                     host = %api_host,
@@ -301,12 +458,19 @@ pub fn run() {
                     api_port,
                     "gui",
                 );
-            } else {
+            } else if !api_autostart {
                 tracing::info!(
                     pid = std::process::id(),
                     host = %api_host,
                     port = api_port,
                     "API autostart disabled for GUI launch"
+                );
+            } else {
+                tracing::info!(
+                    pid = std::process::id(),
+                    host = %api_host,
+                    port = api_port,
+                    "Headless tray startup will start API after model scan/load"
                 );
             }
             Ok(())
@@ -347,8 +511,9 @@ pub fn run() {
         });
 }
 
-/// Run InferenceBridge in headless mode (API server only, no GUI).
-/// Similar to `lms server start` in LM Studio.
+/// Run InferenceBridge in headless mode. Windows keeps a hidden tray-capable
+/// desktop host so the same live API/model instance can be opened later;
+/// other platforms retain the API-only service path.
 pub fn run_headless(
     port_override: Option<u16>,
     host_override: Option<String>,
@@ -364,67 +529,135 @@ pub fn run_headless(
     default_top_k: Option<i32>,
     default_max_tokens: Option<u32>,
 ) {
-    // Re-attach console on Windows release builds (since we have windows_subsystem = "windows")
     #[cfg(windows)]
     {
         unsafe {
             let _ = windows_attach_console();
         }
-    }
+        let log_filter = if verbose {
+            "inference_bridge_lib=debug,tower_http=debug"
+        } else {
+            "inference_bridge_lib=info"
+        };
+        logging::init(log_filter, verbose);
 
-    let log_filter = if verbose {
-        "inference_bridge_lib=debug,tower_http=debug"
-    } else {
-        "inference_bridge_lib=info"
-    };
-    logging::init(log_filter, verbose);
-
-    let mut app_config = config::AppConfig::load();
-    if let Some(port) = port_override {
-        app_config.server.port = port;
-    }
-    if let Some(host) = host_override {
-        app_config.server.host = host;
-    }
-    if let Some(gl) = gpu_layers {
-        app_config.process.gpu_layers = gl;
-    }
-    if let Some(th) = threads {
-        app_config.process.threads = th;
-    }
-    if let Some(bp) = backend_preference {
-        app_config.process.backend_preference = bp;
-    }
-    // Merge any CLI --scan-dir paths with those from the config file.
-    for dir in extra_scan_dirs {
-        if !app_config.models.scan_dirs.contains(&dir) {
-            app_config.models.scan_dirs.push(dir);
+        let mut app_config = config::AppConfig::load();
+        if let Some(port) = port_override {
+            app_config.server.port = port;
         }
-    }
-    // Apply CLI sampling/context defaults (override config file values when specified).
-    if let Some(t) = default_temperature {
-        app_config.server.default_temperature = Some(t);
-    }
-    if let Some(p) = default_top_p {
-        app_config.server.default_top_p = Some(p);
-    }
-    if let Some(k) = default_top_k {
-        app_config.server.default_top_k = Some(k);
-    }
-    if let Some(m) = default_max_tokens {
-        app_config.server.default_max_tokens = Some(m);
-    }
-    if let Some(c) = ctx_size {
-        app_config.server.default_ctx_size = Some(c);
+        if let Some(host) = host_override {
+            app_config.server.host = host;
+        }
+        if let Some(gpu_layers) = gpu_layers {
+            app_config.process.gpu_layers = gpu_layers;
+        }
+        if let Some(threads) = threads {
+            app_config.process.threads = threads;
+        }
+        if let Some(backend_preference) = backend_preference {
+            app_config.process.backend_preference = backend_preference;
+        }
+        for directory in extra_scan_dirs {
+            if !app_config.models.scan_dirs.contains(&directory) {
+                app_config.models.scan_dirs.push(directory);
+            }
+        }
+        if let Some(temperature) = default_temperature {
+            app_config.server.default_temperature = Some(temperature);
+        }
+        if let Some(top_p) = default_top_p {
+            app_config.server.default_top_p = Some(top_p);
+        }
+        if let Some(top_k) = default_top_k {
+            app_config.server.default_top_k = Some(top_k);
+        }
+        if let Some(max_tokens) = default_max_tokens {
+            app_config.server.default_max_tokens = Some(max_tokens);
+        }
+        if let Some(ctx_size) = ctx_size {
+            app_config.server.default_ctx_size = Some(ctx_size);
+        }
+        app_config.server.autostart = true;
+
+        eprintln!();
+        eprintln!("  InferenceBridge (headless tray mode)");
+        eprintln!("  ====================================");
+        eprintln!(
+            "  API:  http://{}:{}/v1",
+            app_config.server.host, app_config.server.port
+        );
+        eprintln!("  Tray: IB icon in the Windows notification area");
+        eprintln!("  Open: click the tray icon or launch InferenceBridge again");
+        eprintln!("  Stop: tray menu > Exit InferenceBridge, or Ctrl+C");
+        eprintln!();
+
+        run_desktop(app_config, true, auto_model, ctx_size);
+        return;
     }
 
-    let api_port = app_config.server.port;
-    let api_host = app_config.server.host.clone();
+    #[cfg(not(windows))]
+    {
+        // Re-attach console on Windows release builds (since we have windows_subsystem = "windows")
+        #[cfg(windows)]
+        {
+            unsafe {
+                let _ = windows_attach_console();
+            }
+        }
 
-    // Build and run a tokio runtime
-    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+        let log_filter = if verbose {
+            "inference_bridge_lib=debug,tower_http=debug"
+        } else {
+            "inference_bridge_lib=info"
+        };
+        logging::init(log_filter, verbose);
 
-    rt.block_on(async move {
+        let mut app_config = config::AppConfig::load();
+        if let Some(port) = port_override {
+            app_config.server.port = port;
+        }
+        if let Some(host) = host_override {
+            app_config.server.host = host;
+        }
+        if let Some(gl) = gpu_layers {
+            app_config.process.gpu_layers = gl;
+        }
+        if let Some(th) = threads {
+            app_config.process.threads = th;
+        }
+        if let Some(bp) = backend_preference {
+            app_config.process.backend_preference = bp;
+        }
+        // Merge any CLI --scan-dir paths with those from the config file.
+        for dir in extra_scan_dirs {
+            if !app_config.models.scan_dirs.contains(&dir) {
+                app_config.models.scan_dirs.push(dir);
+            }
+        }
+        // Apply CLI sampling/context defaults (override config file values when specified).
+        if let Some(t) = default_temperature {
+            app_config.server.default_temperature = Some(t);
+        }
+        if let Some(p) = default_top_p {
+            app_config.server.default_top_p = Some(p);
+        }
+        if let Some(k) = default_top_k {
+            app_config.server.default_top_k = Some(k);
+        }
+        if let Some(m) = default_max_tokens {
+            app_config.server.default_max_tokens = Some(m);
+        }
+        if let Some(c) = ctx_size {
+            app_config.server.default_ctx_size = Some(c);
+        }
+
+        let api_port = app_config.server.port;
+        let api_host = app_config.server.host.clone();
+
+        // Build and run a tokio runtime
+        let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+
+        rt.block_on(async move {
         let app_state = state::AppState::new(app_config).expect("Failed to initialize app state");
         let shared_state: state::SharedState = Arc::new(RwLock::new(app_state));
 
@@ -544,6 +777,7 @@ pub fn run_headless(
         server_handle.abort();
         tracing::info!("InferenceBridge stopped.");
     });
+    }
 }
 
 /// Load a model by name in headless mode (no Tauri app handle for events).
@@ -651,6 +885,7 @@ async fn legacy_headless_load_model(
             template_name: s.config.process.template_name.clone(),
             chat_template_kwargs_json: s.config.process.chat_template_kwargs_json.clone(),
             extra_args: s.config.process.extra_args.clone(),
+            kv_cache_precision: s.config.process.kv_cache_precision.clone(),
             cache_type_k: s.config.process.cache_type_k.clone(),
             cache_type_v: s.config.process.cache_type_v.clone(),
             kv_unified: s.config.process.kv_unified,
@@ -1062,6 +1297,70 @@ pub fn run_one_shot(
         let mut s = shared_state.write().await;
         let _ = s.process.shutdown().await;
     });
+}
+
+/// Run the host-specific image swap recovery suite without requiring GUI automation.
+pub fn run_image_swap_certification_cli(model_name: String, ctx_size: Option<u32>) {
+    #[cfg(windows)]
+    {
+        unsafe {
+            let _ = windows_attach_console();
+        }
+    }
+
+    logging::init("inference_bridge_lib=info", true);
+    let app_config = config::AppConfig::load();
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    let certified = rt.block_on(async move {
+        let app_state = match state::AppState::new(app_config) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Could not initialize InferenceBridge: {error}");
+                return false;
+            }
+        };
+        let shared_state: state::SharedState = Arc::new(RwLock::new(app_state));
+        {
+            let mut state = shared_state.write().await;
+            let models = models::scanner::scan_all(&state.config.models.scan_dirs);
+            state.model_registry.update(models);
+        }
+
+        if let Err(error) = commands::model::backend_load_model_with_overrides(
+            shared_state.clone(),
+            model_name,
+            ctx_size,
+            commands::model::RuntimeLoadOverrides::default(),
+        )
+        .await
+        {
+            eprintln!("Could not load the certification model: {error}");
+            return false;
+        }
+
+        let report = commands::image::certify_image_model_swap_inner(shared_state.clone()).await;
+        let certified = match report {
+            Ok(report) => {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => eprintln!("Could not format the certification report: {error}"),
+                }
+                report.certified
+            }
+            Err(error) => {
+                eprintln!("Image swap certification could not run: {error}");
+                false
+            }
+        };
+        {
+            let mut state = shared_state.write().await;
+            let _ = state.process.shutdown().await;
+        }
+        certified
+    });
+    if !certified {
+        std::process::exit(2);
+    }
 }
 
 /// `inference-bridge status` — query a running server's health and display info.

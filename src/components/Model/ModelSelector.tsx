@@ -1,23 +1,30 @@
 ﻿import { useEffect, useState, type ReactNode } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  BarChart3,
   ArrowLeft,
   BrainCircuit,
   CheckCircle2,
   ChevronDown,
   Copy,
   Eye,
+  FolderOpen,
   FolderSync,
   HardDrive,
   Play,
   RefreshCw,
   Search,
   Settings2,
+  Sparkles,
   Wrench,
   X,
 } from "lucide-react";
 import { useRef } from "react";
 import type {
   AppSettings,
+  GpuStats,
+  KvCachePrecision,
+  KvCacheType,
   LoadProgress,
   ModelInfo,
   ProcessStatusInfo,
@@ -26,15 +33,30 @@ import { useGpuStats } from "../../hooks/useGpuStats";
 import * as api from "../../lib/tauri";
 import { parseCliArgs } from "../../lib/args";
 import {
+  isCustomKvCachePrecision,
+  isKvCacheType,
+  normalizeKvCacheSelection,
+  stripKvCacheTypeArgs,
+} from "../../lib/kvCache";
+import {
   describePromptRendering,
+  defaultMtpSettings,
   defaultRecommendedLoadPreset,
+  isQwen38ModelName,
+  matchRecommendedLoadPreset,
+  mtpCompanionValidationError,
+  mtpLoadMode,
+  OFFICIAL_SETTING_OPTIONS,
+  officialPresetForDepth,
   recommendedContextForModel,
   recommendedLoadPresets,
   replaceSamplingArgs,
   samplingArgs,
-  samplingArgsMatch,
+  speculationTypeIsEnabled,
   stripStaleThinkingKwargs,
+  type MtpLoadMode,
   type RecommendedLoadPreset,
+  type ReasoningDepthId,
 } from "../../lib/modelLoadProfiles";
 import type { LoadModelOptions } from "../../lib/tauri";
 import { Button } from "../ui/Controls";
@@ -58,6 +80,8 @@ interface Props {
 
 const FILTERS = ["all", "reasoning", "tools", "vision", "loaded"] as const;
 type FilterKey = (typeof FILTERS)[number];
+const SORT_OPTIONS = ["recommended", "name", "size_asc", "size_desc", "context"] as const;
+type SortKey = (typeof SORT_OPTIONS)[number];
 export type LoadDialogMode = "load" | "swap" | "reload";
 
 function buildServerUrl(settings: AppSettings | null) {
@@ -108,6 +132,66 @@ function safeContextPresets(model: ModelInfo) {
     .filter((value): value is number => value != null && value <= advertised)
     .filter((value, index, values) => values.indexOf(value) === index);
   return presets.length > 0 ? presets : [advertised];
+}
+
+function quantQualityLabel(quant: string | null) {
+  const value = (quant ?? "").toUpperCase();
+  if (!value) return "Unknown precision";
+  if (value.includes("F32")) return "Maximum precision";
+  if (value.includes("F16") || value.includes("BF16")) return "Full precision";
+  if (value.includes("Q8")) return "Near-full quality";
+  if (value.includes("Q6") || value.includes("Q5")) return "High quality";
+  if (value.includes("Q4_K_M") || value.includes("Q4_K_L") || value.includes("Q4_K_XL")) return "Balanced quality";
+  if (value.includes("Q4")) return "Balanced / compact";
+  if (value.includes("Q3") || value.includes("IQ3")) return "Compact";
+  if (value.includes("Q2") || value.includes("IQ2") || value.includes("IQ1")) return "Very compact";
+  return "Specialized quant";
+}
+
+function modelFitSummary(model: ModelInfo, gpuStats: GpuStats | null) {
+  const context = safeDefaultContext(model);
+  const predictedMb = estimateModelLoadMemory(model, context, -1).gpuMb;
+  if (!gpuStats || gpuStats.dedicated_mb <= 0) {
+    return {
+      label: "Not measured",
+      detail: `${(predictedMb / 1024).toFixed(1)} GB estimated`,
+      tone: "slate" as const,
+      ratio: null,
+      predictedMb,
+      context,
+    };
+  }
+  const ratio = predictedMb / gpuStats.dedicated_mb;
+  if (ratio <= 0.85) {
+    return { label: "Comfortable fit", detail: `${(predictedMb / 1024).toFixed(1)} / ${(gpuStats.dedicated_mb / 1024).toFixed(1)} GB`, tone: "emerald" as const, ratio, predictedMb, context };
+  }
+  if (ratio <= 1) {
+    return { label: "Tight fit", detail: `${(predictedMb / 1024).toFixed(1)} / ${(gpuStats.dedicated_mb / 1024).toFixed(1)} GB`, tone: "amber" as const, ratio, predictedMb, context };
+  }
+  return { label: "RAM spill likely", detail: `${(predictedMb / 1024).toFixed(1)} / ${(gpuStats.dedicated_mb / 1024).toFixed(1)} GB`, tone: "rose" as const, ratio, predictedMb, context };
+}
+
+function modelRecommendationScore(model: ModelInfo, gpuStats: GpuStats | null, loadedModel: string | null) {
+  let score = model.filename === loadedModel ? 10_000 : 0;
+  if (model.provider_managed) score += 120;
+  const fit = modelFitSummary(model, gpuStats);
+  if (fit.ratio != null) {
+    if (fit.ratio <= 0.85) score += 160;
+    else if (fit.ratio <= 1) score += 90;
+    else score -= Math.min(160, (fit.ratio - 1) * 140);
+  }
+  if (model.supports_tools) score += 35;
+  if (model.supports_reasoning) score += 25;
+  if (model.vision_runtime_ready) score += 30;
+  else if (model.supports_vision) score += 10;
+  if (model.supports_mtp) score += 12;
+  else if (model.mtp_companion_available) score += 8;
+  if (quantQualityLabel(model.quant) === "Balanced quality") score += 25;
+  const normalizedFilename = model.filename.toLowerCase().replace(/[^a-z0-9]/g, "");
+  // Unsloth's current Qwen3.8 recommendation is UD-Q4_K_M. Prefer it when it
+  // is installed, while retaining ordinary Q4_K_M as the proven local fallback.
+  if (normalizedFilename.includes("qwen38") && normalizedFilename.includes("udq4km")) score += 18;
+  return score;
 }
 
 function fmtSamplingValue(v: number | null | undefined) {
@@ -186,7 +270,7 @@ function recommendedProfilesForModel(model: ModelInfo): RecommendedModelConfig[]
   if (tessQwenProfiles.length > 0) {
     return tessQwenProfiles.map((profile) => ({
       name: profile.name,
-      source: "Tess / Qwen3.6 recommended settings",
+      source: "Tess / Qwen3.6 / Qwen3.8 recommended settings",
       reasoningMode: profile.reasoningMode,
       templateMode: model.template_mode === "repo" ? "repo" : model.has_chat_template ? "builtin" : "repo",
       useJinja: true,
@@ -463,11 +547,14 @@ export function ModelSelector({
 }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [sort, setSort] = useState<SortKey>("recommended");
   const [copied, setCopied] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [sidecarSyncing, setSidecarSyncing] = useState(false);
   const [sidecarSyncingModel, setSidecarSyncingModel] = useState<string | null>(null);
+  const [modelBundleSyncing, setModelBundleSyncing] = useState<string | null>(null);
+  const [modelBundleStatuses, setModelBundleStatuses] = useState<Record<string, api.HubModelUpdateStatus>>({});
   const [sidecarSyncMessage, setSidecarSyncMessage] = useState<string | null>(null);
   const [sidecarStatuses, setSidecarStatuses] = useState<Record<string, api.HfSidecarCacheStatus>>({});
   const serverUrl = buildServerUrl(settings);
@@ -508,22 +595,35 @@ export function ModelSelector({
     };
   }, [models.length, modelFingerprint]);
 
-  const filteredModels = models.filter((m) => {
-    const q = query.trim().toLowerCase();
-    const matchQ =
-      !q ||
-      m.filename.toLowerCase().includes(q) ||
-      m.family.toLowerCase().includes(q) ||
-      (m.quant ?? "").toLowerCase().includes(q) ||
-      (m.hf_repo ?? "").toLowerCase().includes(q) ||
-      m.provider_name.toLowerCase().includes(q);
-    if (!matchQ) return false;
-    if (filter === "reasoning") return m.supports_reasoning;
-    if (filter === "tools") return m.supports_tools;
-    if (filter === "vision") return m.supports_vision;
-    if (filter === "loaded") return m.filename === loadedModel;
-    return true;
-  });
+  const filteredModels = models
+    .filter((m) => {
+      const q = query.trim().toLowerCase();
+      const matchQ =
+        !q ||
+        m.filename.toLowerCase().includes(q) ||
+        m.family.toLowerCase().includes(q) ||
+        (m.quant ?? "").toLowerCase().includes(q) ||
+        (m.hf_repo ?? "").toLowerCase().includes(q) ||
+        m.provider_name.toLowerCase().includes(q);
+      if (!matchQ) return false;
+      if (filter === "reasoning") return m.supports_reasoning;
+      if (filter === "tools") return m.supports_tools;
+      if (filter === "vision") return m.supports_vision;
+      if (filter === "loaded") return m.filename === loadedModel;
+      return true;
+    })
+    .sort((left, right) => {
+      if (left.filename === loadedModel && right.filename !== loadedModel) return -1;
+      if (right.filename === loadedModel && left.filename !== loadedModel) return 1;
+      if (sort === "recommended") {
+        return modelRecommendationScore(right, gpuStats, loadedModel) - modelRecommendationScore(left, gpuStats, loadedModel)
+          || modelDisplayName(left).localeCompare(modelDisplayName(right));
+      }
+      if (sort === "size_asc") return (left.size_gb || Number.MAX_VALUE) - (right.size_gb || Number.MAX_VALUE);
+      if (sort === "size_desc") return (right.size_gb || 0) - (left.size_gb || 0);
+      if (sort === "context") return advertisedContextLimit(right) - advertisedContextLimit(left);
+      return modelDisplayName(left).localeCompare(modelDisplayName(right));
+    });
 
   useEffect(() => {
     if (selectedKey && !filteredModels.some((model) => modelKey(model) === selectedKey)) {
@@ -540,6 +640,7 @@ export function ModelSelector({
         supports_tools: false,
         supports_parallel_tools: false,
         supports_reasoning: false,
+        supports_mtp: false,
         supports_vision: false,
         context_window: null,
         max_context_window: null,
@@ -664,6 +765,51 @@ export function ModelSelector({
     }
   };
 
+  const handleCheckModelBundle = async (model: ModelInfo) => {
+    if (modelBundleSyncing || !model.hf_repo || !model.provider_managed) return;
+    setModelBundleSyncing(model.filename);
+    setSidecarSyncMessage(null);
+    try {
+      const status = await api.checkHubModelUpdate(model.filename);
+      setModelBundleStatuses((current) => ({ ...current, [model.filename]: status }));
+      if (!status.update_available) {
+        setSidecarSyncMessage(`${shortModelName(model)} model weight and projector are current at ${status.remote_revision.slice(0, 8)}.`);
+        return;
+      }
+      const required = status.files
+        .filter((file) => file.update_available)
+        .map((file) => `${file.kind}${file.missing ? " (missing)" : ""}`)
+        .join(" + ");
+      const size = status.total_download_bytes > 0
+        ? `${(status.total_download_bytes / 1_073_741_824).toFixed(2)} GB`
+        : "size unknown";
+      if (model.filename === loadedModel) {
+        setSidecarSyncMessage(
+          `${shortModelName(model)} needs ${required} (${size}). Unload it first, then choose Check model files again to confirm the update.`
+        );
+        return;
+      }
+      const confirmed = window.confirm(
+        `${modelDisplayName(model)} needs ${required} from ${status.repo_id}.\n\nDownload: ${size}\nRevision: ${status.remote_revision.slice(0, 12)}\n\nIB will verify the files before switching and retain the previous replaced files. Download and install now?`
+      );
+      if (!confirmed) {
+        setSidecarSyncMessage(`${shortModelName(model)} update is available; no files were changed.`);
+        return;
+      }
+      const result = await api.updateHubModelBundle(model.filename);
+      setModelBundleStatuses((current) => ({
+        ...current,
+        [model.filename]: { ...status, update_available: false, total_download_bytes: 0, reason: "Updated; recheck after a future repository release." },
+      }));
+      setSidecarSyncMessage(result);
+      onScan();
+    } catch (updateError) {
+      setSidecarSyncMessage(`Model file check failed for ${shortModelName(model)}: ${String(updateError)}`);
+    } finally {
+      setModelBundleSyncing(null);
+    }
+  };
+
   const state = processStatus?.state ?? "Idle";
   const apiState = processStatus?.api_state ?? "Idle";
   const apiRunning = apiState === "Running" || !!processStatus?.api_reachable;
@@ -726,10 +872,10 @@ export function ModelSelector({
         <div className="flex min-h-12 shrink-0 items-center gap-2 border-b px-4 py-2" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
           <div className="min-w-0">
             <h2 className="text-sm font-semibold" style={{ color: "var(--text-0)" }}>Local models</h2>
-            <p className="text-[10px]" style={{ color: "var(--text-2)" }}>{models.length} discovered</p>
+            <p className="text-[10px]" style={{ color: "var(--text-2)" }}>{filteredModels.length} shown · {models.length} discovered</p>
           </div>
           <div className="ml-auto flex min-w-0 items-center gap-2">
-            <label className="relative w-[360px] max-w-[45vw]">
+            <label className="relative w-[320px] max-w-[36vw]">
               <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: "var(--text-2)" }}>
                 <Search size={14} />
               </span>
@@ -739,9 +885,37 @@ export function ModelSelector({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Filter local models"
-                className="w-full rounded-md py-1.5 pl-8 pr-3 text-sm outline-none transition"
+                className="w-full rounded-md py-1.5 pl-8 pr-8 text-sm outline-none transition"
                 style={{ background: "var(--surface-2)", border: "1px solid var(--border-mid)", color: "var(--text-0)" }}
               />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  className="absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded"
+                  aria-label="Clear model filter"
+                  title="Clear filter"
+                  style={{ color: "var(--text-2)" }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </label>
+            <label className="hidden xl:block">
+              <span className="sr-only">Sort local models</span>
+              <select
+                value={sort}
+                onChange={(event) => setSort(event.target.value as SortKey)}
+                aria-label="Sort local models"
+                className="h-8 rounded-md px-2 text-xs font-medium outline-none"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border-mid)", color: "var(--text-0)" }}
+              >
+                <option value="recommended">Best fit</option>
+                <option value="name">Name A–Z</option>
+                <option value="size_asc">Smallest first</option>
+                <option value="size_desc">Largest first</option>
+                <option value="context">Largest context</option>
+              </select>
             </label>
             <ToolBtn onClick={onOpenSettings} icon={<Settings2 size={14} />} label="Model settings" />
             <button
@@ -804,7 +978,7 @@ export function ModelSelector({
         )}
         {sidecarSyncMessage && (
           <div className="shrink-0 border-b px-4 py-2 text-xs" style={{ borderColor: "var(--border)", background: "rgba(255,255,255,0.05)", color: "var(--text-1)" }}>
-            {sidecarSyncMessage} Only small allowlisted template/config files are fetched; model weights are blocked.
+            {sidecarSyncMessage} Companion snapshots are small and automatic only after review; weights and projectors always show their size and require confirmation.
           </div>
         )}
 
@@ -858,7 +1032,7 @@ export function ModelSelector({
         </div>
       </section>
 
-      <aside className="hidden min-h-0 w-[300px] shrink-0 flex-col lg:flex xl:w-[320px] 2xl:w-[360px]" style={{ background: "var(--surface-1)" }}>
+      <aside className="hidden min-h-0 w-[350px] shrink-0 flex-col lg:flex xl:w-[390px] 2xl:w-[430px]" style={{ background: "var(--surface-1)" }}>
         <div className="border-b px-4 py-3" style={{ borderColor: "var(--border)" }}>
           <div className="flex items-center gap-2">
             <div className="min-w-0 flex-1">
@@ -882,8 +1056,11 @@ export function ModelSelector({
           loadedModel={loadedModel}
           previousModel={previousModel}
           processStatus={processStatus}
+          gpuStats={gpuStats}
           sidecarStatus={selectedModel ? sidecarStatuses[selectedModel.filename] : undefined}
           sidecarSyncing={selectedModel ? sidecarSyncingModel === selectedModel.filename : false}
+          modelBundleSyncing={selectedModel ? modelBundleSyncing === selectedModel.filename : false}
+          modelBundleStatus={selectedModel ? modelBundleStatuses[selectedModel.filename] : undefined}
           isLoading={isLoading}
           onConfigureLoad={openLoadDialog}
           onUnload={onUnload}
@@ -894,6 +1071,7 @@ export function ModelSelector({
           }}
           onSyncSidecars={(model) => void handleSyncModelSidecars(model)}
           onRollbackSidecars={(model) => void handleRollbackModelSidecars(model)}
+          onCheckModelBundle={(model) => void handleCheckModelBundle(model)}
         />
       </aside>
 
@@ -923,8 +1101,11 @@ export function ModelSelector({
               loadedModel={loadedModel}
               previousModel={previousModel}
               processStatus={processStatus}
+              gpuStats={gpuStats}
               sidecarStatus={sidecarStatuses[selectedModel.filename]}
               sidecarSyncing={sidecarSyncingModel === selectedModel.filename}
+              modelBundleSyncing={modelBundleSyncing === selectedModel.filename}
+              modelBundleStatus={modelBundleStatuses[selectedModel.filename]}
               isLoading={isLoading}
               onConfigureLoad={openLoadDialog}
               onUnload={onUnload}
@@ -935,6 +1116,7 @@ export function ModelSelector({
               }}
               onSyncSidecars={(model) => void handleSyncModelSidecars(model)}
               onRollbackSidecars={(model) => void handleRollbackModelSidecars(model)}
+              onCheckModelBundle={(model) => void handleCheckModelBundle(model)}
             />
           </aside>
         </div>
@@ -977,7 +1159,7 @@ function hfCacheSummary(status: api.HfSidecarCacheStatus | undefined) {
   if (!status?.repo_id) return "No HF repo";
   const template = status.template_cached ? "template cached" : "template missing";
   const update = status.update_available ? "update ready" : status.last_checked_at ? "current" : "not checked";
-  return `${update}, ${template}, ${status.sidecar_cached_count}/${status.sidecar_expected_count} sidecars`;
+  return `${update}, ${template}, ${status.sidecar_cached_count} published companion files cached`;
 }
 
 function shortHfRevision(revision: string | null | undefined) {
@@ -1016,7 +1198,7 @@ function DenseModelRow({
   return (
     <div
       onClick={onSelect}
-      className="ib-model-grid ib-model-row min-h-[58px] items-center border-b px-4 text-xs transition"
+      className="ib-model-grid ib-model-row min-h-[68px] items-center border-b px-4 py-2 text-xs transition"
       style={{
         borderColor: "var(--border)",
         background: selected ? "rgba(255,255,255,0.07)" : loaded ? "rgba(52,211,153,0.045)" : "transparent",
@@ -1039,7 +1221,7 @@ function DenseModelRow({
         <ModelArtwork model={model} size="sm" />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate text-xs font-semibold" style={{ color: "var(--text-0)" }} title={shortModelName(model)}>
+            <span className="line-clamp-2 text-xs font-semibold leading-4" style={{ color: "var(--text-0)" }} title={shortModelName(model)}>
               {modelDisplayName(model)}
             </span>
             {loaded && <CheckCircle2 size={13} className="shrink-0 text-emerald-400" aria-label="Loaded" />}
@@ -1047,16 +1229,17 @@ function DenseModelRow({
           <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[10px]" style={{ color: "var(--text-2)" }}>
             <span className="truncate" title={model.filename}>{model.filename}</span>
             {contextLabel && <span className="shrink-0">· {contextLabel}</span>}
-            {model.supports_reasoning && <BrainCircuit size={11} className="shrink-0" aria-label="Reasoning" />}
-            {model.supports_tools && <Wrench size={11} className="shrink-0" aria-label="Tools" />}
-            {model.supports_vision && <Eye size={11} className="shrink-0" aria-label="Vision" />}
+            {model.supports_reasoning && <BrainCircuit size={11} className="shrink-0 text-violet-300" aria-label="Reasoning" />}
+            {model.supports_tools && <Wrench size={11} className="shrink-0 text-cyan-300" aria-label="Tools" />}
+            {model.supports_vision && <Eye size={11} className={`shrink-0 ${model.vision_runtime_ready || model.mmproj_available ? "text-emerald-300" : "text-amber-300"}`} aria-label={model.vision_runtime_ready || model.mmproj_available ? "Vision ready" : "Vision projector required"} />}
+            {(model.supports_mtp || model.mtp_companion_available) && <Sparkles size={11} className="shrink-0 text-indigo-300" aria-label={model.supports_mtp ? "Built-in MTP capable" : "Matching MTP companion available"} />}
           </div>
         </div>
       </button>
       <span className="ib-model-col-arch truncate font-mono text-[11px]" title={model.family || model.gguf_architecture || "GGUF"}>{model.family || model.gguf_architecture || "GGUF"}</span>
       <span className="ib-model-col-params font-mono text-[11px]">{modelParamsLabel(model)}</span>
       <span className="ib-model-col-publisher truncate text-[11px]" title={modelPublisher(model)}>{modelPublisher(model)}</span>
-      <span className="justify-self-start rounded px-1.5 py-0.5 font-mono text-[10px]" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}>{model.quant ?? "-"}</span>
+      <span className="justify-self-start rounded px-1.5 py-0.5 font-mono text-[10px]" title={`${model.quant ?? "Unknown quant"} · ${quantQualityLabel(model.quant)}`} style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}>{model.quant ?? "-"}</span>
       <span className="ib-model-col-size tabular-nums text-[11px]" style={{ color: "var(--text-1)" }}>{model.size_gb > 0 ? `${model.size_gb.toFixed(1)} GB` : "—"}</span>
       <div className="flex justify-end gap-1.5">
         {model.hf_repo && (
@@ -1105,8 +1288,9 @@ interface ModelLoadConfig {
   mainGpu: number;
   defragThold: number;
   ropeFreqScale: number;
-  cacheTypeK: string;
-  cacheTypeV: string;
+  kvCachePrecision: KvCachePrecision;
+  kvCacheTypeK: KvCacheType;
+  kvCacheTypeV: KvCacheType;
   fitMode: string;
   cacheRamMb: number;
   ctxcp: number;
@@ -1129,14 +1313,14 @@ interface ModelLoadConfig {
 }
 
 interface StoredModelLoadConfig {
-  version: 1;
+  version: 2 | 3;
   config: ModelLoadConfig;
 }
 
 const CONTROLLED_LOAD_FLAGS = new Set([
   "-m", "--model", "-hf", "--port", "--host", "-c", "--ctx-size", "-np", "--parallel", "--slots",
   "-ngl", "--n-gpu-layers", "-t", "--threads", "-tb", "--threads-batch", "-b", "--batch-size", "-ub", "--ubatch-size",
-  "-fa", "--flash-attn", "--no-mmap", "--mlock", "-cb", "--cont-batching", "--main-gpu",
+  "-fa", "--flash-attn", "--no-mmap", "--mlock", "-lm", "--load-mode", "-cb", "--cont-batching", "--main-gpu",
   "--defrag-thold", "--rope-freq-scale", "--cache-type-k", "--cache-type-v",
   "--kv-unified", "--no-warmup", "--ctx-shift", "--fit", "--cache-ram", "-ctxcp",
   "--jinja", "--reasoning", "--reasoning-preserve", "--chat-template",
@@ -1147,7 +1331,7 @@ const CONTROLLED_LOAD_FLAGS = new Set([
 const CONTROLLED_VALUE_FLAGS = new Set([
   "-m", "--model", "-hf", "--port", "--host", "-c", "--ctx-size", "-np", "--parallel",
   "-ngl", "--n-gpu-layers", "-t", "--threads", "-tb", "--threads-batch", "-b", "--batch-size", "-ub", "--ubatch-size",
-  "-fa", "--flash-attn", "--main-gpu", "--defrag-thold", "--rope-freq-scale",
+  "-fa", "--flash-attn", "-lm", "--load-mode", "--main-gpu", "--defrag-thold", "--rope-freq-scale",
   "--cache-type-k", "--cache-type-v", "--fit", "--cache-ram", "-ctxcp",
   "--reasoning", "--chat-template", "--chat-template-file", "--chat-template-kwargs",
   "--mmproj", "-md", "--spec-type", "--spec-draft-n-max", "--draft-max",
@@ -1227,6 +1411,31 @@ function defaultModelLoadConfig(
   const templateKwargs = stripStaleThinkingKwargs(configuredTemplateKwargs).value;
   const getPreviewNumber = (flag: string, fallback: number) =>
     hasPreview ? (readArgNumber(args, flag) ?? 0) : fallback;
+  const loadMode = readArgString(args, "--load-mode") ?? readArgString(args, "-lm");
+  const previewCacheTypeK = preview?.cache_type_k ?? readArgString(args, "--cache-type-k");
+  const previewCacheTypeV = preview?.cache_type_v ?? readArgString(args, "--cache-type-v");
+  const inferredPreviewPrecision =
+    previewCacheTypeK && previewCacheTypeV
+      ? previewCacheTypeK === previewCacheTypeV && isKvCacheType(previewCacheTypeK)
+        ? previewCacheTypeK
+        : "custom"
+      : "auto";
+  const configuredKvCachePrecision = hasPreview
+    ? preview?.kv_cache_precision ?? inferredPreviewPrecision
+    : settings?.kv_cache_precision === "auto"
+      ? "f16"
+      : settings?.kv_cache_precision ?? "f16";
+  const kvCache = normalizeKvCacheSelection({
+    kvCachePrecision: configuredKvCachePrecision,
+    kvCacheTypeK: previewCacheTypeK ?? settings?.cache_type_k,
+    kvCacheTypeV: previewCacheTypeV ?? settings?.cache_type_v,
+  });
+  const previewSpecType = speculationTypeIsEnabled(preview?.spec_type) ? preview?.spec_type : null;
+  const savedSpecType = speculationTypeIsEnabled(settings?.spec_type) ? settings?.spec_type : null;
+  const nativeMtpDefaults = defaultMtpSettings(
+    model.supports_mtp && isQwen38ModelName(model.filename),
+  );
+  const useFreshNativeMtp = !hasPreview && nativeMtpDefaults.speculativeEnabled;
 
   return {
     contextSize: preview?.context_size ?? safeDefaultContext(model),
@@ -1237,8 +1446,16 @@ function defaultModelLoadConfig(
     ubatchSize: getPreviewNumber("--ubatch-size", settings?.ubatch_size ?? 0),
     parallelSlots: Math.max(1, preview?.parallel_slots ?? recommendedPreset?.parallelSlots ?? settings?.parallel_slots ?? 1),
     flashAttn: hasPreview ? args.includes("--flash-attn") : settings?.flash_attn ?? true,
-    useMmap: hasPreview ? !args.includes("--no-mmap") : settings?.use_mmap ?? true,
-    useMlock: hasPreview ? args.includes("--mlock") : settings?.use_mlock ?? false,
+    useMmap: hasPreview
+      ? preview?.use_mmap ?? (loadMode
+        ? loadMode === "mmap" || loadMode === "mmap+mlock"
+        : !args.includes("--no-mmap"))
+      : settings?.use_mmap ?? true,
+    useMlock: hasPreview
+      ? preview?.use_mlock ?? (loadMode
+        ? loadMode === "mlock" || loadMode === "mmap+mlock"
+        : args.includes("--mlock"))
+      : settings?.use_mlock ?? false,
     contBatching: hasPreview ? args.includes("--cont-batching") : settings?.cont_batching ?? true,
     kvUnified: hasPreview ? args.includes("--kv-unified") : true,
     noWarmup: hasPreview ? args.includes("--no-warmup") : false,
@@ -1246,8 +1463,9 @@ function defaultModelLoadConfig(
     mainGpu: getPreviewNumber("--main-gpu", settings?.main_gpu ?? 0),
     defragThold: getPreviewNumber("--defrag-thold", settings?.defrag_thold ?? 0.1),
     ropeFreqScale: getPreviewNumber("--rope-freq-scale", settings?.rope_freq_scale ?? 0),
-    cacheTypeK: hasPreview ? (readArgString(args, "--cache-type-k") ?? "q8_0") : "q8_0",
-    cacheTypeV: hasPreview ? (readArgString(args, "--cache-type-v") ?? "q8_0") : "q8_0",
+    kvCachePrecision: kvCache.kvCachePrecision,
+    kvCacheTypeK: kvCache.kvCacheTypeK,
+    kvCacheTypeV: kvCache.kvCacheTypeV,
     fitMode: preview?.fit_mode ?? settings?.fit_mode ?? "",
     cacheRamMb: preview?.cache_ram_mb ?? settings?.cache_ram_mb ?? 0,
     ctxcp: preview?.ctxcp ?? settings?.ctxcp ?? 0,
@@ -1258,11 +1476,27 @@ function defaultModelLoadConfig(
     templateName: preview?.template_name ?? settings?.template_name ?? "",
     customTemplatePath: preview?.template_mode === "custom" ? preview.template_path ?? settings?.custom_template_path ?? "" : settings?.custom_template_path ?? "",
     chatTemplateKwargsJson: templateKwargs,
-    attachMmproj: preview ? !!preview.mmproj_path : model.supports_vision,
-    speculativeEnabled: !!(preview?.spec_type || preview?.draft_model_path || settings?.spec_type || settings?.draft_model_path),
-    draftModelPath: preview?.draft_model_path ?? settings?.draft_model_path ?? "",
-    specType: preview?.spec_type ?? settings?.spec_type ?? "draft-mtp",
-    specDraftNMax: preview?.spec_draft_n_max ?? settings?.spec_draft_n_max ?? 0,
+    // A previously failed auto-discovery should not permanently turn a
+    // vision model into a text-only reload once a projector is found.
+    attachMmproj: preview
+      ? !!preview.mmproj_path || model.mmproj_available
+      : model.supports_vision,
+    speculativeEnabled: !!(
+      useFreshNativeMtp ||
+      previewSpecType ||
+      preview?.draft_model_path ||
+      savedSpecType ||
+      settings?.draft_model_path
+    ),
+    draftModelPath: useFreshNativeMtp
+      ? nativeMtpDefaults.draftModelPath
+      : preview?.draft_model_path ?? settings?.draft_model_path ?? "",
+    specType: useFreshNativeMtp
+      ? nativeMtpDefaults.specType
+      : previewSpecType ?? savedSpecType ?? "draft-mtp",
+    specDraftNMax: useFreshNativeMtp
+      ? nativeMtpDefaults.specDraftNMax
+      : preview?.spec_draft_n_max ?? settings?.spec_draft_n_max ?? 0,
     draftMaxTokens: preview?.draft_max_tokens ?? settings?.draft_max_tokens ?? 0,
     draftMinTokens: preview?.draft_min_tokens ?? settings?.draft_min_tokens ?? 0,
     draftPMin: preview?.draft_p_min ?? settings?.draft_p_min ?? 0,
@@ -1275,13 +1509,18 @@ function readStoredModelLoadConfig(model: ModelInfo, fallback: ModelLoadConfig) 
     const raw = window.localStorage.getItem(loadDialogStorageKey(model));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredModelLoadConfig>;
-    if (parsed.version !== 1 || !parsed.config || typeof parsed.config !== "object") return null;
+    if ((parsed.version !== 2 && parsed.version !== 3) || !parsed.config || typeof parsed.config !== "object") return null;
     const candidate = parsed.config as unknown as Record<string, unknown>;
     const merged = { ...fallback } as unknown as Record<string, unknown>;
     for (const key of Object.keys(fallback)) {
       if (typeof candidate[key] === typeof merged[key]) merged[key] = candidate[key];
     }
     const config = merged as unknown as ModelLoadConfig;
+    Object.assign(config, normalizeKvCacheSelection({
+      kvCachePrecision: candidate.kvCachePrecision,
+      kvCacheTypeK: candidate.kvCacheTypeK ?? candidate.cacheTypeK,
+      kvCacheTypeV: candidate.kvCacheTypeV ?? candidate.cacheTypeV,
+    }));
     config.chatTemplateKwargsJson = stripStaleThinkingKwargs(config.chatTemplateKwargsJson).value;
     return config;
   } catch {
@@ -1298,6 +1537,7 @@ export function ModelLoadDialog({
   isLoading,
   returnFocus,
   onClose,
+  onOpenBenchmarks,
   onSubmit,
 }: {
   model: ModelInfo;
@@ -1308,6 +1548,7 @@ export function ModelLoadDialog({
   isLoading: boolean;
   returnFocus: HTMLElement | null;
   onClose: () => void;
+  onOpenBenchmarks: () => void;
   onSubmit: (options: LoadModelOptions) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -1317,6 +1558,11 @@ export function ModelLoadDialog({
   const [config, setConfig] = useState<ModelLoadConfig>(storedConfig ?? baseDefaults);
   const [remember, setRemember] = useState(!!storedConfig);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [officialDepth, setOfficialDepth] = useState<ReasoningDepthId>(() => {
+    const defaultPreset = defaultRecommendedLoadPreset(model);
+    return OFFICIAL_SETTING_OPTIONS.find((option) => option.presetId === defaultPreset?.id)?.id ?? "direct";
+  });
+  const [bf16Support, setBf16Support] = useState<"unknown" | "supported" | "unsupported">("unknown");
   const gpuStats = useGpuStats();
   const maxContext = advertisedContextLimit(model);
   const recommendedPresets = recommendedLoadPresets(model);
@@ -1325,10 +1571,17 @@ export function ModelLoadDialog({
   const gpuHeadroomMb = gpuStats ? gpuStats.dedicated_mb - memory.gpuMb : null;
   const memoryState = gpuHeadroomMb == null ? "unknown" : gpuHeadroomMb < 0 ? "over" : gpuHeadroomMb < 2048 ? "near" : "safe";
   const primaryLabel = mode === "reload" ? "Reload model" : mode === "swap" ? "Switch & load" : "Load model";
+  const activeMtpMode = mtpLoadMode(config.speculativeEnabled, config.draftModelPath);
+  const isQwen38 = /qwen[^a-z0-9]*3[^a-z0-9]*8/i.test(model.filename);
 
   function updateConfig<K extends keyof ModelLoadConfig>(key: K, value: ModelLoadConfig[K]) {
     setConfig((current) => {
       const next = { ...current, [key]: value };
+      if (key === "useMlock" && value === true) {
+        next.useMmap = true;
+      } else if (key === "useMmap" && value === false) {
+        next.useMlock = false;
+      }
       if (key === "reasoningMode") {
         next.chatTemplateKwargsJson = stripStaleThinkingKwargs(next.chatTemplateKwargsJson).value;
       }
@@ -1348,9 +1601,63 @@ export function ModelLoadDialog({
       templateName: model.template_mode === "repo" || model.has_chat_template ? "" : current.templateName,
       customTemplatePath: model.template_mode === "repo" || model.has_chat_template ? "" : current.customTemplatePath,
       chatTemplateKwargsJson: stripStaleThinkingKwargs(current.chatTemplateKwargsJson).value,
+      flashAttn: true,
+      contBatching: true,
+      kvUnified: true,
+      kvCachePrecision: "f16",
+      kvCacheTypeK: "f16",
+      kvCacheTypeV: "f16",
+      speculativeEnabled: model.supports_mtp ? true : current.speculativeEnabled,
+      draftModelPath: model.supports_mtp ? "" : current.draftModelPath,
+      specType: model.supports_mtp ? "draft-mtp" : current.specType,
+      specDraftNMax: model.supports_mtp ? (current.specDraftNMax || 2) : current.specDraftNMax,
       extraArgs: formatEditableArgs(
         replaceSamplingArgs(parseCliArgs(current.extraArgs), preset.sampling),
       ),
+    }));
+  }
+
+  function selectMtpMode(nextMode: MtpLoadMode) {
+    setConfig((current) => {
+      if (nextMode === "off") {
+        return { ...current, speculativeEnabled: false };
+      }
+      if (nextMode === "self") {
+        return {
+          ...current,
+          speculativeEnabled: true,
+          draftModelPath: "",
+          specType: "draft-mtp",
+          specDraftNMax: current.specDraftNMax || 2,
+        };
+      }
+      return {
+        ...current,
+        speculativeEnabled: true,
+        draftModelPath: current.draftModelPath.trim()
+          ? current.draftModelPath
+          : model.mtp_companion_candidate_path ?? "",
+        specType: "draft-mtp",
+        specDraftNMax: current.specDraftNMax || 2,
+      };
+    });
+  }
+
+  async function chooseMtpCompanion() {
+    const selected = await openDialog({
+      directory: false,
+      multiple: false,
+      title: `Choose the matching MTP companion for ${modelDisplayName(model)}`,
+      defaultPath: config.draftModelPath.trim() || model.mtp_companion_candidate_path || model.path,
+      filters: [{ name: "GGUF model", extensions: ["gguf"] }],
+    });
+    if (typeof selected !== "string" || !selected.trim()) return;
+    setConfig((current) => ({
+      ...current,
+      speculativeEnabled: true,
+      draftModelPath: selected,
+      specType: "draft-mtp",
+      specDraftNMax: current.specDraftNMax || 2,
     }));
   }
 
@@ -1379,12 +1686,34 @@ export function ModelLoadDialog({
     window.requestAnimationFrame(() => advancedRef.current?.scrollIntoView({ block: "start" }));
   }, [advancedOpen]);
 
-  const parsedExtraArgs = parseCliArgs(config.extraArgs);
-  const activeRecommendedPreset = recommendedPresets.find(
-    (preset) =>
-      preset.reasoningMode === config.reasoningMode &&
-      samplingArgsMatch(parsedExtraArgs, preset.sampling),
-  ) ?? null;
+  useEffect(() => {
+    let cancelled = false;
+    void api.getLlamaInfo()
+      .then((info) => {
+        if (cancelled) return;
+        setBf16Support(
+          info.flag_support.checked
+            ? info.flag_support.supports_bf16_cache
+              ? "supported"
+              : "unsupported"
+            : "unknown",
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setBf16Support("unknown");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const parsedExtraArgs = stripKvCacheTypeArgs(parseCliArgs(config.extraArgs));
+  const activeRecommendedPreset = matchRecommendedLoadPreset(
+    model,
+    parsedExtraArgs,
+    config.reasoningMode,
+  );
+  const selectedOfficialPreset = officialPresetForDepth(model, officialDepth);
   const promptRendering = describePromptRendering(model, config);
   const loadedPreview = processStatus?.model === model.filename
     ? processStatus.last_launch_preview
@@ -1399,6 +1728,27 @@ export function ModelLoadDialog({
         : model.mmproj_available
           ? "Matching projector found; it will be attached automatically"
           : "Matching projector will be auto-discovered during load";
+  const recommendedContext = recommendedContextForModel(model, maxContext);
+  const contextIsRecommended = recommendedContext == null || config.contextSize <= recommendedContext;
+  const kvCacheLabel = isCustomKvCachePrecision(config.kvCachePrecision)
+    ? `K ${config.kvCacheTypeK.toUpperCase()} · V ${config.kvCacheTypeV.toUpperCase()}`
+    : config.kvCachePrecision === "f16"
+      ? "FP16 K/V"
+      : `${config.kvCachePrecision.toUpperCase()} K/V`;
+  const mtpLabel = config.speculativeEnabled
+    ? config.draftModelPath.trim()
+      ? `Draft model ×${config.specDraftNMax || 2}`
+      : config.specType.toLowerCase().includes("mtp")
+        ? `Self-MTP ×${config.specDraftNMax || 2}`
+        : config.specType || "Enabled"
+    : model.supports_mtp
+      ? "Available · off"
+      : "Not detected";
+  const samplerLabel = activeRecommendedPreset
+    ? `Official · ${activeRecommendedPreset.name}`
+    : recommendedPresets.length > 0
+      ? "Custom launch sampler"
+      : "Model defaults";
   const conflictingArg = parsedExtraArgs.find((arg) => CONTROLLED_LOAD_FLAGS.has(arg.split("=")[0]));
   let validationError: string | null = null;
   if (config.contextSize < 512 || config.contextSize > maxContext) {
@@ -1423,8 +1773,21 @@ export function ModelLoadDialog({
   if (!validationError && config.speculativeEnabled && !config.specType.trim()) {
     validationError = "Choose a speculative decoding type.";
   }
+  if (!validationError && activeMtpMode === "self" && !model.supports_mtp) {
+    validationError = "Built-in MTP is unavailable because this GGUF has no verified prediction-head tensors.";
+  }
+  if (!validationError && activeMtpMode === "companion" && config.specType.trim().toLowerCase() === "draft-mtp") {
+    validationError = mtpCompanionValidationError(model.filename, config.draftModelPath);
+  }
   if (!validationError && config.draftMaxTokens > 0 && config.draftMinTokens > config.draftMaxTokens) {
     validationError = "Draft minimum cannot exceed draft maximum.";
+  }
+  if (
+    !validationError
+    && isCustomKvCachePrecision(config.kvCachePrecision)
+    && (!isKvCacheType(config.kvCacheTypeK) || !isKvCacheType(config.kvCacheTypeV))
+  ) {
+    validationError = "Choose a valid precision for both the K and V cache.";
   }
   if (!validationError && conflictingArg) {
     validationError = `${conflictingArg.split("=")[0]} already has a dedicated control above; remove it from Extra arguments.`;
@@ -1433,7 +1796,7 @@ export function ModelLoadDialog({
   const submit = () => {
     if (validationError || isLoading) return;
     if (remember) {
-      const stored: StoredModelLoadConfig = { version: 1, config };
+      const stored: StoredModelLoadConfig = { version: 3, config };
       window.localStorage.setItem(loadDialogStorageKey(model), JSON.stringify(stored));
     } else {
       window.localStorage.removeItem(loadDialogStorageKey(model));
@@ -1453,8 +1816,9 @@ export function ModelLoadDialog({
       mainGpu: config.mainGpu,
       defragThold: config.defragThold,
       ropeFreqScale: config.ropeFreqScale,
-      cacheTypeK: config.cacheTypeK,
-      cacheTypeV: config.cacheTypeV,
+      kvCachePrecision: config.kvCachePrecision,
+      kvCacheTypeK: config.kvCacheTypeK,
+      kvCacheTypeV: config.kvCacheTypeV,
       kvUnified: config.kvUnified,
       noWarmup: config.noWarmup,
       ctxShift: config.ctxShift,
@@ -1470,7 +1834,7 @@ export function ModelLoadDialog({
       chatTemplateKwargsJson: config.chatTemplateKwargsJson,
       attachMmproj: config.attachMmproj,
       draftModelPath: config.speculativeEnabled ? config.draftModelPath : "",
-      specType: config.speculativeEnabled ? config.specType : "",
+      specType: config.speculativeEnabled ? config.specType : "disabled",
       specDraftNMax: config.speculativeEnabled ? config.specDraftNMax : 0,
       draftMaxTokens: config.speculativeEnabled ? config.draftMaxTokens : 0,
       draftMinTokens: config.speculativeEnabled ? config.draftMinTokens : 0,
@@ -1515,6 +1879,16 @@ export function ModelLoadDialog({
               {modelPublisher(model)} · {model.quant ?? "Unquantized"} · {model.size_gb ? `${model.size_gb.toFixed(1)} GB` : "Size unknown"}
             </p>
           </div>
+          <button
+            type="button"
+            onClick={onOpenBenchmarks}
+            disabled={isLoading}
+            className="flex h-9 shrink-0 items-center gap-2 rounded-lg px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-50"
+            style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}
+          >
+            <BarChart3 size={14} />
+            Benchmark
+          </button>
         </header>
 
         <div className="min-h-0 overflow-y-auto px-4 py-4 sm:px-5">
@@ -1543,7 +1917,37 @@ export function ModelLoadDialog({
             )}
           </section>
 
-          <section className="mt-4 grid gap-2 sm:grid-cols-2" aria-label="Effective next-load configuration">
+          <section className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="Effective next-load configuration" data-testid="runtime-health-summary">
+            <LoadStateTile
+              label="Sampler health"
+              value={samplerLabel}
+              detail={activeRecommendedPreset ? "All launch sampler values match the selected profile" : "Review or apply the official model settings below"}
+              ready={!!activeRecommendedPreset || recommendedPresets.length === 0}
+            />
+            <LoadStateTile
+              label="Reasoning continuity"
+              value={config.reasoningPreserve ? "Carried between turns" : "Fresh each turn"}
+              detail={config.reasoningPreserve ? "Reasoning blocks remain in rendered history" : "Hidden reasoning is not copied into the next prompt"}
+              ready
+            />
+            <LoadStateTile
+              label="Context"
+              value={`${fmtNum(config.contextSize)} tokens`}
+              detail={recommendedContext ? `${fmtNum(recommendedContext)} official local target` : `${fmtNum(maxContext)} model limit`}
+              ready={contextIsRecommended}
+            />
+            <LoadStateTile
+              label="KV cache"
+              value={kvCacheLabel}
+              detail={config.kvCachePrecision === "f16" || config.kvCachePrecision === "bf16" ? "Full-quality cache" : "Quantised cache saves VRAM"}
+              ready={config.kvCachePrecision === "f16" || config.kvCachePrecision === "bf16"}
+            />
+            <LoadStateTile
+              label="MTP status"
+              value={mtpLabel}
+              detail={activeMtpMode === "companion" ? "Exact-family companion selected for the next load" : model.supports_mtp ? "Native prediction heads verified in this GGUF" : model.mtp_companion_available ? "Matching MTP companion found beside this model" : "No native MTP tensors found in this GGUF"}
+              ready={!model.supports_mtp || config.speculativeEnabled}
+            />
             <LoadStateTile
               label="Prompt template"
               value={promptRendering.label}
@@ -1572,37 +1976,67 @@ export function ModelLoadDialog({
 
           <section className="mt-4 space-y-5">
             {recommendedPresets.length > 0 && (
-              <LoadField label="Recommended profile" hint="Tess / Qwen3.6 settings. A profile applies its sampler, reasoning mode, 32K context, and embedded Jinja selection together.">
-                <div className="space-y-2">
-                  <div className="grid gap-1.5 sm:grid-cols-3" role="group" aria-label="Tess and Qwen recommended profiles">
-                    {recommendedPresets.map((preset) => {
-                      const active = activeRecommendedPreset?.id === preset.id;
+              <section
+                className="overflow-hidden rounded-xl"
+                style={{ background: "linear-gradient(135deg, rgba(59,130,246,0.10), rgba(139,92,246,0.06))", border: "1px solid rgba(96,165,250,0.28)" }}
+                data-testid="official-runtime-settings"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b px-4 py-3" style={{ borderColor: "rgba(96,165,250,0.20)" }}>
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--text-0)" }}>
+                      <Sparkles size={15} style={{ color: "#93c5fd" }} />
+                      Official model settings
+                    </div>
+                    <p className="mt-1 max-w-2xl text-[10px] leading-4" style={{ color: "var(--text-2)" }}>
+                      Select a reasoning depth, then apply the matched sampler, 35K context, FP16 KV cache, Jinja template, and verified built-in MTP defaults when this GGUF contains them.
+                    </p>
+                  </div>
+                  {activeRecommendedPreset && (
+                    <span className="rounded-full px-2 py-1 text-[10px] font-semibold" style={{ background: "rgba(52,211,153,0.12)", border: "1px solid rgba(52,211,153,0.28)", color: "#6ee7b7" }}>
+                      Active: {activeRecommendedPreset.name}
+                    </span>
+                  )}
+                </div>
+                <div className="p-4">
+                  <div className="text-[10px] font-bold uppercase tracking-[0.14em]" style={{ color: "var(--text-2)" }}>Reasoning depth</div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4" role="group" aria-label="Reasoning depth selection">
+                    {OFFICIAL_SETTING_OPTIONS.map((option) => {
+                      const preset = recommendedPresets.find((candidate) => candidate.id === option.presetId);
+                      if (!preset) return null;
+                      const selected = officialDepth === option.id;
                       return (
                         <button
-                          key={preset.id}
+                          key={option.id}
                           type="button"
-                          onClick={() => applyRecommendedPreset(preset)}
-                          aria-pressed={active}
-                          className="rounded-lg px-2.5 py-2 text-left transition"
-                          style={{
-                            background: active ? "rgba(59,130,246,0.14)" : "var(--surface-1)",
-                            border: active ? "1px solid rgba(96,165,250,0.7)" : "1px solid var(--border)",
-                            color: "var(--text-0)",
-                          }}
+                          onClick={() => setOfficialDepth(option.id)}
+                          aria-pressed={selected}
+                          className="rounded-lg px-3 py-2.5 text-left transition"
+                          style={{ background: selected ? "rgba(59,130,246,0.16)" : "var(--surface-1)", border: selected ? "1px solid #60a5fa" : "1px solid var(--border)", color: "var(--text-0)" }}
                         >
-                          <span className="block text-[11px] font-semibold">{preset.name}</span>
-                          <span className="mt-1 block text-[9px] leading-3.5" style={{ color: "var(--text-2)" }}>{preset.description}</span>
+                          <span className="block text-xs font-semibold">{option.label}</span>
+                          <span className="mt-1 block text-[9px] leading-3.5" style={{ color: "var(--text-2)" }}>{option.description}</span>
                         </button>
                       );
                     })}
                   </div>
-                  {activeRecommendedPreset && (
-                    <div className="rounded-md px-2.5 py-1.5 font-mono text-[10px]" style={{ background: "var(--surface-1)", color: "var(--text-1)", border: "1px solid var(--border)" }}>
-                      temp {fmtSamplingValue(activeRecommendedPreset.sampling.temperature)} · top-p {fmtSamplingValue(activeRecommendedPreset.sampling.topP)} · top-k {activeRecommendedPreset.sampling.topK} · min-p {fmtSamplingValue(activeRecommendedPreset.sampling.minP)} · presence {fmtSamplingValue(activeRecommendedPreset.sampling.presencePenalty)} · repeat {fmtSamplingValue(activeRecommendedPreset.sampling.repeatPenalty)}
+                  {selectedOfficialPreset && (
+                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                      <div className="min-w-0 flex-1 rounded-md px-2.5 py-2 font-mono text-[10px]" style={{ background: "var(--surface-1)", color: "var(--text-1)", border: "1px solid var(--border)" }}>
+                        {selectedOfficialPreset.name} · temp {fmtSamplingValue(selectedOfficialPreset.sampling.temperature)} · top-p {fmtSamplingValue(selectedOfficialPreset.sampling.topP)} · top-k {selectedOfficialPreset.sampling.topK} · presence {fmtSamplingValue(selectedOfficialPreset.sampling.presencePenalty)}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => applyRecommendedPreset(selectedOfficialPreset)}
+                        className="flex h-9 items-center gap-2 rounded-lg px-4 text-xs font-semibold"
+                        style={{ background: "#f4f4f4", color: "#171717", border: "none" }}
+                      >
+                        <Sparkles size={14} />
+                        Apply official settings
+                      </button>
                     </div>
                   )}
                 </div>
-              </LoadField>
+              </section>
             )}
 
             <LoadField label="Context length" hint={`Model advertises up to ${fmtNum(maxContext)} tokens. Choose a smaller context to reduce KV memory.`}>
@@ -1629,6 +2063,70 @@ export function ModelLoadDialog({
               </div>
             </LoadField>
 
+            <LoadField label="KV Cache Precision" hint="Controls the precision used for both the K and V cache when this model launches.">
+              <div className="space-y-2">
+                <select
+                  aria-label="KV Cache Precision"
+                  className="ib-field w-full"
+                  value={config.kvCachePrecision}
+                  onChange={(event) => updateConfig("kvCachePrecision", event.target.value as KvCachePrecision)}
+                >
+                  <option value="auto">Automatic</option>
+                  <option value="f16">FP16 — Recommended quality + compatibility</option>
+                  <option value="bf16">BF16 — Best quality, backend support required</option>
+                  <option value="q8_0">Q8_0 — Balanced VRAM saving</option>
+                  <option value="q4_0">Q4_0 — Maximum VRAM saving</option>
+                  <option value="custom">Custom — Configure K and V separately</option>
+                </select>
+                <p className="text-[10px] leading-4" style={{ color: "var(--text-2)" }}>
+                  KV cache precision affects VRAM usage and long-context quality. FP16 is the recommended full-quality default. BF16 offers similar quality when the backend supports it. Q8_0 and Q4_0 reduce VRAM usage but may reduce reasoning, recall and output consistency.
+                </p>
+                {(config.kvCachePrecision === "f16" || config.kvCachePrecision === "bf16") && (
+                  <p className="text-[10px] font-semibold leading-4" style={{ color: "#6ee7b7" }}>
+                    Recommended for maximum model quality.
+                  </p>
+                )}
+                {(config.kvCachePrecision === "q8_0" || config.kvCachePrecision === "q4_0") && (
+                  <p className="text-[10px] font-semibold leading-4" style={{ color: "#fcd34d" }}>
+                    Quantised KV cache saves VRAM but may reduce quality, especially with long contexts.
+                  </p>
+                )}
+                {(
+                  config.kvCachePrecision === "bf16"
+                  || (
+                    isCustomKvCachePrecision(config.kvCachePrecision)
+                    && (config.kvCacheTypeK === "bf16" || config.kvCacheTypeV === "bf16")
+                  )
+                ) && bf16Support !== "supported" && (
+                  <p className="rounded-md px-2.5 py-2 text-[10px] leading-4" style={{ background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.25)", color: "#fcd34d" }}>
+                    {bf16Support === "unsupported"
+                      ? "The configured backend does not advertise BF16 KV cache support. Update the backend or choose another precision if launch fails."
+                      : "BF16 KV cache requires backend support. InferenceBridge could not confirm support yet."}
+                  </p>
+                )}
+                {isCustomKvCachePrecision(config.kvCachePrecision) && (
+                  <div className="grid gap-3 sm:grid-cols-2" data-testid="custom-kv-cache-controls">
+                    <AdvancedField label="K Cache Precision">
+                      <select aria-label="K Cache Precision" className="ib-field w-full" value={config.kvCacheTypeK} onChange={(event) => updateConfig("kvCacheTypeK", event.target.value as KvCacheType)}>
+                        <option value="f16">FP16</option>
+                        <option value="bf16">BF16</option>
+                        <option value="q8_0">Q8_0</option>
+                        <option value="q4_0">Q4_0</option>
+                      </select>
+                    </AdvancedField>
+                    <AdvancedField label="V Cache Precision">
+                      <select aria-label="V Cache Precision" className="ib-field w-full" value={config.kvCacheTypeV} onChange={(event) => updateConfig("kvCacheTypeV", event.target.value as KvCacheType)}>
+                        <option value="f16">FP16</option>
+                        <option value="bf16">BF16</option>
+                        <option value="q8_0">Q8_0</option>
+                        <option value="q4_0">Q4_0</option>
+                      </select>
+                    </AdvancedField>
+                  </div>
+                )}
+              </div>
+            </LoadField>
+
             <div className="grid gap-4 sm:grid-cols-2">
               <LoadNumberField label="CPU thread pool" hint="0 lets llama.cpp choose." value={config.threads} min={0} max={256} onChange={(value) => updateConfig("threads", value)} />
               <LoadNumberField label="Concurrent requests" hint="Inference slots exposed by the server. This is separate from parallel tool calls." value={config.parallelSlots} min={1} max={32} onChange={(value) => updateConfig("parallelSlots", value)} />
@@ -1652,11 +2150,82 @@ export function ModelLoadDialog({
               </LoadField>
             )}
 
+            <LoadField
+              label="MTP acceleration"
+              hint="Optional speculative decoding. IB verifies built-in heads and checks Qwen3.8 companion names before launch."
+            >
+              <div className="space-y-2" data-testid="mtp-mode-controls">
+                <div className="grid gap-1.5 sm:grid-cols-3" role="group" aria-label="MTP acceleration mode">
+                  {([
+                    { id: "off", label: "Off", detail: "Stable baseline", disabled: false },
+                    { id: "self", label: "Built-in MTP", detail: model.supports_mtp ? "Verified in this GGUF" : "Not in this GGUF", disabled: !model.supports_mtp },
+                    { id: "companion", label: "MTP companion", detail: model.mtp_companion_available ? "Matching file found" : "Choose exact GGUF", disabled: !model.provider_managed },
+                  ] as const).map((option) => {
+                    const selected = activeMtpMode === option.id;
+                    return (
+                      <button
+                        key={option.id}
+                        type="button"
+                        disabled={option.disabled}
+                        onClick={() => selectMtpMode(option.id)}
+                        aria-pressed={selected}
+                        className="rounded-lg px-2.5 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-45"
+                        style={{ background: selected ? "rgba(59,130,246,0.14)" : "var(--surface-1)", border: selected ? "1px solid #60a5fa" : "1px solid var(--border)", color: "var(--text-0)" }}
+                      >
+                        <span className="block text-[11px] font-semibold">{option.label}</span>
+                        <span className="mt-0.5 block text-[9px] leading-3.5" style={{ color: "var(--text-2)" }}>{option.detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeMtpMode !== "off" && (
+                  <div className="rounded-lg p-2.5" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
+                    {activeMtpMode === "companion" && (
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-mono text-[10px]" style={{ color: config.draftModelPath ? "var(--text-1)" : "#fcd34d" }} title={config.draftModelPath || undefined}>
+                            {config.draftModelPath || "No companion selected"}
+                          </div>
+                          <div className="mt-1 text-[9px] leading-3.5" style={{ color: "var(--text-2)" }}>
+                            {isQwen38 ? "Use Qwen3.8-27B MTP Q4_0 for the smallest, fastest companion; Q8_0 and BF16 use more memory." : "The companion must match the target model family and tokenizer."}
+                          </div>
+                        </div>
+                        <button type="button" onClick={() => void chooseMtpCompanion()} className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[10px] font-semibold" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}>
+                          <FolderOpen size={13} />
+                          Choose GGUF
+                        </button>
+                      </div>
+                    )}
+                    {activeMtpMode === "self" && (
+                      <div className="text-[10px] leading-4" style={{ color: "#6ee7b7" }}>
+                        Native prediction heads were verified inside this GGUF. No companion model is needed.
+                      </div>
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="mr-1 text-[9px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Draft depth</span>
+                      {[1, 2, 3].map((depth) => (
+                        <button key={depth} type="button" onClick={() => updateConfig("specDraftNMax", depth)} aria-pressed={(config.specDraftNMax || 2) === depth} className="rounded-md px-2 py-1 text-[10px] font-semibold" style={{ background: (config.specDraftNMax || 2) === depth ? "var(--surface-3)" : "transparent", border: "1px solid var(--border)", color: "var(--text-0)" }}>
+                          ×{depth}{depth === 2 ? " · Recommended" : ""}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {isQwen38 && (
+                  <p className="rounded-md px-2.5 py-2 text-[9px] leading-3.5" style={{ background: "rgba(245,158,11,0.07)", border: "1px solid rgba(245,158,11,0.20)", color: "#fcd34d" }}>
+                    Qwen3.8 recommendation: use Unsloth UD-Q4_K_M when installed (ordinary Q4_K_M remains a strong 24 GB fallback), FP16 draft KV, and built-in MTP ×2. A separate Q4_0 companion is optional. Compare MTP with Off in Benchmark because acceptance varies by prompt and backend.
+                  </p>
+                )}
+              </div>
+            </LoadField>
+
             <div className="grid gap-2 sm:grid-cols-2">
               <LoadToggle checked={config.flashAttn} onChange={(value) => updateConfig("flashAttn", value)} label="Flash attention" hint="Faster attention with lower memory use on supported GPUs." />
               <LoadToggle checked={config.kvUnified} onChange={(value) => updateConfig("kvUnified", value)} label="Unified KV cache" hint="Shares one contiguous KV buffer across parallel slots." />
               <LoadToggle checked={config.contBatching} onChange={(value) => updateConfig("contBatching", value)} label="Continuous batching" hint="Allows requests to join an active batch." />
-              <LoadToggle checked={config.useMlock} onChange={(value) => updateConfig("useMlock", value)} label="Lock model in memory" hint="Prevents loaded model pages being swapped to disk." />
+              <LoadToggle checked={config.useMlock} onChange={(value) => updateConfig("useMlock", value)} label="Lock model in memory" hint="Uses mmap+mlock to keep memory-mapped model pages resident in RAM." />
             </div>
           </section>
 
@@ -1746,7 +2315,6 @@ function LoadToggle({ checked, onChange, label, hint }: { checked: boolean; onCh
 }
 
 function AdvancedLoadSettings({ config, model, updateConfig }: { config: ModelLoadConfig; model: ModelInfo; updateConfig: <K extends keyof ModelLoadConfig>(key: K, value: ModelLoadConfig[K]) => void }) {
-  const cacheTypes = ["f32", "f16", "q8_0", "q4_0", "q4_1"];
   return (
     <>
       <div>
@@ -1758,11 +2326,9 @@ function AdvancedLoadSettings({ config, model, updateConfig }: { config: ModelLo
           <AdvancedField label="RoPE scale"><input className="ib-field w-full" type="number" min={0} step={0.05} value={config.ropeFreqScale} onChange={(event) => updateConfig("ropeFreqScale", Math.max(0, Number(event.target.value) || 0))} /></AdvancedField>
           <AdvancedField label="Cache RAM override (MiB; 0 = inherit)"><input className="ib-field w-full" type="number" min={0} value={config.cacheRamMb} onChange={(event) => updateConfig("cacheRamMb", Math.max(0, Number(event.target.value) || 0))} /></AdvancedField>
           <AdvancedField label="Context checkpoint (0 = inherit)"><input className="ib-field w-full" type="number" min={0} value={config.ctxcp} onChange={(event) => updateConfig("ctxcp", Math.max(0, Number(event.target.value) || 0))} /></AdvancedField>
-          <AdvancedField label="KV key type"><select className="ib-field w-full" value={config.cacheTypeK} onChange={(event) => updateConfig("cacheTypeK", event.target.value)}>{cacheTypes.map((value) => <option key={value} value={value}>{value}</option>)}</select></AdvancedField>
-          <AdvancedField label="KV value type"><select className="ib-field w-full" value={config.cacheTypeV} onChange={(event) => updateConfig("cacheTypeV", event.target.value)}>{cacheTypes.map((value) => <option key={value} value={value}>{value}</option>)}</select></AdvancedField>
         </div>
         <div className="mt-3 grid gap-2 sm:grid-cols-2">
-          <LoadToggle checked={config.useMmap} onChange={(value) => updateConfig("useMmap", value)} label="Memory map model" hint="Load model pages through the operating-system file cache." />
+          <LoadToggle checked={config.useMmap} onChange={(value) => updateConfig("useMmap", value)} label="Memory map model" hint="Uses mmap load mode; locking adds mlock to the selected mode." />
           <LoadToggle checked={config.noWarmup} onChange={(value) => updateConfig("noWarmup", value)} label="Skip warmup" hint="Loads faster; the first request can be slower." />
           <LoadToggle checked={config.ctxShift} onChange={(value) => updateConfig("ctxShift", value)} label="Context shift" hint="Discard oldest tokens when the context fills." />
         </div>
@@ -1803,27 +2369,35 @@ function ModelInspector({
   loadedModel,
   previousModel,
   processStatus,
+  gpuStats,
   sidecarStatus,
   sidecarSyncing,
+  modelBundleSyncing,
+  modelBundleStatus,
   isLoading,
   onConfigureLoad,
   onUnload,
   onSwapBack,
   onSyncSidecars,
   onRollbackSidecars,
+  onCheckModelBundle,
 }: {
   model: ModelInfo | null;
   loadedModel: string | null;
   previousModel: string | null;
   processStatus: ProcessStatusInfo | null;
+  gpuStats: GpuStats | null;
   sidecarStatus?: api.HfSidecarCacheStatus;
   sidecarSyncing: boolean;
+  modelBundleSyncing: boolean;
+  modelBundleStatus?: api.HubModelUpdateStatus;
   isLoading: boolean;
   onConfigureLoad: (model: ModelInfo) => void;
   onUnload: () => void;
   onSwapBack: () => void;
   onSyncSidecars: (model: ModelInfo) => void;
   onRollbackSidecars: (model: ModelInfo) => void;
+  onCheckModelBundle: (model: ModelInfo) => void;
 }) {
   if (!model) {
     return <div className="min-h-0 flex-1"><EmptyMsg fill title="No model selected" body="Select a model to inspect its details and loading options." /></div>;
@@ -1833,6 +2407,8 @@ function ModelInspector({
   const launchPreview = processStatus?.model === model.filename ? processStatus.last_launch_preview : null;
   const lastMetrics = processStatus?.model === model.filename ? processStatus.last_generation_metrics : null;
   const canOpenHfCache = !!(sidecarStatus?.sidecar_cache_dir || sidecarStatus?.template_cache_path);
+  const fit = modelFitSummary(model, gpuStats);
+  const recommendedPreset = defaultRecommendedLoadPreset(model);
   const primaryLabel = loaded ? "Reload options" : loadedModel ? "Switch options" : "Load options";
   const hfActionLabel = sidecarSyncing
     ? "Working…"
@@ -1848,8 +2424,10 @@ function ModelInspector({
         <div className="flex items-start gap-3">
           <ModelArtwork model={model} size="md" />
           <div className="min-w-0 flex-1">
-            <h3 className="truncate text-sm font-semibold" style={{ color: "var(--text-0)" }}>{modelDisplayName(model)}</h3>
-            <p className="mt-0.5 truncate text-[11px]" style={{ color: "var(--text-2)" }}>{modelPublisher(model)} · {model.quant ?? "Unquantized"} · {model.size_gb ? `${model.size_gb.toFixed(1)} GB` : "Size unknown"}</p>
+            <h3 className="break-words text-sm font-semibold leading-5" title={modelDisplayName(model)} style={{ color: "var(--text-0)" }}>{modelDisplayName(model)}</h3>
+            <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px]" style={{ color: "var(--text-2)" }}>
+              <span>{modelPublisher(model)}</span><span>·</span><span>{model.quant ?? "Unquantized"}</span><span>·</span><span>{model.size_gb ? `${model.size_gb.toFixed(1)} GB` : "Size unknown"}</span>
+            </p>
           </div>
           {loaded && <span className="rounded px-2 py-0.5 text-[10px] font-bold uppercase" style={{ background: "rgba(52,211,153,0.14)", color: "#6ee7b7", border: "1px solid rgba(52,211,153,0.28)" }}>Loaded</span>}
         </div>
@@ -1862,6 +2440,12 @@ function ModelInspector({
             <ActionBtn label={hfActionLabel} disabled={isLoading || sidecarSyncing || !model.hf_repo} variant="ghost" onClick={() => onSyncSidecars(model)} />
           )}
           {loaded && <ActionBtn label={hfActionLabel} disabled={isLoading || sidecarSyncing || !model.hf_repo} variant="ghost" onClick={() => onSyncSidecars(model)} />}
+          <ActionBtn
+            label={modelBundleSyncing ? "Checking model…" : modelBundleStatus?.update_available ? "Update model files" : "Check model files"}
+            disabled={isLoading || modelBundleSyncing || !model.hf_repo || !model.provider_managed}
+            variant={modelBundleStatus?.update_available ? "indigo" : "ghost"}
+            onClick={() => onCheckModelBundle(model)}
+          />
           {sidecarStatus?.rollback_available && <ActionBtn label="Restore previous" disabled={isLoading || sidecarSyncing} variant="ghost" onClick={() => onRollbackSidecars(model)} />}
           <ActionBtn label="Open HF cache" disabled={!canOpenHfCache} variant="ghost" onClick={() => {
             const path = sidecarStatus?.sidecar_cache_dir || sidecarStatus?.template_cache_path;
@@ -1875,10 +2459,31 @@ function ModelInspector({
         </div>
       </div>
 
+      <section className="border-b px-4 py-4" style={{ borderColor: "var(--border)" }}>
+        <div className="grid grid-cols-2 gap-2">
+          <ModelSummaryCard label="GPU fit" value={fit.label} detail={fit.detail} tone={fit.tone} />
+          <ModelSummaryCard label="Quality" value={quantQualityLabel(model.quant)} detail={model.quant ?? "No quant detected"} tone="indigo" />
+          <ModelSummaryCard label="Recommended context" value={formatContext(fit.context, fit.context) ?? `${fmtNum(fit.context)} tokens`} detail={`${fmtNum(advertisedContextLimit(model))} advertised max`} tone="cyan" />
+          <ModelSummaryCard label="Load profile" value={recommendedPreset?.name ?? "Balanced"} detail={recommendedPreset ? "Official model preset" : "IB safe defaults"} tone="violet" />
+        </div>
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          <ModelCapabilityChip label="Chat" state="ready" />
+          {model.supports_reasoning && <ModelCapabilityChip label="Reasoning" state="ready" />}
+          {model.supports_tools && <ModelCapabilityChip label="Tools" state="ready" />}
+          {model.supports_vision && <ModelCapabilityChip label={model.vision_runtime_ready ? "Vision ready" : model.mmproj_available ? "Vision projector found" : "Vision needs projector"} state={model.vision_runtime_ready || model.mmproj_available ? "ready" : "warning"} />}
+          {model.supports_mtp && <ModelCapabilityChip label="Built-in MTP" state="ready" />}
+          {!model.supports_mtp && model.mtp_companion_available && <ModelCapabilityChip label="MTP companion found" state="ready" />}
+        </div>
+        <p className="mt-3 text-[11px] leading-4" style={{ color: "var(--text-2)" }}>
+          Full GPU-offload estimate at the recommended context. Open Load options to tune context, KV precision, reasoning, vision, and speculative decoding before launch.
+        </p>
+      </section>
+
       <section className="px-4 py-4">
         <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-0)" }}>Model information</h4>
         <InfoRow label="Model" value={shortModelName(model)} />
         <InfoRow label="File" value={model.filename} />
+        <InfoRow label="Location" value={model.path || "-"} />
         <InfoRow label="Format" value={model.provider_managed ? "GGUF" : "OpenAI-compatible"} />
         <InfoRow label="Quantization" value={model.quant ?? "-"} />
         <InfoRow label="Architecture" value={model.family || model.gguf_architecture || "-"} />
@@ -1889,6 +2494,7 @@ function ModelInspector({
           model.supports_reasoning ? "Reasoning" : null,
         ].filter(Boolean).join(", ") || "Chat"} />
         <InfoRow label="Context" value={launchPreview?.context_size ? `${fmtNum(launchPreview.context_size)} live` : `${fmtNum(advertisedContextLimit(model))} max`} />
+        <InfoRow label="Recommended" value={`${fmtNum(fit.context)} context · ${fit.label}`} />
         <InfoRow label="Size on disk" value={model.size_gb ? `${model.size_gb.toFixed(2)} GB` : "-"} />
         <InfoRow label="Provider" value={model.provider_name} />
         <InfoRow label="HF repo" value={sidecarStatus?.repo_id ?? model.hf_repo ?? "-"} />
@@ -1897,7 +2503,8 @@ function ModelInspector({
         <InfoRow label="Template source" value={sidecarStatus?.template_source ?? (model.has_chat_template ? "Embedded in GGUF" : "-")} />
         <InfoRow label="Active HF revision" value={shortHfRevision(sidecarStatus?.active_revision)} />
         <InfoRow label="Latest checked revision" value={shortHfRevision(sidecarStatus?.remote_revision)} />
-        <InfoRow label="Update state" value={sidecarStatus?.update_available ? "Update ready" : sidecarStatus?.last_checked_at ? "Current at last check" : "Not checked yet"} />
+        <InfoRow label="Companion update" value={sidecarStatus?.update_available ? "Update ready" : sidecarStatus?.last_checked_at ? "Current at last check" : "Not checked yet"} />
+        <InfoRow label="Weight / projector" value={modelBundleStatus?.update_available ? "Update ready" : modelBundleStatus ? "Current at last check" : "Not checked yet"} />
       </section>
 
       {loaded && (
@@ -1906,6 +2513,14 @@ function ModelInspector({
           <InfoRow label="State" value={processStatus?.state ?? "Running"} />
           <InfoRow label="Template" value={launchPreview?.template_source ?? launchPreview?.template_mode ?? "-"} />
           <InfoRow label="Parallel" value={launchPreview ? `${launchPreview.parallel_slots} slot${launchPreview.parallel_slots === 1 ? "" : "s"}` : "-"} />
+          <InfoRow
+            label="KV cache"
+            value={launchPreview
+              ? launchPreview.kv_cache_precision === "auto"
+                ? "Automatic (backend default)"
+                : `${launchPreview.kv_cache_precision.toUpperCase()} · K ${launchPreview.cache_type_k ?? "-"} · V ${launchPreview.cache_type_v ?? "-"}`
+              : "-"}
+          />
           <InfoRow label="Vision" value={launchPreview?.mmproj_path ? "Projector attached" : model.supports_vision ? "No projector" : "Not required"} />
           <InfoRow label="Speculation" value={launchPreview?.spec_type || "Disabled"} />
           <InfoRow label="Last speed" value={lastMetrics?.decode_tokens_per_second != null ? `${lastMetrics.decode_tokens_per_second.toFixed(2)} tok/s` : "-"} />
@@ -2215,7 +2830,7 @@ function LegacyModelInspectorPane({
           <InfoRow label="Template" value={launchPreview?.template_source ?? model.template_source ?? model.template_mode ?? "-"} />
           <InfoRow label="Chat Template" value={model.has_chat_template ? "Embedded (uses --jinja)" : "Built-in fallback"} />
           <InfoRow label="Template Cache" value={sidecarStatus?.template_cached ? "Cached locally" : sidecarStatus?.repo_id ? "Missing locally" : "No HF repo"} />
-          <InfoRow label="HF Sidecars" value={sidecarStatus?.repo_id ? `${sidecarStatus.sidecar_cached_count}/${sidecarStatus.sidecar_expected_count} cached` : "-"} />
+          <InfoRow label="HF Sidecars" value={sidecarStatus?.repo_id ? `${sidecarStatus.sidecar_cached_count} published files cached` : "-"} />
           <InfoRow label="MMProj" value={launchPreview?.mmproj_path ? "Attached" : model.supports_vision ? "Not attached" : "Not required"} />
           <InfoRow label="Draft" value={launchPreview?.spec_type ? launchPreview.draft_model_path ? "Draft GGUF" : "Self-MTP" : "Disabled"} />
           {launchPreview?.spec_type && (
@@ -2342,11 +2957,51 @@ function LegacyModelInspectorPane({
   );
 }
 
+function ModelSummaryCard({
+  label,
+  value,
+  detail,
+  tone,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+  tone: "emerald" | "amber" | "rose" | "indigo" | "cyan" | "violet" | "slate";
+}) {
+  const colors = {
+    emerald: { color: "#6ee7b7", background: "rgba(52,211,153,0.08)", border: "rgba(52,211,153,0.20)" },
+    amber: { color: "#fbbf24", background: "rgba(245,158,11,0.08)", border: "rgba(245,158,11,0.20)" },
+    rose: { color: "#fda4af", background: "rgba(244,63,94,0.08)", border: "rgba(244,63,94,0.20)" },
+    indigo: { color: "#a5b4fc", background: "rgba(99,102,241,0.08)", border: "rgba(99,102,241,0.20)" },
+    cyan: { color: "#67e8f9", background: "rgba(34,211,238,0.08)", border: "rgba(34,211,238,0.20)" },
+    violet: { color: "#c4b5fd", background: "rgba(139,92,246,0.08)", border: "rgba(139,92,246,0.20)" },
+    slate: { color: "var(--text-1)", background: "var(--surface-2)", border: "var(--border)" },
+  }[tone];
+  return (
+    <div className="min-w-0 rounded-lg px-3 py-2.5" style={{ background: colors.background, border: `1px solid ${colors.border}` }}>
+      <div className="text-[9px] font-bold uppercase tracking-[0.14em]" style={{ color: "var(--text-2)" }}>{label}</div>
+      <div className="mt-1 truncate text-xs font-semibold" title={value} style={{ color: colors.color }}>{value}</div>
+      <div className="mt-0.5 truncate text-[10px] tabular-nums" title={detail} style={{ color: "var(--text-2)" }}>{detail}</div>
+    </div>
+  );
+}
+
+function ModelCapabilityChip({ label, state }: { label: string; state: "ready" | "warning" }) {
+  const color = state === "ready" ? "#6ee7b7" : "#fbbf24";
+  const background = state === "ready" ? "rgba(52,211,153,0.08)" : "rgba(245,158,11,0.08)";
+  const border = state === "ready" ? "rgba(52,211,153,0.20)" : "rgba(245,158,11,0.22)";
+  return (
+    <span className="rounded-full px-2 py-1 text-[10px] font-semibold" style={{ color, background, border: `1px solid ${border}` }}>
+      {label}
+    </span>
+  );
+}
+
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-center gap-3 border-b py-2 text-xs last:border-b-0" style={{ borderColor: "var(--border)" }}>
-      <span className="w-24 shrink-0" style={{ color: "var(--text-0)" }}>{label}</span>
-      <span className="min-w-0 truncate rounded-full px-2 py-0.5 font-mono text-[11px]" title={value} style={{ background: "var(--surface-3)", color: "var(--text-1)" }}>{value}</span>
+    <div className="grid grid-cols-[96px_minmax(0,1fr)] items-start gap-3 border-b py-2.5 text-xs last:border-b-0" style={{ borderColor: "var(--border)" }}>
+      <span className="font-medium" style={{ color: "var(--text-0)" }}>{label}</span>
+      <span className="min-w-0 break-words text-right font-mono text-[11px] leading-4" title={value} style={{ color: "var(--text-1)", overflowWrap: "anywhere" }}>{value}</span>
     </div>
   );
 }

@@ -27,7 +27,8 @@
     },
     "trayIcon": {
       "tooltip": "InferenceBridge",
-      "iconPath": "icons/icon.png"
+      "iconPath": "icons/icon.png",
+      "showMenuOnLeftClick": false
     }
   },
   "plugins": {

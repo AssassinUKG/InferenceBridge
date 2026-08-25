@@ -9,10 +9,49 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub models: ModelsConfig,
     pub process: ProcessConfig,
+    pub desktop_tools: DesktopToolsConfig,
     pub image_generation: ImageGenerationConfig,
     pub providers: ProvidersConfig,
     pub hub: HubConfig,
     pub ui: UiConfig,
+}
+
+/// Permission policy for tools that may be executed by the built-in desktop
+/// chat. API callers keep owning/executing the tools they submit themselves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopToolsConfig {
+    /// off | read_only | developer | custom
+    pub mode: String,
+    /// Canonical workspace roots exposed to local filesystem tools.
+    pub allowed_roots: Vec<PathBuf>,
+    /// Explicit escape hatch. Sensitive-file and confirmation rules still apply.
+    pub allow_outside_roots: bool,
+    /// Explicit autonomous override. All built-in tools and paths are enabled
+    /// and per-call confirmations are skipped until the user turns it off.
+    pub full_access_override: bool,
+    pub max_file_bytes: u64,
+    pub max_tool_calls: u32,
+    pub timeout_seconds: u64,
+    pub read_file: bool,
+    pub list_directory: bool,
+    pub search_files: bool,
+    pub inspect_json: bool,
+    pub fetch_url: bool,
+    pub git_tools: bool,
+    pub write_file: bool,
+    pub terminal: bool,
+    pub mcp_enabled: bool,
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +72,9 @@ pub struct ServerConfig {
     pub default_ctx_size: Option<u32>,
     /// Allow one bounded local LLM repair pass when tool-call arguments fail schema validation.
     pub tool_argument_repair_enabled: bool,
+    /// Permit ordinary completion requests to load or swap the managed model.
+    /// Explicit `/v1/models/load` calls remain available when this is false.
+    pub api_model_autoload_enabled: bool,
     /// Optional API key required on all public API requests (Bearer token).
     /// Empty string or None = no authentication required.
     pub api_key: Option<String>,
@@ -67,6 +109,8 @@ pub struct ImageGenerationConfig {
     pub warn_temperature_c: f32,
     /// Do not begin another unattended queued job until temperature is below this.
     pub cooldown_temperature_c: f32,
+    /// Maximum number of waiting image jobs. The active GPU job is separate.
+    pub max_queued_jobs: usize,
     pub bundles: Vec<ImageModelBundleConfig>,
     pub profiles: Vec<ImageGenerationProfileConfig>,
 }
@@ -186,10 +230,12 @@ pub struct ProcessConfig {
     pub custom_template_path: Option<String>,
     /// Optional JSON object passed to --chat-template-kwargs.
     pub chat_template_kwargs_json: Option<String>,
-    /// KV cache quantisation for keys (--cache-type-k). Options: "f32","f16","q8_0","q4_0","q4_1".
-    /// "q8_0" halves KV VRAM with negligible quality loss on CUDA.
+    /// KV cache precision mode: "auto", "f16", "bf16", "q8_0", "q4_0", or "custom".
+    /// "auto" leaves both cache types to the configured backend.
+    pub kv_cache_precision: String,
+    /// Custom KV key cache type. Used only when kv_cache_precision is "custom".
     pub cache_type_k: String,
-    /// KV cache quantisation for values (--cache-type-v). Same options as cache_type_k.
+    /// Custom KV value cache type. Used only when kv_cache_precision is "custom".
     pub cache_type_v: String,
     /// Merge all parallel-slot KV caches into one contiguous buffer (--kv-unified).
     /// Reduces fragmentation; improves reuse across parallel HelixClaw agent requests.
@@ -249,10 +295,35 @@ impl Default for AppConfig {
             server: ServerConfig::default(),
             models: ModelsConfig::default(),
             process: ProcessConfig::default(),
+            desktop_tools: DesktopToolsConfig::default(),
             image_generation: ImageGenerationConfig::default(),
             providers: ProvidersConfig::default(),
             hub: HubConfig::default(),
             ui: UiConfig::default(),
+        }
+    }
+}
+
+impl Default for DesktopToolsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_string(),
+            allowed_roots: Vec::new(),
+            allow_outside_roots: false,
+            full_access_override: false,
+            max_file_bytes: 1_048_576,
+            max_tool_calls: 8,
+            timeout_seconds: 30,
+            read_file: true,
+            list_directory: true,
+            search_files: true,
+            inspect_json: true,
+            fetch_url: false,
+            git_tools: true,
+            write_file: false,
+            terminal: false,
+            mcp_enabled: false,
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -269,6 +340,7 @@ impl Default for ServerConfig {
             default_max_tokens: None,
             default_ctx_size: Some(16384),
             tool_argument_repair_enabled: true,
+            api_model_autoload_enabled: false,
             api_key: None,
         }
     }
@@ -291,6 +363,7 @@ impl Default for ImageGenerationConfig {
             default_profile: "quality".to_string(),
             warn_temperature_c: 85.0,
             cooldown_temperature_c: 70.0,
+            max_queued_jobs: crate::image_generation::queue::DEFAULT_MAX_QUEUED_IMAGE_JOBS,
             bundles: Vec::new(),
             profiles: vec![
                 ImageGenerationProfileConfig::preview(),
@@ -461,8 +534,9 @@ impl Default for ProcessConfig {
             template_name: None,
             custom_template_path: None,
             chat_template_kwargs_json: None,
-            cache_type_k: "q8_0".to_string(),
-            cache_type_v: "q8_0".to_string(),
+            kv_cache_precision: "f16".to_string(),
+            cache_type_k: "f16".to_string(),
+            cache_type_v: "f16".to_string(),
             kv_unified: true,
             no_warmup: false,
             ctx_shift: false,
@@ -551,6 +625,10 @@ impl AppConfig {
                 match std::fs::read_to_string(path) {
                     Ok(contents) => match toml::from_str::<AppConfig>(&contents) {
                         Ok(mut config) => {
+                            config.process.kv_cache_precision =
+                                crate::engine::process::normalize_kv_cache_precision(
+                                    &config.process.kv_cache_precision,
+                                );
                             if config.models.scan_dirs.is_empty() {
                                 config.models.scan_dirs = Self::detect_model_dirs();
                                 if !config.models.scan_dirs.is_empty() {
@@ -768,5 +846,25 @@ impl AppConfig {
         for child in child_dirs {
             Self::collect_gguf_dirs(&child, depth + 1, max_depth, found);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppConfig;
+
+    #[test]
+    fn legacy_config_without_kv_precision_uses_the_fp16_default() {
+        let config: AppConfig = toml::from_str(
+            r#"
+[process]
+gpu_layers = -1
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
+"#,
+        )
+        .expect("legacy configuration should deserialize");
+
+        assert_eq!(config.process.kv_cache_precision, "f16");
     }
 }

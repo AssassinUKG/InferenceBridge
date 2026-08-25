@@ -94,6 +94,7 @@ mod tests {
             profile: detect_effective_profile_with_arch(filename, Some("qwen35")),
             hf_metadata: None,
             gguf_meta: Some(meta),
+            supports_mtp: false,
         }]);
 
         assert_eq!(

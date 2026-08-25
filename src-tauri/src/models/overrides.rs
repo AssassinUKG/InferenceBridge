@@ -10,6 +10,9 @@ pub struct ModelProfileOverride {
     pub supports_vision: Option<bool>,
     pub hf_repo_id: Option<String>,
     pub hf_file: Option<String>,
+    pub hf_source_revision: Option<String>,
+    pub hf_file_oid: Option<String>,
+    pub hf_file_size: Option<u64>,
     pub hf_template_path: Option<String>,
     pub hf_has_repo_template: Option<bool>,
     pub tool_call_format: Option<ToolCallFormat>,
@@ -41,6 +44,9 @@ pub struct ModelOverrideStore {
 pub struct HfModelMetadata {
     pub repo_id: Option<String>,
     pub file: Option<String>,
+    pub source_revision: Option<String>,
+    pub file_oid: Option<String>,
+    pub file_size: Option<u64>,
     pub template_path: Option<String>,
     pub has_repo_template: bool,
     pub supports_vision: Option<bool>,
@@ -230,6 +236,9 @@ pub fn effective_hf_metadata(model_name: &str) -> Option<HfModelMetadata> {
     let override_entry = load_overrides().matching_override(model_name)?.clone();
     if override_entry.hf_repo_id.is_none()
         && override_entry.hf_file.is_none()
+        && override_entry.hf_source_revision.is_none()
+        && override_entry.hf_file_oid.is_none()
+        && override_entry.hf_file_size.is_none()
         && override_entry.hf_template_path.is_none()
         && override_entry.hf_has_repo_template.is_none()
         && override_entry.supports_vision.is_none()
@@ -240,6 +249,9 @@ pub fn effective_hf_metadata(model_name: &str) -> Option<HfModelMetadata> {
     Some(HfModelMetadata {
         repo_id: override_entry.hf_repo_id,
         file: override_entry.hf_file,
+        source_revision: override_entry.hf_source_revision,
+        file_oid: override_entry.hf_file_oid,
+        file_size: override_entry.hf_file_size,
         template_path: override_entry.hf_template_path,
         has_repo_template: override_entry.hf_has_repo_template.unwrap_or(false),
         supports_vision: override_entry.supports_vision,
@@ -272,8 +284,24 @@ pub fn set_model_hf_metadata_override(
 
     let mut store = load_overrides();
     let entry = store.models.entry(normalized_name).or_default();
+    let same_source = entry.hf_repo_id == metadata.repo_id && entry.hf_file == metadata.file;
     entry.hf_repo_id = metadata.repo_id;
     entry.hf_file = metadata.file;
+    if same_source {
+        if metadata.source_revision.is_some() {
+            entry.hf_source_revision = metadata.source_revision;
+        }
+        if metadata.file_oid.is_some() {
+            entry.hf_file_oid = metadata.file_oid;
+        }
+        if metadata.file_size.is_some() {
+            entry.hf_file_size = metadata.file_size;
+        }
+    } else {
+        entry.hf_source_revision = metadata.source_revision;
+        entry.hf_file_oid = metadata.file_oid;
+        entry.hf_file_size = metadata.file_size;
+    }
     entry.hf_template_path = metadata.template_path;
     entry.hf_has_repo_template = Some(metadata.has_repo_template);
     if let Some(supports_vision) = metadata.supports_vision {

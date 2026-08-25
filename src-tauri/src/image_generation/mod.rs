@@ -9,8 +9,11 @@ use crate::config::{
     app_support_dir, ImageGenerationConfig, ImageGenerationProfileConfig, ImageModelBundleConfig,
 };
 
+pub mod queue;
+
 const MAX_PROMPT_CHARS: usize = 8_000;
 const MAX_IMAGE_DIMENSION: u32 = 2_048;
+pub const IMAGE_GENERATION_TOOL_NAME: &str = "generate_image";
 
 static STEP_PROGRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<step>\d{1,4})/(?P<total>\d{1,4})\s*-\s*(?P<seconds>\d+(?:\.\d+)?)s/it")
@@ -30,6 +33,17 @@ pub struct ImageGenerationRequest {
     pub cfg_scale: Option<f32>,
     pub sampling_method: Option<String>,
     pub negative_prompt: Option<String>,
+    /// Base64, data URL, or HTTP(S) image input. API handlers normalize remote
+    /// URLs before the job enters the queue.
+    pub reference_image: Option<String>,
+    /// Desktop chat tools set this flag instead of copying an attachment into
+    /// model-generated tool arguments.
+    pub use_attached_image: Option<bool>,
+    /// Denoising strength for Qwen image-to-image. Lower preserves more of the
+    /// attached composition; higher permits a larger redraw.
+    pub reference_strength: Option<f32>,
+    /// Honest routing hint: image, illustration, infographic, diagram, or chart.
+    pub visual_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,7 +60,7 @@ pub struct ImageGenerationPreview {
     pub arguments: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageGenerationResult {
     pub job_id: String,
     pub status: String,
@@ -62,10 +76,21 @@ pub struct ImageGenerationResult {
     pub steps: u32,
     pub cfg_scale: f32,
     pub sampling_method: String,
+    pub reference_image_used: bool,
+    pub reference_strength: Option<f32>,
+    pub visual_type: String,
     pub elapsed_seconds: f64,
     pub file_size_bytes: Option<u64>,
     pub output_path: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub chat_restore_required: bool,
+    #[serde(default = "default_chat_restore_status")]
+    pub chat_restore_status: String,
+}
+
+fn default_chat_restore_status() -> String {
+    "not_required".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +222,9 @@ pub struct ResolvedImageJob {
     pub prompt: String,
     pub negative_prompt: Option<String>,
     pub seed: i64,
+    pub reference_image_path: Option<PathBuf>,
+    pub reference_strength: Option<f32>,
+    pub visual_type: String,
     pub output_path: PathBuf,
     pub arguments: Vec<String>,
 }
@@ -291,6 +319,9 @@ pub fn capability_status(
         reasons.push("Image cooldown temperature must be between 20 and 90 C".to_string());
     } else if config.cooldown_temperature_c >= config.warn_temperature_c {
         reasons.push("Cooldown temperature must be below warning temperature".to_string());
+    }
+    if !(1..=32).contains(&config.max_queued_jobs) {
+        reasons.push("Image queue capacity must be between 1 and 32".to_string());
     }
 
     let bundles = config.bundles.iter().map(bundle_status).collect::<Vec<_>>();
@@ -439,10 +470,211 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
     .collect()
 }
 
+pub fn image_generation_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": IMAGE_GENERATION_TOOL_NAME,
+            "description": "Render a real image with InferenceBridge's local Qwen-Image-2512 Q6 engine. Use this whenever the user asks to create, draw, illustrate, or render an image. The measured quality defaults are a 1024x1024 canvas, 50 steps, CFG 2.5, and Euler sampling; omit optional fields unless the user requests a different shape, speed, seed, or exclusions.",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "A complete visual prompt for the requested image. Preserve important subjects, composition, text, style, lighting, and constraints from the user."
+                    },
+                    "canvas": {
+                        "type": "string",
+                        "enum": [
+                            "square",
+                            "max_square",
+                            "widescreen",
+                            "tall_portrait",
+                            "landscape_4_3",
+                            "portrait_3_4",
+                            "photo_3_2",
+                            "photo_2_3"
+                        ],
+                        "description": "Canvas shape. Omit for the recommended 1024x1024 square. max_square is slower and thermally demanding."
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "enum": [30, 40, 50, 60],
+                        "description": "Diffusion steps. Omit for the tested 50-step quality default."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 4294967295_u64,
+                        "description": "Optional fixed seed for reproducibility. Omit for a fresh random seed."
+                    },
+                    "negative_prompt": {
+                        "type": "string",
+                        "description": "Optional concise list of visual defects or unwanted elements."
+                    },
+                    "use_attached_image": {
+                        "type": "boolean",
+                        "description": "Set true when the user attached an image and wants its composition, subject, colours, or design used as a visual reference."
+                    },
+                    "reference_strength": {
+                        "type": "number",
+                        "minimum": 0.05,
+                        "maximum": 1.0,
+                        "description": "Optional redraw strength for an attached reference. Use about 0.35 to preserve layout, 0.55 for a balanced reinterpretation, or 0.75 for a loose reference."
+                    },
+                    "visual_type": {
+                        "type": "string",
+                        "enum": ["image", "illustration", "infographic"],
+                        "description": "The kind of diffusion-rendered visual. Exact charts, flowcharts, architecture diagrams, and data graphics should be returned as Mermaid or self-contained HTML instead of using this tool."
+                    }
+                },
+                "required": ["prompt"]
+            }
+        }
+    })
+}
+
+pub fn image_generation_tool_instruction() -> &'static str {
+    "InferenceBridge provides a real Qwen image renderer. For artistic images, illustrations, or visual infographics, call generate_image instead of claiming you cannot make images. A direct image request, or an affirmative reply such as yes, go ahead, or generate it after you offered an image, is already authorization: call the tool immediately and never ask for the same confirmation again. If the user attached an image and wants it reused or transformed, inspect it with vision, write a complete generation prompt, and set use_attached_image=true; use reference_strength around 0.35 to preserve layout, 0.55 for a balanced reinterpretation, or 0.75 for a loose reference. Use: <tool_call>{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"complete visual prompt\",\"canvas\":\"square\",\"use_attached_image\":true}}</tool_call>. Omit canvas and steps for the measured Qwen-Image Q6 quality defaults (1024x1024, 50 steps, CFG 2.5, Euler). For exact charts, flowcharts, architecture diagrams, timelines, and visuals with factual labels or numeric data, do not use diffusion: return a fenced mermaid diagram or complete self-contained HTML so InferenceBridge renders it deterministically. Output one image tool call and do not invent a result."
+}
+
+pub fn image_request_from_tool_call(
+    arguments: &serde_json::Value,
+    session_id: &str,
+) -> Result<ImageGenerationRequest, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "Image tool arguments must be a JSON object".to_string())?;
+    let prompt = object
+        .get("prompt")
+        .or_else(|| object.get("description"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Image tool call is missing a non-empty prompt".to_string())?;
+
+    let canvas = object
+        .get("canvas")
+        .or_else(|| object.get("size"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("square")
+        .trim()
+        .to_ascii_lowercase();
+    let preset_id = match canvas.as_str() {
+        "square" | "recommended_square" | "1:1" | "1024x1024" => "recommended_square",
+        "max_square" | "official_square" | "1328x1328" => "official_square",
+        "widescreen" | "16:9" => "widescreen",
+        "tall_portrait" | "portrait" | "9:16" => "portrait",
+        "landscape_4_3" | "4:3" => "landscape_4_3",
+        "portrait_3_4" | "3:4" => "portrait_3_4",
+        "photo_3_2" | "3:2" => "photo_3_2",
+        "photo_2_3" | "2:3" => "photo_2_3",
+        other => {
+            return Err(format!(
+                "Unsupported image canvas `{other}`. Use square, max_square, widescreen, tall_portrait, landscape_4_3, portrait_3_4, photo_3_2, or photo_2_3."
+            ))
+        }
+    };
+    let preset = image_size_presets()
+        .into_iter()
+        .find(|preset| preset.id == preset_id)
+        .expect("built-in image canvas preset exists");
+
+    let steps = match object.get("steps") {
+        Some(value) => {
+            let value = value
+                .as_u64()
+                .ok_or_else(|| "Image steps must be an integer".to_string())?;
+            let value =
+                u32::try_from(value).map_err(|_| "Image steps are out of range".to_string())?;
+            if ![30, 40, 50, 60].contains(&value) {
+                return Err("Image steps must be 30, 40, 50, or 60".to_string());
+            }
+            value
+        }
+        None => 50,
+    };
+    let seed = object
+        .get("seed")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|seed| *seed <= u32::MAX as u64)
+                .map(|seed| seed as i64)
+                .ok_or_else(|| "Image seed must be between 0 and 4294967295".to_string())
+        })
+        .transpose()?;
+    let negative_prompt = object
+        .get("negative_prompt")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let use_attached_image = object
+        .get("use_attached_image")
+        .or_else(|| object.get("use_reference_image"))
+        .and_then(serde_json::Value::as_bool);
+    let reference_strength = object
+        .get("reference_strength")
+        .or_else(|| object.get("strength"))
+        .map(|value| {
+            let value = value
+                .as_f64()
+                .ok_or_else(|| "Reference strength must be a number".to_string())?
+                as f32;
+            if !value.is_finite() || !(0.05..=1.0).contains(&value) {
+                return Err("Reference strength must be between 0.05 and 1.0".to_string());
+            }
+            Ok(value)
+        })
+        .transpose()?;
+    let visual_type = object
+        .get("visual_type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("image")
+        .to_ascii_lowercase();
+    if !["image", "illustration", "infographic"].contains(&visual_type.as_str()) {
+        return Err(
+            "Image visual_type must be image, illustration, or infographic; use Mermaid/HTML for exact diagrams and charts."
+                .to_string(),
+        );
+    }
+
+    Ok(ImageGenerationRequest {
+        prompt: prompt.to_string(),
+        session_id: Some(session_id.to_string()),
+        bundle_id: None,
+        profile_id: Some("quality".to_string()),
+        seed,
+        width: Some(preset.width),
+        height: Some(preset.height),
+        steps: Some(steps),
+        cfg_scale: Some(2.5),
+        sampling_method: Some("euler".to_string()),
+        negative_prompt,
+        reference_image: None,
+        use_attached_image,
+        reference_strength,
+        visual_type: Some(visual_type),
+    })
+}
+
 pub fn resolve_job(
     config: &ImageGenerationConfig,
     request: &ImageGenerationRequest,
     output_path: PathBuf,
+) -> Result<ResolvedImageJob, String> {
+    resolve_job_with_reference(config, request, output_path, None)
+}
+
+pub fn resolve_job_with_reference(
+    config: &ImageGenerationConfig,
+    request: &ImageGenerationRequest,
+    output_path: PathBuf,
+    reference_image_path: Option<PathBuf>,
 ) -> Result<ResolvedImageJob, String> {
     let status = capability_status(config, None);
     if !status.ready {
@@ -518,6 +750,24 @@ pub fn resolve_job(
     if negative_prompt.is_some_and(|value| value.contains('\0')) {
         return Err("Negative image prompt contains an invalid null character".to_string());
     }
+    let reference_strength = (reference_image_path.is_some() || request.reference_image.is_some())
+        .then(|| request.reference_strength.unwrap_or(0.55));
+    if reference_strength.is_some_and(|value| !value.is_finite() || !(0.05..=1.0).contains(&value))
+    {
+        return Err("Reference strength must be between 0.05 and 1.0".to_string());
+    }
+    let visual_type = request
+        .visual_type
+        .as_deref()
+        .unwrap_or("image")
+        .trim()
+        .to_ascii_lowercase();
+    if !["image", "illustration", "infographic"].contains(&visual_type.as_str()) {
+        return Err(
+            "visual_type must be image, illustration, or infographic; use Mermaid or HTML for exact diagrams and charts."
+                .to_string(),
+        );
+    }
     let runner_path = trimmed_path(&config.runner_path)
         .ok_or_else(|| "Image runner path is not configured".to_string())?;
     let seed = request.seed.unwrap_or_else(|| {
@@ -531,6 +781,8 @@ pub fn resolve_job(
         negative_prompt,
         seed,
         &output_path,
+        reference_image_path.as_deref(),
+        reference_strength,
     );
     Ok(ResolvedImageJob {
         runner_path,
@@ -539,6 +791,9 @@ pub fn resolve_job(
         prompt: prompt.to_string(),
         negative_prompt: negative_prompt.map(str::to_string),
         seed,
+        reference_image_path,
+        reference_strength,
+        visual_type,
         output_path,
         arguments,
     })
@@ -572,19 +827,100 @@ pub fn build_preview(
 }
 
 pub fn output_png_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("Failed to open generated image: {error}"))?;
-    let mut header = [0_u8; 24];
-    file.read_exact(&mut header)
-        .map_err(|error| format!("Generated image is incomplete: {error}"))?;
-    if &header[..8] != b"\x89PNG\r\n\x1a\n" {
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("Failed to open generated image: {error}"))?;
+    if bytes.len() < 45 {
+        return Err("Generated image is incomplete".to_string());
+    }
+    if &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("Generated output is not a valid PNG".to_string());
     }
-    let width = u32::from_be_bytes(header[16..20].try_into().expect("four bytes"));
-    let height = u32::from_be_bytes(header[20..24].try_into().expect("four bytes"));
+
+    let mut cursor = 8_usize;
+    let mut width = None;
+    let mut height = None;
+    let mut saw_image_data = false;
+    let mut saw_end = false;
+    while cursor < bytes.len() {
+        let header_end = cursor
+            .checked_add(8)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| "Generated PNG has a truncated chunk header".to_string())?;
+        let length = u32::from_be_bytes(
+            bytes[cursor..cursor + 4]
+                .try_into()
+                .expect("PNG chunk length is four bytes"),
+        ) as usize;
+        let kind = &bytes[cursor + 4..header_end];
+        let data_start = header_end;
+        let data_end = data_start
+            .checked_add(length)
+            .filter(|end| {
+                end.checked_add(4)
+                    .is_some_and(|crc_end| crc_end <= bytes.len())
+            })
+            .ok_or_else(|| "Generated PNG has a truncated chunk".to_string())?;
+        let crc_end = data_end + 4;
+
+        let stored_crc = u32::from_be_bytes(
+            bytes[data_end..crc_end]
+                .try_into()
+                .expect("PNG chunk CRC is four bytes"),
+        );
+        let mut crc_input = Vec::with_capacity(4 + length);
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(&bytes[data_start..data_end]);
+        if png_crc32(&crc_input) != stored_crc {
+            return Err("Generated PNG failed its integrity check".to_string());
+        }
+
+        match kind {
+            b"IHDR" if cursor == 8 && length == 13 => {
+                width = Some(u32::from_be_bytes(
+                    bytes[data_start..data_start + 4]
+                        .try_into()
+                        .expect("PNG width is four bytes"),
+                ));
+                height = Some(u32::from_be_bytes(
+                    bytes[data_start + 4..data_start + 8]
+                        .try_into()
+                        .expect("PNG height is four bytes"),
+                ));
+            }
+            b"IHDR" => return Err("Generated PNG has an invalid IHDR chunk".to_string()),
+            b"IDAT" => saw_image_data = true,
+            b"IEND" if length == 0 => {
+                saw_end = true;
+                cursor = crc_end;
+                break;
+            }
+            b"IEND" => return Err("Generated PNG has an invalid IEND chunk".to_string()),
+            _ => {}
+        }
+        cursor = crc_end;
+    }
+
+    if !saw_image_data || !saw_end || cursor != bytes.len() {
+        return Err("Generated PNG is incomplete or has trailing data".to_string());
+    }
+    let width = width
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Generated PNG is missing a valid width in its IHDR chunk".to_string())?;
+    let height = height
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Generated PNG is missing a valid height in its IHDR chunk".to_string())?;
     Ok((width, height))
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320_u32 & (0_u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
 }
 
 fn build_native_arguments(
@@ -594,6 +930,8 @@ fn build_native_arguments(
     negative_prompt: Option<&str>,
     seed: i64,
     output_path: &Path,
+    reference_image_path: Option<&Path>,
+    reference_strength: Option<f32>,
 ) -> Vec<String> {
     let mut arguments = vec![
         "--diffusion-model".to_string(),
@@ -635,6 +973,12 @@ fn build_native_arguments(
     if let Some(negative_prompt) = negative_prompt {
         arguments.push("-n".to_string());
         arguments.push(negative_prompt.to_string());
+    }
+    if let Some(reference_image_path) = reference_image_path {
+        arguments.push("--init-img".to_string());
+        arguments.push(reference_image_path.to_string_lossy().to_string());
+        arguments.push("--strength".to_string());
+        arguments.push(reference_strength.unwrap_or(0.55).to_string());
     }
     arguments
 }
@@ -756,8 +1100,9 @@ fn validate_profile(profile: &ImageGenerationProfileConfig) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::{
-        build_native_arguments, image_size_presets, output_png_dimensions,
-        ImageGenerationProfileConfig, ImageModelBundleConfig, NativeProgressParser,
+        build_native_arguments, image_generation_tool_schema, image_request_from_tool_call,
+        image_size_presets, output_png_dimensions, ImageGenerationProfileConfig,
+        ImageModelBundleConfig, NativeProgressParser,
     };
     use crate::config::ImageGenerationConfig;
     use std::path::Path;
@@ -785,6 +1130,8 @@ mod tests {
             Some("blurry, distorted"),
             42,
             Path::new("output.png"),
+            None,
+            None,
         );
         assert_eq!(
             arguments[arguments.iter().position(|arg| arg == "-p").unwrap() + 1],
@@ -837,6 +1184,33 @@ mod tests {
     }
 
     #[test]
+    fn image_tool_uses_protected_quality_defaults_and_typed_canvases() {
+        let schema = image_generation_tool_schema();
+        assert_eq!(schema["function"]["name"], "generate_image");
+        assert_eq!(schema["function"]["parameters"]["required"][0], "prompt");
+
+        let request = image_request_from_tool_call(
+            &serde_json::json!({
+                "prompt": "A red fox in snow",
+                "canvas": "16:9"
+            }),
+            "session-1",
+        )
+        .expect("valid image tool call");
+        assert_eq!((request.width, request.height), (Some(1664), Some(928)));
+        assert_eq!(request.steps, Some(50));
+        assert_eq!(request.cfg_scale, Some(2.5));
+        assert_eq!(request.sampling_method.as_deref(), Some("euler"));
+        assert_eq!(request.session_id.as_deref(), Some("session-1"));
+
+        let invalid = image_request_from_tool_call(
+            &serde_json::json!({"prompt": "fox", "steps": 12}),
+            "session-1",
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
     fn native_progress_parser_handles_split_and_repeated_chunks() {
         let mut parser = NativeProgressParser::default();
         assert_eq!(parser.push("loading model\r  |===="), None);
@@ -867,6 +1241,21 @@ mod tests {
     fn png_dimensions_reject_non_png_data() {
         let path = std::env::temp_dir().join(format!("ib-image-test-{}.bin", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"not a PNG").expect("fixture should write");
+        let result = output_png_dimensions(&path);
+        let _ = std::fs::remove_file(path);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn png_dimensions_reject_header_without_image_data_or_end_chunk() {
+        let path = std::env::temp_dir().join(format!("ib-image-test-{}.png", uuid::Uuid::new_v4()));
+        let mut header_only = b"\x89PNG\r\n\x1a\n".to_vec();
+        header_only.extend_from_slice(&13_u32.to_be_bytes());
+        header_only.extend_from_slice(b"IHDR");
+        header_only.extend_from_slice(&[0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0]);
+        header_only.extend_from_slice(&[0, 0, 0, 0]);
+        header_only.resize(45, 0);
+        std::fs::write(&path, header_only).expect("fixture should write");
         let result = output_png_dimensions(&path);
         let _ = std::fs::remove_file(path);
         assert!(result.is_err());

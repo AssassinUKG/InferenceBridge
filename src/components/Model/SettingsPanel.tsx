@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { emit } from "@tauri-apps/api/event";
 import { Cpu, FolderOpen, Image as ImageIcon, Network, Plug, Power, Search, SlidersHorizontal } from "lucide-react";
-import type { ApiAccessInfo, ApiServerAction, AppSettings, ImageGenerationCapabilityStatus, LlamaServerInfo, LoadProgress, ProcessStatusInfo, RuntimeDoctorReport, RuntimePackInfo, TemplateDryRunReport } from "../../lib/types";
+import type { ApiAccessInfo, ApiServerAction, AppSettings, ImageGenerationCapabilityStatus, ImageSwapCertificationReport, LlamaServerInfo, LoadProgress, ProcessStatusInfo, RuntimeDoctorReport, RuntimePackInfo, TemplateDryRunReport } from "../../lib/types";
 import * as api from "../../lib/tauri";
 import { formatCliArgs, parseCliArgs } from "../../lib/args";
 import { stripStaleThinkingKwargs } from "../../lib/modelLoadProfiles";
@@ -321,6 +321,7 @@ function RuntimeManager({
   loadProgress,
   onRefresh,
   onInstall,
+  onRollback,
 }: {
   settings: AppSettings;
   setSettings: (settings: AppSettings) => void;
@@ -338,6 +339,7 @@ function RuntimeManager({
   loadProgress: LoadProgress | null;
   onRefresh: () => void;
   onInstall: (backend: string) => void;
+  onRollback: () => void;
 }) {
   const selectedBackend = settings.backend_preference === "cpu" ? "cpu" : "cuda";
   const selectedPack = runtimePacks.find((pack) => pack.backend === selectedBackend) ?? runtimePacks[0];
@@ -441,6 +443,44 @@ function RuntimeManager({
               ) : (
                 <div className="mt-1">All watched reliability flags are advertised by this binary.</div>
               )}
+            </div>
+          )}
+          {llamaInfo?.install_metadata && (
+            <div
+              className="mb-2 rounded px-3 py-2.5 text-xs"
+              style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-semibold" style={{ color: "var(--text-0)" }}>
+                    Verified install · {llamaInfo.install_metadata.backend_flavor}
+                  </div>
+                  <div className="mt-1 break-all" style={{ color: "var(--text-2)" }}>
+                    {llamaInfo.install_metadata.server_asset}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px]" style={{ color: "var(--text-2)" }}>
+                    SHA-256 {llamaInfo.install_metadata.server_sha256.slice(0, 16)}…
+                  </div>
+                  <div className="mt-1" style={{ color: "var(--text-2)" }}>
+                    {llamaInfo.rollback_available
+                      ? `Previous ${llamaInfo.previous_install?.tag ?? "runtime"} is ready to restore.`
+                      : "A rollback copy will be kept automatically after the next runtime update."}
+                  </div>
+                </div>
+                <button
+                  onClick={onRollback}
+                  disabled={!llamaInfo.rollback_available || !!downloadingBackend}
+                  className="shrink-0 rounded px-3 py-2 text-xs font-semibold"
+                  style={{
+                    background: llamaInfo.rollback_available ? "rgba(251,191,36,0.14)" : "var(--surface-3)",
+                    border: "1px solid var(--border)",
+                    color: llamaInfo.rollback_available ? "#fbbf24" : "var(--text-2)",
+                    cursor: llamaInfo.rollback_available && !downloadingBackend ? "pointer" : "not-allowed",
+                  }}
+                >
+                  {downloadingBackend === "rollback" ? "Restoring..." : "Restore previous"}
+                </button>
+              </div>
             </div>
           )}
           <div className="mb-2 grid gap-2 md:grid-cols-[1fr_180px]">
@@ -670,6 +710,8 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
   const [configPathCopied, setConfigPathCopied] = useState(false);
   const [imageStatus, setImageStatus] = useState<ImageGenerationCapabilityStatus | null>(null);
   const [imageSetupMessage, setImageSetupMessage] = useState<string | null>(null);
+  const [imageCertification, setImageCertification] = useState<ImageSwapCertificationReport | null>(null);
+  const [imageCertifying, setImageCertifying] = useState(false);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -814,6 +856,29 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
     }
   };
 
+  const certifyImageSwap = async () => {
+    setImageCertifying(true);
+    setImageCertification(null);
+    setImageSetupMessage(
+      "Certifying recovery. IB will repeatedly unload and restore the loaded chat model, including a 30-second timeout test..."
+    );
+    try {
+      const report = await api.certifyImageModelSwap();
+      setImageCertification(report);
+      setImageSetupMessage(
+        report.certified
+          ? `All ${report.scenarios.length} recovery checks passed. Natural chat image requests are now enabled.`
+          : report.error ?? "Image swap certification did not pass; automatic use remains locked."
+      );
+      await loadImageStatus();
+      window.dispatchEvent(new CustomEvent("ib-image-settings-updated"));
+    } catch (certificationError) {
+      setImageSetupMessage(String(certificationError));
+    } finally {
+      setImageCertifying(false);
+    }
+  };
+
   const handleDownload = async (backend: string) => {
     setDownloadingBackend(backend);
     setDownloadStatus(`Installing ${backend.toUpperCase()} runtime...`);
@@ -871,6 +936,36 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
       }).catch(() => {});
     }
     setTimeout(() => setDownloadStatus(null), 3000);
+  };
+
+  const handleRollback = async () => {
+    if (!llamaInfo?.rollback_available) return;
+    const previous = llamaInfo.previous_install?.tag ?? "the previous build";
+    if (!window.confirm(`Restore llama.cpp ${previous}? The loaded model will be stopped first.`)) return;
+    setDownloadingBackend("rollback");
+    setDownloadStatus(`Restoring llama.cpp ${previous}...`);
+    try {
+      const result = await api.rollbackLlamaBuild();
+      setDownloadStatus(result);
+      await Promise.all([loadLlamaInfo(), loadRuntimePacks()]);
+      void emit("runtime-operation-notice", {
+        tone: "success",
+        title: "Previous runtime restored",
+        message: result,
+        action: "settings",
+      }).catch(() => {});
+    } catch (rollbackError) {
+      const message = `Error: ${String(rollbackError)}`;
+      setDownloadStatus(message);
+      void emit("runtime-operation-notice", {
+        tone: "error",
+        title: "Runtime restore failed",
+        message,
+        action: "settings",
+      }).catch(() => {});
+    } finally {
+      setDownloadingBackend(null);
+    }
   };
 
   const checkProviders = async () => {
@@ -1131,6 +1226,19 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
             value={settings.api_key ?? ""}
             onChange={(v) => setSettings({ ...settings, api_key: v || null })}
           />
+          <Divider />
+          <FieldRow
+            label="Automatic model changes"
+            hint="Allow ordinary API chat requests to load or switch models. Explicit model-load requests still work when this is off."
+          >
+            <Toggle
+              checked={settings.api_model_autoload_enabled}
+              onChange={() => setSettings({
+                ...settings,
+                api_model_autoload_enabled: !settings.api_model_autoload_enabled,
+              })}
+            />
+          </FieldRow>
           <Divider />
           <div className="flex items-center justify-between px-4 py-3">
             <div>
@@ -1478,13 +1586,48 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
             <FlatBtn
               label="Use tested lab setup"
               onClick={() => { void detectTestedImageSetup(); }}
-              disabled={saving}
+              disabled={saving || imageCertifying}
+            />
+            <FlatBtn
+              label={imageCertifying ? "Running recovery checks..." : "Certify automatic chat images"}
+              onClick={() => { void certifyImageSwap(); }}
+              disabled={saving || imageCertifying || !imageStatus?.ready || !processStatus?.model}
+              primary={!imageStatus?.automatic_model_swap_enabled}
             />
           </div>
           {imageSetupMessage && (
             <>
               <Divider />
               <div className="px-4 py-2.5 text-xs text-[var(--text-1)]">{imageSetupMessage}</div>
+            </>
+          )}
+          {imageCertification && (
+            <>
+              <Divider />
+              <div className="px-4 py-3">
+                <div className={`text-xs font-medium ${
+                  imageCertification.certified ? "text-emerald-300" : "text-amber-200"
+                }`}>
+                  {imageCertification.certified
+                    ? `Certified in ${Math.round(imageCertification.elapsed_seconds)} seconds`
+                    : "Certification failed safely"}
+                </div>
+                <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                  {imageCertification.scenarios.map((scenario) => (
+                    <div
+                      key={scenario.name}
+                      className="rounded-md border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-xs"
+                    >
+                      <div className={scenario.passed ? "text-emerald-300" : "text-amber-200"}>
+                        {scenario.passed ? "Passed" : "Failed"} · {scenario.name}
+                      </div>
+                      <div className="mt-0.5 text-[var(--text-2)]">
+                        {scenario.outcome} · {scenario.duration_seconds.toFixed(1)}s
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </>
           )}
           {!imageStatus?.ready && imageStatus?.reasons?.length ? (
@@ -1583,6 +1726,19 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
               />
             </FieldRow>
           </div>
+          <Divider />
+          <FieldRow label="Queued image jobs" hint="Waiting jobs stay visible to IB and API clients. One image renders at a time.">
+            <FlatInput
+              type="number"
+              min={1}
+              max={32}
+              value={settings.image_max_queued_jobs}
+              onChange={(value) => setSettings({
+                ...settings,
+                image_max_queued_jobs: Math.max(1, Math.min(32, Number(value))),
+              })}
+            />
+          </FieldRow>
         </SectionPanel>
         </div>
 
@@ -1604,6 +1760,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
           loadProgress={loadProgress}
           onRefresh={() => void handleUpdate()}
           onInstall={(backend) => void handleDownload(backend)}
+          onRollback={() => void handleRollback()}
         />
         </div>
 
@@ -1816,12 +1973,12 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
                 },
                 {
                   label: "Memory Map",
-                  hint: "--mmap: map model file into memory (default on)",
+                  hint: "Modern llama.cpp: --load-mode mmap (default)",
                   key: "use_mmap" as const,
                 },
                 {
                   label: "Memory Lock",
-                  hint: "--mlock: pin model in RAM, prevents swapping",
+                  hint: "Modern llama.cpp: --load-mode mmap+mlock",
                   key: "use_mlock" as const,
                 },
                 {
@@ -1848,7 +2005,16 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
                     </div>
                     <Toggle
                       checked={!!settings[item.key]}
-                      onChange={() => setSettings({ ...settings, [item.key]: !settings[item.key] })}
+                      onChange={() => {
+                        const enabled = !settings[item.key];
+                        const next = { ...settings, [item.key]: enabled };
+                        if (item.key === "use_mlock" && enabled) {
+                          next.use_mmap = true;
+                        } else if (item.key === "use_mmap" && !enabled) {
+                          next.use_mlock = false;
+                        }
+                        setSettings(next);
+                      }}
                     />
                   </div>
                 </div>

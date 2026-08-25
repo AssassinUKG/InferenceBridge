@@ -19,6 +19,18 @@ impl RuntimeCapabilities {
         Self::default()
     }
 
+    pub fn desktop_chat_with_image_generation(enabled: bool) -> Self {
+        if !enabled {
+            return Self::desktop_chat();
+        }
+        Self {
+            available_tools: HashSet::from([normalize_tool_name(
+                crate::image_generation::IMAGE_GENERATION_TOOL_NAME,
+            )]),
+            image_generation: true,
+        }
+    }
+
     pub fn from_requested_tools(tools: Option<&[serde_json::Value]>) -> Self {
         let available_tools = tools
             .into_iter()
@@ -37,6 +49,7 @@ impl RuntimeCapabilities {
 
     fn supports_tool(&self, name: &str) -> bool {
         self.available_tools.contains(&normalize_tool_name(name))
+            || (self.image_generation && is_image_generation_tool(name))
     }
 }
 
@@ -153,7 +166,7 @@ fn normalize_tool_name(name: impl AsRef<str>) -> String {
     name.as_ref().trim().to_ascii_lowercase()
 }
 
-fn is_image_generation_tool(name: &str) -> bool {
+pub fn is_image_generation_tool(name: &str) -> bool {
     let normalized = normalize_tool_name(name).replace([' ', '-'], "_");
     [
         "dall",
@@ -251,7 +264,17 @@ enum StreamGateMode {
     Undecided,
     Passthrough,
     Buffered,
+    PassthroughThenBuffered,
 }
+
+const STREAM_TOOL_MARKERS: &[&str] = &[
+    "<tool_call>",
+    "<|tool_call>",
+    "<function=",
+    "[tool_call]",
+    "<channel|>",
+    "<|channel>",
+];
 
 /// Prevent structured tool envelopes from flashing as ordinary assistant text
 /// while preserving token-by-token streaming for normal prose.
@@ -275,8 +298,8 @@ impl ToolOutputStreamGate {
 
     pub fn push(&mut self, delta: &str) -> Option<String> {
         match self.mode {
-            StreamGateMode::Passthrough => Some(delta.to_string()),
-            StreamGateMode::Buffered => None,
+            StreamGateMode::Passthrough => self.push_passthrough(delta),
+            StreamGateMode::Buffered | StreamGateMode::PassthroughThenBuffered => None,
             StreamGateMode::Undecided => {
                 self.pending.push_str(delta);
                 let Some(first) = self.pending.chars().find(|ch| !ch.is_whitespace()) else {
@@ -287,14 +310,62 @@ impl ToolOutputStreamGate {
                     None
                 } else {
                     self.mode = StreamGateMode::Passthrough;
-                    Some(std::mem::take(&mut self.pending))
+                    let pending = std::mem::take(&mut self.pending);
+                    self.push_passthrough(&pending)
                 }
             }
         }
     }
 
+    fn push_passthrough(&mut self, delta: &str) -> Option<String> {
+        let combined = format!("{}{}", self.pending, delta);
+        self.pending.clear();
+        let normalized = combined.to_ascii_lowercase();
+        if let Some(index) = STREAM_TOOL_MARKERS
+            .iter()
+            .filter_map(|marker| normalized.find(marker))
+            .min()
+        {
+            self.mode = StreamGateMode::PassthroughThenBuffered;
+            let visible = combined[..index].to_string();
+            return (!visible.is_empty()).then_some(visible);
+        }
+
+        let mut held_suffix = 0;
+        for marker in STREAM_TOOL_MARKERS {
+            for length in 1..marker.len() {
+                if normalized.ends_with(&marker[..length]) {
+                    held_suffix = held_suffix.max(length);
+                }
+            }
+        }
+        let split = combined.len().saturating_sub(held_suffix);
+        let visible = combined[..split].to_string();
+        self.pending.push_str(&combined[split..]);
+        (!visible.is_empty()).then_some(visible)
+    }
+
+    /// Flush a harmless partial-marker tail at the end of ordinary prose.
+    /// Bytes following a detected tool marker are deliberately never returned.
+    pub fn finish(&mut self) -> Option<String> {
+        match self.mode {
+            StreamGateMode::Passthrough => {
+                let pending = std::mem::take(&mut self.pending);
+                (!pending.is_empty()).then_some(pending)
+            }
+            StreamGateMode::Undecided => {
+                let pending = std::mem::take(&mut self.pending);
+                (!pending.trim().is_empty()).then_some(pending)
+            }
+            StreamGateMode::Buffered | StreamGateMode::PassthroughThenBuffered => None,
+        }
+    }
+
     pub fn should_emit_final(&self) -> bool {
-        self.mode != StreamGateMode::Passthrough
+        matches!(
+            self.mode,
+            StreamGateMode::Undecided | StreamGateMode::Buffered
+        )
     }
 }
 
@@ -335,6 +406,23 @@ mod tests {
         );
         assert!(result.display_text.contains("no image was created"));
         assert!(!result.display_text.starts_with('.'));
+    }
+
+    #[test]
+    fn certified_desktop_accepts_only_image_generation_aliases() {
+        let capabilities = RuntimeCapabilities::desktop_chat_with_image_generation(true);
+        let result = enforce_tool_calls(
+            vec![call("generate_image"), call("dalle.text2im"), call("shell")],
+            String::new(),
+            &capabilities,
+        );
+
+        assert_eq!(result.accepted.len(), 2);
+        assert_eq!(result.rejected.len(), 1);
+        assert_eq!(result.rejected[0].call.name, "shell");
+        assert!(
+            unavailable_request_response("Make an image of a lighthouse", &capabilities).is_none()
+        );
     }
 
     #[test]
@@ -391,5 +479,27 @@ mod tests {
         assert_eq!(prose_gate.push("Hello"), Some("Hello".to_string()));
         assert_eq!(prose_gate.push(" world"), Some(" world".to_string()));
         assert!(!prose_gate.should_emit_final());
+    }
+
+    #[test]
+    fn stream_gate_hides_tool_envelope_after_visible_prose() {
+        let mut gate = ToolOutputStreamGate::default();
+        assert_eq!(
+            gate.push("Got it - corrected image.\n\n<tool_"),
+            Some("Got it - corrected image.\n\n".to_string())
+        );
+        assert_eq!(
+            gate.push("call>{\"name\":\"generate_image\"}</tool_call>"),
+            None
+        );
+        assert_eq!(gate.finish(), None);
+        assert!(!gate.should_emit_final());
+    }
+
+    #[test]
+    fn stream_gate_preserves_ordinary_comparison_text() {
+        let mut gate = ToolOutputStreamGate::default();
+        assert_eq!(gate.push("Use x < y"), Some("Use x < y".to_string()));
+        assert_eq!(gate.finish(), None);
     }
 }

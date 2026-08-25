@@ -259,12 +259,12 @@ const CUSTOM_TEMPLATE_PATH_KEYS: &[&str] = &[
     "chat_template_file",
     "chatTemplateFile",
 ];
-const TEMPLATE_KWARGS_KEYS: &[&str] = &[
-    "chat_template_kwargs_json",
-    "chatTemplateKwargsJson",
-    "chat_template_kwargs",
-    "chatTemplateKwargs",
-];
+// `chat_template_kwargs` is a standard per-completion llama.cpp field. It must
+// remain in the proxied request and must not make an already-loaded model look
+// stale. Only the explicit `*_json` extension configures the managed runtime's
+// launch-time `--chat-template-kwargs` value.
+const RUNTIME_TEMPLATE_KWARGS_KEYS: &[&str] =
+    &["chat_template_kwargs_json", "chatTemplateKwargsJson"];
 const DRAFT_MODEL_KEYS: &[&str] = &[
     "draft_model_path",
     "draftModelPath",
@@ -294,6 +294,19 @@ const DRAFT_MIN_KEYS: &[&str] = &[
 ];
 const DRAFT_P_MIN_KEYS: &[&str] = &["draft_p_min", "draftPMin"];
 const EXTRA_ARGS_KEYS: &[&str] = &["extra_args", "extraArgs"];
+const KV_CACHE_PRECISION_KEYS: &[&str] = &["kv_cache_precision", "kvCachePrecision"];
+const KV_CACHE_TYPE_K_KEYS: &[&str] = &[
+    "kv_cache_type_k",
+    "kvCacheTypeK",
+    "cache_type_k",
+    "cacheTypeK",
+];
+const KV_CACHE_TYPE_V_KEYS: &[&str] = &[
+    "kv_cache_type_v",
+    "kvCacheTypeV",
+    "cache_type_v",
+    "cacheTypeV",
+];
 
 fn parse_context_size_string(text: &str) -> Option<u32> {
     let normalized = text.trim().to_ascii_lowercase().replace('_', "");
@@ -427,6 +440,15 @@ pub(crate) fn extract_runtime_load_overrides(
     };
 
     RuntimeLoadOverrides {
+        kv_cache_precision: lookup(KV_CACHE_PRECISION_KEYS)
+            .as_ref()
+            .and_then(parse_string_value),
+        cache_type_k: lookup(KV_CACHE_TYPE_K_KEYS)
+            .as_ref()
+            .and_then(parse_string_value),
+        cache_type_v: lookup(KV_CACHE_TYPE_V_KEYS)
+            .as_ref()
+            .and_then(parse_string_value),
         hf_repo: lookup(HF_REPO_KEYS).as_ref().and_then(parse_string_value),
         hf_file: lookup(HF_FILE_KEYS).as_ref().and_then(parse_string_value),
         fit_mode: lookup(FIT_MODE_KEYS).as_ref().and_then(parse_string_value),
@@ -448,7 +470,7 @@ pub(crate) fn extract_runtime_load_overrides(
         custom_template_path: lookup(CUSTOM_TEMPLATE_PATH_KEYS)
             .as_ref()
             .and_then(parse_string_value),
-        chat_template_kwargs_json: lookup(TEMPLATE_KWARGS_KEYS).map(|value| {
+        chat_template_kwargs_json: lookup(RUNTIME_TEMPLATE_KWARGS_KEYS).map(|value| {
             if let Some(text) = parse_string_value(&value) {
                 text
             } else {
@@ -475,7 +497,10 @@ pub(crate) fn extract_runtime_load_overrides(
 }
 
 fn has_runtime_load_overrides(overrides: &RuntimeLoadOverrides) -> bool {
-    overrides.hf_repo.is_some()
+    overrides.kv_cache_precision.is_some()
+        || overrides.cache_type_k.is_some()
+        || overrides.cache_type_v.is_some()
+        || overrides.hf_repo.is_some()
         || overrides.hf_file.is_some()
         || overrides.fit_mode.is_some()
         || overrides.cache_ram_mb.is_some()
@@ -817,8 +842,30 @@ fn optional_override_matches<T: PartialEq>(requested: Option<T>, current: Option
     requested.map_or(true, |requested| current == Some(requested))
 }
 
+fn kv_precision_override_matches(requested: Option<&str>, preview: &LaunchPreview) -> bool {
+    let Some(requested) = requested else {
+        return true;
+    };
+    let requested = crate::engine::process::normalize_kv_cache_precision(requested);
+    if requested == preview.kv_cache_precision {
+        return true;
+    }
+    matches!(requested.as_str(), "f16" | "bf16" | "q8_0" | "q4_0")
+        && preview.cache_type_k.as_deref() == Some(requested.as_str())
+        && preview.cache_type_v.as_deref() == Some(requested.as_str())
+}
+
 fn api_overrides_match_preview(overrides: &RuntimeLoadOverrides, preview: &LaunchPreview) -> bool {
-    optional_override_matches(overrides.hf_repo.as_deref(), preview.hf_repo.as_deref())
+    kv_precision_override_matches(overrides.kv_cache_precision.as_deref(), preview)
+        && optional_override_matches(
+            overrides.cache_type_k.as_deref(),
+            preview.cache_type_k.as_deref(),
+        )
+        && optional_override_matches(
+            overrides.cache_type_v.as_deref(),
+            preview.cache_type_v.as_deref(),
+        )
+        && optional_override_matches(overrides.hf_repo.as_deref(), preview.hf_repo.as_deref())
         && optional_override_matches(overrides.hf_file.as_deref(), preview.hf_file.as_deref())
         && optional_override_matches(overrides.fit_mode.as_deref(), preview.fit_mode.as_deref())
         && optional_override_matches(overrides.cache_ram_mb, preview.cache_ram_mb)
@@ -1285,16 +1332,31 @@ pub(crate) async fn resolve_loaded_model(
             .unwrap_or(false)
         {
             s.loaded_model.clone().unwrap_or_default()
-        } else if requested_model_allows_api_jit_load(requested_model) {
+        } else if requested_model_allows_api_jit_load(requested_model)
+            && s.config.server.api_model_autoload_enabled
+        {
             requested_model.trim().to_string()
+        } else if requested_model_allows_api_jit_load(requested_model) {
+            return Err(ApiErrorResponse::service_unavailable(
+                "Automatic API model loading is disabled. Load the model explicitly with POST /v1/models/load, or enable Automatic model changes in Settings.",
+            ));
         } else {
             return Err(ApiErrorResponse::model_not_found(requested_model.trim()));
         };
 
         let needs_swap = match &s.loaded_model {
             Some(loaded) => {
-                let model_matches = loaded_model_matches_request(loaded, &target_model)
-                    || loaded_model_matches_request(loaded, requested_model);
+                let exact_registry_target = s.model_registry.list().iter().find(|model| {
+                    normalize_model_match_name(&model.filename)
+                        == normalize_model_match_name(&target_model)
+                });
+                let model_matches = match (s.loaded_model_ref.as_ref(), exact_registry_target) {
+                    (Some(runtime_ref), Some(model)) => runtime_ref.matches_local_path(&model.path),
+                    _ => {
+                        loaded_model_matches_request(loaded, &target_model)
+                            || loaded_model_matches_request(loaded, requested_model)
+                    }
+                };
                 let context_matches = context_request_matches_preview(
                     requested_context_size,
                     s.last_launch_preview.as_ref(),
@@ -1315,6 +1377,17 @@ pub(crate) async fn resolve_loaded_model(
             s.last_launch_preview.as_ref(),
             current_context_size,
         );
+
+        if needs_swap && !s.config.server.api_model_autoload_enabled {
+            return Err(ApiErrorResponse::service_unavailable(format!(
+                "The request needs a managed model load or switch to '{target_model}', but Automatic model changes is off. Use POST /v1/models/load for an explicit change."
+            )));
+        }
+        if needs_swap && s.active_generation.is_some() {
+            return Err(ApiErrorResponse::service_unavailable(
+                "Another generation is active. Model switching is deferred until active work finishes.",
+            ));
+        }
 
         (target_model, needs_swap, context_size)
     };
@@ -2255,6 +2328,37 @@ pub(crate) fn build_native_chat_body(
     }
     if let Some(response_format) = req.response_format.as_ref() {
         body.insert("response_format".to_string(), response_format.clone());
+    }
+    // Per-request reasoning controls must survive the native Qwen/Tess proxy.
+    // HelixClaw deliberately disables thinking for direct tool execution while
+    // enabling it for planning/review. Dropping these fields here made every
+    // request inherit the launch-time `--reasoning auto` behaviour instead.
+    let requested_reasoning_effort = req
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.effort.as_deref())
+        .or(req.reasoning_effort.as_deref())
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty());
+    let effective_reasoning_effort = if req.requested_thinking_disabled() {
+        Some("none")
+    } else {
+        requested_reasoning_effort
+    };
+    if let Some(effort) = effective_reasoning_effort {
+        body.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(effort.to_string()),
+        );
+    }
+    // llama.cpp accepts chat_template_kwargs per completion. This is distinct
+    // from InferenceBridge's launch-time chat_template_kwargs_json override.
+    if let Some(kwargs) = original
+        .get("chat_template_kwargs")
+        .or_else(|| original.get("chatTemplateKwargs"))
+        .cloned()
+    {
+        body.insert("chat_template_kwargs".to_string(), kwargs);
     }
     if let Some(stream_options) = original
         .get("stream_options")
@@ -4526,8 +4630,8 @@ pub async fn text_completions(
 #[cfg(test)]
 mod tests {
     use super::{
-        api_tool_call_value, build_native_chat_body, build_native_replay_canonical,
-        build_tool_argument_repair_request, compact_messages_to_fit,
+        api_overrides_match_preview, api_tool_call_value, build_native_chat_body,
+        build_native_replay_canonical, build_tool_argument_repair_request, compact_messages_to_fit,
         compact_native_messages_to_fit, complete_with_live_capture,
         context_request_matches_preview, context_size_for_reload, drain_native_sse_trace,
         extract_runtime_load_overrides, loaded_model_matches_request, native_fixed_prompt_tokens,
@@ -4535,6 +4639,7 @@ mod tests {
         response_format_to_json_schema, validate_tool_arguments, ApiMessage, ApiMessageContent,
         ChatCompletionRequest, NativeMultimodalTrace,
     };
+    use crate::commands::model::RuntimeLoadOverrides;
     use crate::config::AppConfig;
     use crate::engine::client::{CompletionRequest, LlamaClient};
     use crate::engine::process::{LaunchPreview, SamplingDefaults};
@@ -4761,6 +4866,34 @@ mod tests {
             "data:image/png;base64,QUFB"
         );
         assert!(body.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn native_qwen_body_preserves_per_request_reasoning_controls() {
+        let original = serde_json::json!({
+            "messages": [{"role": "user", "content": "Use the tool now"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {
+                "enable_thinking": false,
+                "thinking": false
+            }
+        });
+        let request: ChatCompletionRequest =
+            serde_json::from_value(original.clone()).expect("native request should deserialize");
+        let profile = ModelProfile::detect("Qwen3.8-27B-Q4_K_M.gguf");
+
+        let body = build_native_chat_body(
+            &original,
+            &request,
+            "Qwen3.8-27B-Q4_K_M.gguf",
+            &profile,
+            (None, None, None, None),
+            &SamplingDefaults::default(),
+        );
+
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
     }
 
     #[test]
@@ -5120,6 +5253,34 @@ mod tests {
         assert!(!context_request_matches_preview(Some(24576), None));
     }
 
+    #[test]
+    fn explicit_f16_override_matches_auto_preview_resolved_to_f16() {
+        let mut preview = test_launch_preview(Some(35072));
+        preview.kv_cache_precision = "auto".to_string();
+        preview.cache_type_k = Some("f16".to_string());
+        preview.cache_type_v = Some("f16".to_string());
+        let overrides = RuntimeLoadOverrides {
+            kv_cache_precision: Some("f16".to_string()),
+            ..Default::default()
+        };
+
+        assert!(api_overrides_match_preview(&overrides, &preview));
+    }
+
+    #[test]
+    fn explicit_kv_override_rejects_a_different_resolved_precision() {
+        let mut preview = test_launch_preview(Some(35072));
+        preview.kv_cache_precision = "auto".to_string();
+        preview.cache_type_k = Some("q8_0".to_string());
+        preview.cache_type_v = Some("q8_0".to_string());
+        let overrides = RuntimeLoadOverrides {
+            kv_cache_precision: Some("f16".to_string()),
+            ..Default::default()
+        };
+
+        assert!(!api_overrides_match_preview(&overrides, &preview));
+    }
+
     fn test_launch_preview(context_size: Option<u32>) -> LaunchPreview {
         LaunchPreview {
             runtime: "llama-server".to_string(),
@@ -5135,6 +5296,8 @@ mod tests {
             fit_mode: None,
             cache_ram_mb: None,
             ctxcp: None,
+            use_mmap: true,
+            use_mlock: false,
             use_jinja: false,
             reasoning_mode: None,
             reasoning_preserve: false,
@@ -5143,6 +5306,9 @@ mod tests {
             template_path: None,
             template_name: None,
             chat_template_kwargs_json: None,
+            kv_cache_precision: "auto".to_string(),
+            cache_type_k: None,
+            cache_type_v: None,
             draft_model_path: String::new(),
             spec_type: String::new(),
             spec_draft_n_max: 0,
@@ -5583,7 +5749,10 @@ mod tests {
             r#"{
                 "extra_args": ["--flash-attn"],
                 "options": {
-                    "cache_ram_mb": 4096
+                    "cache_ram_mb": 4096,
+                    "kvCachePrecision": "custom",
+                    "kvCacheTypeK": "q8_0",
+                    "kvCacheTypeV": "f16"
                 },
                 "messages": [
                     { "role": "user", "content": "hello" }
@@ -5595,7 +5764,51 @@ mod tests {
         let overrides = extract_runtime_load_overrides(request.options.as_ref(), &request.extra);
 
         assert_eq!(overrides.cache_ram_mb, Some(4096));
+        assert_eq!(overrides.kv_cache_precision.as_deref(), Some("custom"));
+        assert_eq!(overrides.cache_type_k.as_deref(), Some("q8_0"));
+        assert_eq!(overrides.cache_type_v.as_deref(), Some("f16"));
         assert_eq!(overrides.extra_args, Some(vec!["--flash-attn".to_string()]));
+    }
+
+    #[test]
+    fn per_request_chat_template_kwargs_do_not_trigger_runtime_reload() {
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "chat_template_kwargs": {
+                    "enable_thinking": false,
+                    "thinking": false
+                },
+                "messages": [
+                    { "role": "user", "content": "hello" }
+                ]
+            }"#,
+        )
+        .expect("request should deserialize");
+
+        let overrides = extract_runtime_load_overrides(request.options.as_ref(), &request.extra);
+
+        assert!(overrides.chat_template_kwargs_json.is_none());
+        assert!(request.extra.contains_key("chat_template_kwargs"));
+    }
+
+    #[test]
+    fn explicit_template_kwargs_json_remains_a_runtime_load_override() {
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "chat_template_kwargs_json": "{\"custom_flag\":true}",
+                "messages": [
+                    { "role": "user", "content": "hello" }
+                ]
+            }"#,
+        )
+        .expect("request should deserialize");
+
+        let overrides = extract_runtime_load_overrides(request.options.as_ref(), &request.extra);
+
+        assert_eq!(
+            overrides.chat_template_kwargs_json.as_deref(),
+            Some("{\"custom_flag\":true}")
+        );
     }
 
     #[test]

@@ -784,6 +784,29 @@ fn api_routes() -> Router<SharedState> {
         .route("/reranker", axum::routing::post(backend_proxy_fallback))
         .route("/models", axum::routing::get(super::models::list_models))
         .route(
+            "/images/capabilities",
+            axum::routing::get(super::images::image_capabilities),
+        )
+        .route(
+            "/images/generations",
+            axum::routing::get(super::images::list_image_generations)
+                .post(super::images::create_image_generation)
+                .layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route(
+            "/images/generations/:job_id",
+            axum::routing::get(super::images::get_image_generation)
+                .delete(super::images::cancel_image_generation),
+        )
+        .route(
+            "/images/generations/:job_id/content",
+            axum::routing::get(super::images::get_image_content),
+        )
+        .route(
+            "/images/events",
+            axum::routing::get(super::images::image_events),
+        )
+        .route(
             "/models/load",
             axum::routing::post(super::models::load_model),
         )

@@ -66,13 +66,13 @@ Acceptance:
 
 ### P1: Model Loading And Reuse Semantics
 
-- [ ] Normalize model identity into a `RuntimeModelRef`:
-  - [ ] local file path
-  - [ ] HF repo/file
-  - [ ] provider model ID
-  - [ ] display name
-  - [ ] resolved active instance ID
-- [ ] Replace filename-only reuse checks with effective runtime config comparison across provider, model ref, context, template, reasoning, KV, and concurrency settings.
+- [x] Normalize model identity into a `RuntimeModelRef`:
+  - [x] local file path
+  - [x] HF repo/file
+  - [x] provider model ID
+  - [x] display name
+  - [x] resolved active instance ID
+- [x] Replace filename-only reuse checks with normalized model identity plus effective runtime config comparison across model ref, context, template, reasoning, KV, and concurrency settings.
 - [ ] Add external-provider no-op load semantics:
   - [x] LM Studio: model may already be selected in GUI; expose as `provider-routed`.
   - [ ] Ollama: load maps to pull/warmup when supported, otherwise request-time use.
@@ -89,11 +89,12 @@ Acceptance:
 
 ### P2: llama.cpp Feature Coverage
 
+- [x] Probe and use b10105+ `--load-mode`, including b10145 `mmap+mlock` semantics and legacy fallback.
 - [ ] First-class launch controls:
-  - [ ] `cache_type_k` / `cache_type_v`
+  - [x] `cache_type_k` / `cache_type_v`
   - [ ] `kv_offload`
   - [ ] `cache_prompt`
-  - [ ] `ctx_checkpoints`
+  - [x] `ctx_checkpoints`
   - [ ] `device`
   - [ ] `split_mode`
   - [ ] `tensor_split`
@@ -101,7 +102,7 @@ Acceptance:
   - [ ] `threads_http`
   - [ ] `embeddings` mode
   - [ ] `reranking` mode
-  - [ ] speculative draft model fields
+  - [x] speculative draft model fields
 - [ ] Add feature probing from `/props`, build info, route probes, and launch version.
 - [ ] Keep `extra_args`, but label every extra arg as "unvalidated" in launch preview.
 - [ ] Add validation for incompatible modes, especially embeddings/rerank vs chat runtime, vision/mmproj readiness, and unsupported flags by backend version.
@@ -177,19 +178,19 @@ Acceptance:
 
 ### P5: Updates, Rollback, And Feature Database
 
-- [ ] Store managed llama.cpp install metadata:
-  - [ ] tag/build
-  - [ ] asset name
-  - [ ] backend flavor
-  - [ ] SHA256 when available
-  - [ ] installed_at
-  - [ ] feature probe result
+- [x] Store managed llama.cpp install metadata:
+  - [x] tag/build
+  - [x] asset name
+  - [x] backend flavor
+  - [x] SHA256 when available
+  - [x] installed_at
+  - [x] feature probe result
 - [ ] Add update channels:
   - [ ] latest
   - [ ] latest compatible
   - [ ] pinned
   - [ ] previous known good
-- [ ] Keep one previous managed binary for rollback.
+- [x] Keep one previous managed binary for rollback, including package identity, SHA-256 metadata, feature probe results, and a guarded Settings restore action.
 - [ ] Add app update notes panel that separates:
   - [ ] InferenceBridge version
   - [ ] managed llama.cpp version

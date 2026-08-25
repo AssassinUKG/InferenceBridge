@@ -25,13 +25,16 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 - [x] Add profile-free sampling and self-MTP candidate sweeps.
 - [x] Add a production-path executed create/append/verify agent loop.
 - [x] Rank model + settings combinations instead of collapsing settings into one model score.
+- [x] Keep the wide results table in a bounded two-axis scroller with a sticky header and fixed Run Summary.
+- [x] Add regression coverage for the visible horizontal scrollbar and stable table width.
+- [x] Rebuild, restart, and live-check horizontal scrolling at default and maximized widths (2026-07-28).
 - [ ] Add chart views once enough history exists.
 
 ## 3. Stop and unload lifecycle
 
-- [ ] Give API stop/start, model stop, and unload consistent pending UI states.
-- [ ] Emit explicit backend progress events for slow stop/unload paths.
-- [ ] Treat already-exited processes as clean stop success.
+- [x] Give API stop/start, model stop, and unload consistent pending UI states.
+- [x] Emit explicit backend progress events for slow stop/unload paths.
+- [x] Treat already-exited processes as clean stop success.
 - [ ] Add regression coverage for slow shutdown, port release, and ghost process cases.
 
 ## 4. Config hygiene
@@ -54,9 +57,9 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 ## 6. Model and profile accuracy
 
 - [ ] Use cached HF sidecars for richer model/profile hints.
-- [ ] Introduce a normalized `RuntimeModelRef`.
-- [ ] Compare loaded runtime config beyond filename/context.
-- [ ] Make implicit API model swapping opt-in or queued behind active work.
+- [x] Introduce a normalized `RuntimeModelRef`.
+- [x] Compare loaded runtime config beyond filename/context.
+- [x] Make implicit API model swapping opt-in and reject swaps behind active work.
 
 ## 7. Model download durability
 
@@ -66,6 +69,9 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 - [x] Reconcile restored progress against the actual `.part` file length.
 - [x] Persist completion, cancellation, discard, and Clear Done operations.
 - [x] Prevent a delayed startup snapshot from replacing newer live progress in Download Manager.
+- [x] Pin new Hugging Face model downloads to an exact repository commit and persist the source file identity.
+- [x] Check linked GGUF weights and vision projectors separately from small companion snapshots.
+- [x] Require size/revision confirmation, verify LFS SHA-256, and retain the replaced file for rollback.
 
 ## 8. Native image generation
 
@@ -76,7 +82,34 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 - [x] Add a shell-free, cancellable native job runner with timeout and PNG validation.
 - [x] Parse real native step progress and expose percentage, elapsed time, and ETA.
 - [x] Add an in-chat image job progress card without forced scroll following.
-- [ ] Add image runtime settings and a direct Generate Image action.
-- [ ] Implement and stress-test exact chat unload/image run/chat restore recovery.
-- [ ] Add session image attachments and the code-owned chat tool router.
-- [ ] Add OpenAI-compatible image generation API and bounded queue.
+- [x] Add image runtime settings and a direct Generate Image action.
+- [x] Implement and stress-test exact chat unload/image run/chat restore recovery.
+- [x] Add session image attachments and the code-owned chat tool router.
+- [x] Implement the OpenAI-compatible image API and shared visible queue in
+  source from
+  [23-image-generation-api-queue-plan.md](23-image-generation-api-queue-plan.md).
+- [x] Rebuild IB and smoke-certify the public image capability and model-swap
+  safety endpoints in the running release binary.
+- [ ] Complete the destructive Phase 5 image certification matrix: real
+  reference-image generation, full concurrent queue, cancellation, OOM/crash,
+  reconnect/restart recovery, and repeated chat restoration cycles.
+- [x] Add a dedicated Image Jobs/history screen.
+- [x] Add the Mauler client adapter in `C:\Users\richa\Desktop\TheMauler` with capability gating, async queue submission, SSE/poll monitoring, cancellation, and protected URL results.
+- [x] Enforce the configured thermal cooldown between unattended queued jobs.
+
+## 9. Permission-controlled chat tools
+
+Working design and rollout tracker:
+[25-permission-controlled-tool-layer-plan.md](25-permission-controlled-tool-layer-plan.md).
+
+- [x] Add Off, Read-only, Developer, and Custom controls to the chat composer.
+- [x] Require approved absolute folders before exposing local path tools.
+- [x] Keep outside-folder access off by default and retain sensitive-file blocks.
+- [x] Add serial model → tool → result → model execution for Qwen3.8-family profiles.
+- [x] Add read, list, search, JSON/OpenAPI inspection, Git status, and Git diff.
+- [x] Add one-call approval for public URL fetches, writes, and terminal commands.
+- [x] Persist Requested, Approved, Running, Completed, Failed, and Rejected cards.
+- [ ] Add a purpose-built web-search provider with citations and domain controls.
+- [ ] Add file-write patch application with hunk selection instead of replacement-only previews.
+- [ ] Add audited MCP server discovery and per-server tool grants.
+- [ ] Run the adversarial tool safety and context-pressure certification matrix.

@@ -3,14 +3,23 @@ import type {
   ContextStatus,
   GenerationRequest,
   GpuStats,
+  ModelInfo,
   ProcessStatusInfo,
   RuntimePerformanceMetrics,
 } from "../../lib/types";
+import {
+  matchRecommendedLoadPreset,
+  recommendedLoadPresets,
+  speculationTypeIsEnabled,
+} from "../../lib/modelLoadProfiles";
 
 interface Props {
   status: ContextStatus;
   processStatus: ProcessStatusInfo | null;
   gpuStats: GpuStats | null;
+  model: ModelInfo | null;
+  onConfigureModel?: (trigger: HTMLElement | null) => void;
+  onOpenBenchmarks?: () => void;
 }
 
 function formatNumber(value: number | null | undefined, digits = 0) {
@@ -46,6 +55,28 @@ function shortModelName(value: string | null | undefined) {
   if (!value) return "No model loaded";
   const file = value.split(/[\\/]/).pop() ?? value;
   return file.replace(/\.gguf$/i, "");
+}
+
+function formatKvCacheType(value: string | null | undefined) {
+  if (!value) return null;
+  return value.toLowerCase() === "f16" ? "FP16" : value.toUpperCase();
+}
+
+function formatKvCachePrecision(processStatus: ProcessStatusInfo | null) {
+  const preview = processStatus?.last_launch_preview;
+  if (!preview) return null;
+
+  const keyType = formatKvCacheType(preview.cache_type_k);
+  const valueType = formatKvCacheType(preview.cache_type_v);
+  if (keyType && valueType) {
+    return keyType === valueType
+      ? `${keyType} K/V`
+      : `K ${keyType} · V ${valueType}`;
+  }
+
+  return preview.kv_cache_precision === "auto"
+    ? "AUTO"
+    : `${formatKvCacheType(preview.kv_cache_precision)} K/V`;
 }
 
 function StatCard({
@@ -217,7 +248,14 @@ function Meter({
   );
 }
 
-export function ContextPanel({ status, processStatus, gpuStats }: Props) {
+export function ContextPanel({
+  status,
+  processStatus,
+  gpuStats,
+  model,
+  onConfigureModel,
+  onOpenBenchmarks,
+}: Props) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -227,6 +265,14 @@ export function ContextPanel({ status, processStatus, gpuStats }: Props) {
 
   const activeGeneration = processStatus?.active_generation ?? null;
   const last = processStatus?.last_generation_metrics ?? null;
+  const kvCachePrecision = formatKvCachePrecision(processStatus);
+  const launchPreview = processStatus?.last_launch_preview ?? null;
+  const officialSampler = model && launchPreview
+    ? matchRecommendedLoadPreset(model, launchPreview.args, launchPreview.reasoning_mode)
+    : null;
+  const hasOfficialSamplerProfile = model ? recommendedLoadPresets(model).length > 0 : false;
+  const activeSpecType = launchPreview?.spec_type ?? null;
+  const speculationActive = speculationTypeIsEnabled(activeSpecType);
   const kvPct = Math.round((status.fill_ratio || 0) * 100);
   const kvColor =
     kvPct > 95 ? "#f87171" : kvPct > 80 ? "#fbbf24" : kvPct > 50 ? "#38bdf8" : "#34d399";
@@ -241,6 +287,20 @@ export function ContextPanel({ status, processStatus, gpuStats }: Props) {
     processStatus?.scheduler_limit && processStatus.scheduler_limit > 0
       ? Math.round(((processStatus.active_requests ?? 0) / processStatus.scheduler_limit) * 100)
       : 0;
+  const reasoningContinuity = !model?.supports_reasoning
+    ? "Not required"
+    : launchPreview?.reasoning_preserve
+      ? "Carried forward"
+      : "Fresh each turn";
+  const mtpStatus = speculationActive
+    ? launchPreview?.draft_model_path
+      ? `Draft model ×${launchPreview?.spec_draft_n_max || 2}`
+      : activeSpecType?.toLowerCase().includes("mtp")
+        ? `Self-MTP ×${launchPreview?.spec_draft_n_max || 2}`
+        : activeSpecType ?? "Active"
+    : model?.supports_mtp
+      ? "Available · off"
+      : "Not detected";
 
   if (status.total_tokens === 0 && !processStatus?.model) {
     return (
@@ -275,6 +335,26 @@ export function ContextPanel({ status, processStatus, gpuStats }: Props) {
           </div>
 
           <div className="flex flex-wrap gap-2">
+            {model && onConfigureModel && (
+              <button
+                type="button"
+                onClick={(event) => onConfigureModel(event.currentTarget)}
+                className="rounded px-3 py-1 text-xs font-semibold"
+                style={{ background: "#f4f4f4", color: "#171717", border: "none" }}
+              >
+                Official settings
+              </button>
+            )}
+            {onOpenBenchmarks && (
+              <button
+                type="button"
+                onClick={onOpenBenchmarks}
+                className="rounded px-3 py-1 text-xs font-semibold"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}
+              >
+                Benchmark now
+              </button>
+            )}
             <span
               className="rounded px-2 py-1 text-xs"
               style={{
@@ -317,6 +397,55 @@ export function ContextPanel({ status, processStatus, gpuStats }: Props) {
         </div>
       </section>
 
+      <section
+        className="rounded px-3 py-3"
+        style={{ background: "linear-gradient(135deg, rgba(59,130,246,0.07), rgba(139,92,246,0.04))", border: "1px solid rgba(96,165,250,0.20)" }}
+        aria-label="Runtime health"
+        data-testid="runtime-health-dashboard"
+      >
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>Runtime health</div>
+            <div className="mt-1 text-xs" style={{ color: "var(--text-1)" }}>Live launch truth and quality safeguards for the active model.</div>
+          </div>
+          <span className="rounded-full px-2 py-1 text-[10px]" style={{ background: "rgba(52,211,153,0.10)", border: "1px solid rgba(52,211,153,0.22)", color: "#6ee7b7" }}>
+            {processStatus?.state === "Running" ? "Runtime ready" : processStatus?.state ?? "Unknown"}
+          </span>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+          <StatCard
+            label="Sampler health"
+            value={officialSampler ? "Official" : hasOfficialSamplerProfile && launchPreview ? "Custom" : "Model defaults"}
+            detail={officialSampler?.name ?? (hasOfficialSamplerProfile ? "Launch defaults do not match an official profile" : "No model-specific sampler profile is required")}
+            tone={officialSampler ? "good" : hasOfficialSamplerProfile ? "warn" : "info"}
+          />
+          <StatCard
+            label="Reasoning continuity"
+            value={reasoningContinuity}
+            detail={launchPreview?.reasoning_mode ? `Reasoning ${launchPreview.reasoning_mode}` : "No active reasoning override"}
+            tone="info"
+          />
+          <StatCard
+            label="Context"
+            value={`${formatNumber(status.used_tokens)} / ${formatNumber(status.total_tokens)}`}
+            detail={`${kvPct}% occupied · ${formatNumber(Math.max(status.total_tokens - status.used_tokens, 0))} free`}
+            tone={kvPct > 80 ? "warn" : "good"}
+          />
+          <StatCard
+            label="KV cache"
+            value={kvCachePrecision ?? "Unknown"}
+            detail={launchPreview?.kv_cache_precision === "q8_0" || launchPreview?.kv_cache_precision === "q4_0" ? "Quantised for lower VRAM" : "Full-quality cache"}
+            tone={launchPreview?.kv_cache_precision === "q4_0" ? "warn" : "good"}
+          />
+          <StatCard
+            label="MTP status"
+            value={mtpStatus}
+            detail={model?.supports_mtp ? "Native prediction heads verified" : "No native MTP tensors detected"}
+            tone={speculationActive ? "good" : model?.supports_mtp ? "warn" : "neutral"}
+          />
+        </div>
+      </section>
+
       <section className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
         <StatCard
           label="Decode Speed"
@@ -349,8 +478,23 @@ export function ContextPanel({ status, processStatus, gpuStats }: Props) {
           className="rounded px-3 py-3"
           style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
         >
-          <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
-            KV Cache
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
+              KV Cache
+            </div>
+            {kvCachePrecision && (
+              <span
+                className="rounded px-1.5 py-0.5 text-[10px] font-semibold tracking-wide"
+                style={{
+                  background: "rgba(56, 189, 248, 0.1)",
+                  border: "1px solid rgba(56, 189, 248, 0.25)",
+                  color: "#7dd3fc",
+                }}
+                title="Active llama.cpp key/value cache precision"
+              >
+                {kvCachePrecision}
+              </span>
+            )}
           </div>
           <div className="mt-3">
             <Meter

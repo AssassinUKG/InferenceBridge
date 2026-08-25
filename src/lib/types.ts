@@ -6,6 +6,9 @@ export interface ModelInfo {
   supports_tools: boolean;
   supports_parallel_tools: boolean;
   supports_reasoning: boolean;
+  supports_mtp: boolean;
+  mtp_companion_available?: boolean;
+  mtp_companion_candidate_path?: string | null;
   supports_vision: boolean;
   context_window: number | null;
   max_context_window: number | null;
@@ -39,6 +42,13 @@ export interface ModelInfo {
   has_chat_template: boolean;
 }
 
+export type KvCacheType = "f16" | "bf16" | "q8_0" | "q4_0";
+
+export type KvCachePrecision =
+  | "auto"
+  | KvCacheType
+  | "custom";
+
 export interface LaunchPreview {
   server_path: string;
   model_path: string;
@@ -52,6 +62,8 @@ export interface LaunchPreview {
   fit_mode: string | null;
   cache_ram_mb: number | null;
   ctxcp: number | null;
+  use_mmap?: boolean;
+  use_mlock?: boolean;
   use_jinja: boolean;
   reasoning_mode: string | null;
   reasoning_preserve: boolean;
@@ -60,6 +72,9 @@ export interface LaunchPreview {
   template_path: string | null;
   template_name: string | null;
   chat_template_kwargs_json: string | null;
+  kv_cache_precision: KvCachePrecision;
+  cache_type_k: KvCacheType | null;
+  cache_type_v: KvCacheType | null;
   sampling_defaults?: {
     temperature: number | null;
     top_p: number | null;
@@ -126,6 +141,7 @@ export interface LiveStreamDelta extends LiveStreamEvent {
 export interface ProcessStatusInfo {
   state: string;
   model: string | null;
+  model_ref: RuntimeModelRef | null;
   previous_model: string | null;
   model_load_state: string;
   model_load_progress: LoadProgress | null;
@@ -149,6 +165,17 @@ export interface ProcessStatusInfo {
   last_generation_metrics: RuntimePerformanceMetrics | null;
   live_stream: LiveStreamSnapshot | null;
   live_streams: LiveStreamSnapshot[];
+}
+
+export interface RuntimeModelRef {
+  source_kind: "local_file" | "hugging_face" | "provider" | string;
+  local_path: string | null;
+  hf_repo: string | null;
+  hf_file: string | null;
+  provider: string | null;
+  provider_model_id: string | null;
+  display_name: string;
+  instance_id: string;
 }
 
 export type ApiServerAction = "starting" | "stopping" | null;
@@ -186,6 +213,10 @@ export interface ImageGenerationRequest {
   cfg_scale?: number | null;
   sampling_method?: string | null;
   negative_prompt?: string | null;
+  reference_image?: string | null;
+  use_attached_image?: boolean | null;
+  reference_strength?: number | null;
+  visual_type?: "image" | "illustration" | "infographic" | null;
 }
 
 export interface ImageGenerationProgress {
@@ -289,9 +320,87 @@ export interface ImageGenerationResult {
   steps: number;
   cfg_scale: number;
   sampling_method: string;
+  reference_image_used: boolean;
+  reference_strength: number | null;
+  visual_type: string;
   elapsed_seconds: number;
   file_size_bytes: number | null;
   output_path: string | null;
+  error: string | null;
+  chat_restore_required: boolean;
+  chat_restore_status: string;
+}
+
+export interface ImageJobRecord {
+  id: string;
+  status: string;
+  stage: string;
+  message: string;
+  source: string;
+  client: string | null;
+  correlation_id: string | null;
+  session_id: string | null;
+  prompt: string;
+  has_reference_image: boolean;
+  bundle_id: string | null;
+  profile_id: string | null;
+  width: number;
+  height: number;
+  seed: number | null;
+  cfg_scale: number | null;
+  sampling_method: string | null;
+  reference_strength: number | null;
+  visual_type: string;
+  queue_position: number;
+  jobs_ahead: number;
+  progress: number;
+  current_step: number;
+  total_steps: number;
+  elapsed_seconds: number;
+  eta_seconds: number | null;
+  created_at: string;
+  started_at: string | null;
+  updated_at: string;
+  done: boolean;
+  error: string | null;
+  result: ImageGenerationResult | null;
+  chat_restore_required: boolean;
+  chat_restore_status: string;
+}
+
+export interface ImageQueueSnapshot {
+  revision: number;
+  capacity: number;
+  blocked_reason: string | null;
+  active_job: ImageJobRecord | null;
+  queued_jobs: ImageJobRecord[];
+  recent_jobs: ImageJobRecord[];
+}
+
+export interface ImageJobEvent {
+  revision: number;
+  kind: string;
+  job: ImageJobRecord | null;
+  snapshot: ImageQueueSnapshot;
+}
+
+export interface ImageSwapCertificationScenario {
+  name: string;
+  passed: boolean;
+  outcome: string;
+  duration_seconds: number;
+  chat_restored: boolean;
+}
+
+export interface ImageSwapCertificationReport {
+  certified: boolean;
+  gate_enabled: boolean;
+  model_name: string;
+  runner_path: string;
+  started_at: string;
+  finished_at: string;
+  elapsed_seconds: number;
+  scenarios: ImageSwapCertificationScenario[];
   error: string | null;
 }
 
@@ -328,6 +437,46 @@ export interface ToolCallInfo {
   result: string | null;
 }
 
+export type DesktopToolMode = "off" | "read_only" | "developer" | "custom";
+
+export interface McpServerSettings {
+  name: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+}
+
+export interface DesktopToolSettings {
+  mode: DesktopToolMode;
+  allowed_roots: string[];
+  allow_outside_roots: boolean;
+  full_access_override: boolean;
+  max_file_bytes: number;
+  max_tool_calls: number;
+  timeout_seconds: number;
+  read_file: boolean;
+  list_directory: boolean;
+  search_files: boolean;
+  inspect_json: boolean;
+  fetch_url: boolean;
+  git_tools: boolean;
+  write_file: boolean;
+  terminal: boolean;
+  mcp_enabled: boolean;
+  mcp_servers: McpServerSettings[];
+}
+
+export interface ToolApprovalRequest {
+  request_id: string;
+  session_id: string;
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  summary: string;
+  preview: string | null;
+  risk: "network" | "write" | "terminal" | string;
+}
+
 export interface ContextStatus {
   total_tokens: number;
   used_tokens: number;
@@ -348,6 +497,7 @@ export interface AppSettings {
   backend_preference: string;
   server_host: string;
   server_port: number;
+  api_model_autoload_enabled: boolean;
   scan_dirs: string[];
   batch_size: number;
   ubatch_size: number;
@@ -369,6 +519,9 @@ export interface AppSettings {
   template_name: string | null;
   custom_template_path: string | null;
   chat_template_kwargs_json: string | null;
+  kv_cache_precision: KvCachePrecision;
+  cache_type_k: KvCacheType;
+  cache_type_v: KvCacheType;
   draft_model_path: string;
   spec_type: string;
   spec_draft_n_max: number;
@@ -390,6 +543,7 @@ export interface AppSettings {
   image_vae_path: string;
   image_warn_temperature_c: number;
   image_cooldown_temperature_c: number;
+  image_max_queued_jobs: number;
   api_key: string | null;
   active_provider: string;
   lm_studio_enabled: boolean;
@@ -424,7 +578,20 @@ export interface LlamaFlagSupport {
   binary_path: string | null;
   supported_flags: string[];
   missing_critical_flags: string[];
+  supports_mmap_mlock_mode: boolean;
+  supports_bf16_cache: boolean;
   error: string | null;
+}
+
+export interface ManagedRuntimeInstall {
+  tag: string;
+  server_asset: string;
+  runtime_asset: string | null;
+  backend_flavor: string;
+  server_sha256: string;
+  runtime_sha256: string | null;
+  installed_at: string;
+  feature_probe: LlamaFlagSupport | null;
 }
 
 export interface LlamaServerInfo {
@@ -435,6 +602,9 @@ export interface LlamaServerInfo {
   latest_version: string | null;
   update_available: boolean;
   flag_support: LlamaFlagSupport;
+  install_metadata: ManagedRuntimeInstall | null;
+  previous_install: ManagedRuntimeInstall | null;
+  rollback_available: boolean;
 }
 
 export interface RuntimePackInfo {

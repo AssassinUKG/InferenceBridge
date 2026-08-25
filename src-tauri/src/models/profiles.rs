@@ -98,6 +98,35 @@ impl ModelProfile {
             }
         }
 
+        // Qwen3.6/Qwen3.8 GGUFs report the shared `qwen35` architecture, so the
+        // architecture profile above intentionally owns parsing/rendering.
+        // Keep the family mechanics, but apply version-specific local defaults
+        // instead of inheriting Qwen3.5's direct-chat sampler blindly.
+        let normalized_name = model_name.to_lowercase().replace('_', "-");
+        let is_qwen36 = normalized_name.contains("qwen3.6");
+        let is_qwen38 = normalized_name.contains("qwen3.8");
+        if is_qwen36 || is_qwen38 {
+            profile.default_max_output_tokens = Some(8192);
+            profile.default_context_window = Some(35000);
+            profile.max_context_window = Some(262144);
+            profile.supports_vision = true;
+            // Qwen3.6 already uses this proven low-variance sampler, and Qwen3.8
+            // now adopts it for agent/tool traffic. Older Qwen/Tess generations
+            // retain their own profile defaults.
+            profile.default_presence_penalty = Some(0.0);
+            profile.default_temperature = Some(0.1);
+            profile.default_top_p = Some(0.95);
+            profile.default_top_k = Some(20);
+            profile.default_min_p = Some(0.0);
+            profile.disable_thinking_for_tools = true;
+            if is_qwen38 {
+                // The official Q4_K_M embedded llama.cpp template emitted only
+                // the first requested sibling call in live b10434 tests. Keep
+                // execution serial until a parallel template path passes.
+                profile.supports_parallel_tools = false;
+            }
+        }
+
         profile
     }
 
@@ -203,10 +232,13 @@ impl ModelProfile {
             || lower.contains("idefics")
             // Qwen2-VL and Qwen2.5-VL (also caught by -vl above, but explicit for clarity)
             || normalized.contains("qwen2-vl")
-            // Qwen3.5 35B-A3B and every Qwen3.6 variant use unified multimodal
+            // Qwen3.5 35B-A3B plus every Qwen3.6/Qwen3.8 variant use unified multimodal
             // architectures despite commonly omitting `vision` or `-vl` in GGUF names.
+            // Do not guess this for later Qwen revisions: architecture metadata
+            // and an mmproj sidecar remain the authority until their spec ships.
             || normalized.contains("qwen3.5-35b-a3b")
             || normalized.contains("qwen3.6")
+            || normalized.contains("qwen3.8")
             // DiffusionGemma is a multimodal diffusion model with image understanding support.
             || normalized.contains("diffusiongemma")
             || normalized.contains("diffusion-gemma")
@@ -427,7 +459,9 @@ impl ModelProfile {
             supports_parallel_tools: false,
             supports_vision: true,
             default_max_output_tokens: Some(8192),
-            default_context_window: None, // let llama-server use model metadata
+            // The 26B A4B QAT production path passed repeatedly at a requested
+            // 35K context (35,072 effective) on the target 24 GB GPU.
+            default_context_window: Some(35000),
             max_context_window: Some(262144),
             parser_type: ParserType::Gemma4StateMachine,
             renderer_type: RendererType::Gemma4Chat,
@@ -439,10 +473,12 @@ impl ModelProfile {
                 "<tool_call|>".into(),
             ],
             allow_fallback_extraction: true,
-            default_presence_penalty: Some(1.0),
-            default_temperature: Some(1.0),
+            // Stable agent/tool defaults from the long native-string readiness
+            // and bounded project runs. A value of 0 disables presence pressure.
+            default_presence_penalty: Some(0.0),
+            default_temperature: Some(0.1),
             default_top_p: Some(0.95),
-            default_top_k: Some(64),
+            default_top_k: Some(20),
             default_min_p: Some(0.0),
             disable_thinking_for_tools: true,
         }
@@ -564,6 +600,10 @@ mod tests {
         assert_eq!(profile.parser_type, ParserType::QwenStateMachine);
         assert_eq!(profile.renderer_type, RendererType::QwenChat);
         assert!(profile.supports_vision);
+        assert_eq!(profile.default_context_window, Some(32768));
+        assert_eq!(profile.default_temperature, Some(0.7));
+        assert_eq!(profile.default_top_p, Some(0.8));
+        assert_eq!(profile.default_presence_penalty, Some(1.5));
     }
 
     #[test]
@@ -574,6 +614,20 @@ mod tests {
             assert_eq!(profile.tool_call_format, ToolCallFormat::QwenXml, "{name}");
             assert_eq!(profile.parser_type, ParserType::QwenStateMachine, "{name}");
         }
+    }
+
+    #[test]
+    fn qwen36_keeps_stable_sampler_defaults_with_qwen35_architecture() {
+        let profile = ModelProfile::detect_with_arch("Qwen3.6-27B-UD-Q4_K_XL.gguf", Some("qwen35"));
+        assert_eq!(profile.family, ModelFamily::Qwen3_5);
+        assert_eq!(profile.default_context_window, Some(35000));
+        assert_eq!(profile.default_max_output_tokens, Some(8192));
+        assert_eq!(profile.default_presence_penalty, Some(0.0));
+        assert_eq!(profile.default_temperature, Some(0.1));
+        assert_eq!(profile.default_top_p, Some(0.95));
+        assert_eq!(profile.default_top_k, Some(20));
+        assert_eq!(profile.default_min_p, Some(0.0));
+        assert!(profile.disable_thinking_for_tools);
     }
 
     #[test]
@@ -602,7 +656,15 @@ mod tests {
         assert_eq!(profile.parser_type, ParserType::Gemma4StateMachine);
         assert_eq!(profile.tool_call_format, ToolCallFormat::Gemma4Native);
         assert!(profile.supports_vision);
+        assert_eq!(profile.default_context_window, Some(35000));
         assert_eq!(profile.max_context_window, Some(262144));
+        assert_eq!(profile.default_max_output_tokens, Some(8192));
+        assert_eq!(profile.default_presence_penalty, Some(0.0));
+        assert_eq!(profile.default_temperature, Some(0.1));
+        assert_eq!(profile.default_top_p, Some(0.95));
+        assert_eq!(profile.default_top_k, Some(20));
+        assert_eq!(profile.default_min_p, Some(0.0));
+        assert!(profile.disable_thinking_for_tools);
     }
 
     #[test]
@@ -648,6 +710,33 @@ mod tests {
     #[test]
     fn detect_qwen3_6_27b_plain_gguf_as_vision_capable() {
         let profile = ModelProfile::detect("Qwen3.6-27B-UD-IQ3_XXS.gguf");
+        assert!(profile.supports_vision);
+    }
+
+    #[test]
+    fn qwen3_8_27b_uses_agent_stability_defaults() {
+        let profile = ModelProfile::detect("Qwen3.8-27B-Q4_K_M.gguf");
+        assert_eq!(profile.family, ModelFamily::Qwen3);
+        assert_eq!(profile.parser_type, ParserType::QwenStateMachine);
+        assert_eq!(profile.renderer_type, RendererType::QwenChat);
+        assert!(!profile.supports_parallel_tools);
+        assert!(profile.supports_vision);
+        assert_eq!(profile.default_context_window, Some(35000));
+        assert_eq!(profile.max_context_window, Some(262144));
+        assert_eq!(profile.default_max_output_tokens, Some(8192));
+        assert_eq!(profile.default_temperature, Some(0.1));
+        assert_eq!(profile.default_top_p, Some(0.95));
+        assert_eq!(profile.default_top_k, Some(20));
+        assert_eq!(profile.default_min_p, Some(0.0));
+        assert_eq!(profile.default_presence_penalty, Some(0.0));
+        assert!(profile.disable_thinking_for_tools);
+        assert!(!profile.stop_markers.is_empty());
+    }
+
+    #[test]
+    fn future_qwen_filename_defers_to_authoritative_unified_architecture() {
+        let profile = ModelProfile::detect_with_arch("Qwen3.8-27B-Q4_K_M.gguf", Some("qwen35"));
+        assert_eq!(profile.family, ModelFamily::Qwen3_5);
         assert!(profile.supports_vision);
     }
 

@@ -71,6 +71,9 @@ const SUPPORTED_ENDPOINTS = [
   { method: "POST", path: "/v1/messages" },
   { method: "POST", path: "/v1/embeddings" },
   { method: "POST", path: "/v1/rerank" },
+  { method: "GET", path: "/v1/images/capabilities" },
+  { method: "GET", path: "/v1/images/generations" },
+  { method: "POST", path: "/v1/images/generations" },
   { method: "GET", path: "/v1/context/status" },
   { method: "GET", path: "/v1/runtime/status" },
   { method: "GET", path: "/v1/runtime/doctor" },
@@ -458,6 +461,24 @@ function exampleList(activeModel: string | null, selectedModel: string | null): 
     { label: "Load Model", method: "POST", path: "/v1/models/load", body: JSON.stringify({ model: modelName }, null, 2), description: "Start loading a model in the background." },
     { label: "Unload", method: "POST", path: "/v1/models/unload", body: "{}", description: "Unload the active backend model." },
     { label: "Chat", method: "POST", path: "/v1/chat/completions", body: JSON.stringify({ model: modelName, messages: [{ role: "user", content: "Reply with exactly: InferenceBridge OK" }], temperature: 0.2, stream: false }, null, 2), description: "Run a standard OpenAI-compatible chat completion request." },
+    { label: "Image Capability", method: "GET", path: "/v1/images/capabilities", description: "Discover whether the Qwen image engine is ready and currently available." },
+    { label: "Image Jobs", method: "GET", path: "/v1/images/generations", description: "Read the active job, FIFO waiting queue, and recent image history." },
+    {
+      label: "Queue Image",
+      method: "POST",
+      path: "/v1/images/generations",
+      body: JSON.stringify({
+        prompt: "A polished technical illustration of a local AI runtime",
+        size: "1024x1024",
+        quality: "quality",
+        async: true,
+        metadata: {
+          client: "api-editor",
+          correlation_id: "manual:image:test",
+        },
+      }, null, 2),
+      description: "Submit a visible asynchronous image job. Add an Idempotency-Key header for retry-safe clients.",
+    },
   ];
 }
 

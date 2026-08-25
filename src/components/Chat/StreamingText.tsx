@@ -1,5 +1,6 @@
 import { MarkdownContent } from "./MarkdownContent";
 import { ReasoningPanel } from "./ReasoningPanel";
+import { stripToolEnvelopesForDisplay } from "../../lib/conversationUi";
 
 interface Props {
   text: string;
@@ -8,6 +9,7 @@ interface Props {
 }
 
 export function StreamingText({ text, reasoning = "", onOpenHtml }: Props) {
+  const visibleText = stripToolEnvelopesForDisplay(text);
   return (
     <article className="flex gap-3 py-4">
       <div className="ib-brand-mark mt-0.5 h-7 w-7 text-[9px]">IB</div>
@@ -17,9 +19,9 @@ export function StreamingText({ text, reasoning = "", onOpenHtml }: Props) {
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
         </div>
         {reasoning && <ReasoningPanel reasoning={reasoning} live />}
-        {text ? (
+        {visibleText ? (
           <div className="relative">
-            <MarkdownContent content={text} onOpenHtml={onOpenHtml} />
+            <MarkdownContent content={visibleText} onOpenHtml={onOpenHtml} />
             <span className="ml-1 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-white/70 align-text-bottom" />
           </div>
         ) : !reasoning ? (

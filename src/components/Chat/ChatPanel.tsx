@@ -15,15 +15,20 @@ import {
 import type {
   ImageGenerationCapabilityStatus,
   ImageGenerationProgress,
+  ImageJobEvent,
+  ImageJobRecord,
+  ImageQueueSnapshot,
   ImageSizePreset,
   MessageInfo,
   ModelInfo,
   ProcessStatusInfo,
 } from "../../lib/types";
 import {
+  cancelImageJob,
   cancelImageGeneration,
   generateImage,
   getImageGenerationStatus,
+  getImageJobs,
   type SamplingParams,
 } from "../../lib/tauri";
 import { readSamplingSettings, recommendedLoadPresets } from "../../lib/modelLoadProfiles";
@@ -39,6 +44,7 @@ import { ModelArtwork, modelDisplayName } from "../Model/modelPresentation";
 import { MessageBubble } from "./MessageBubble";
 import { StreamingText } from "./StreamingText";
 import { CanvasPanel, type CanvasVersion } from "./CanvasPanel";
+import { DesktopToolControls } from "./DesktopToolControls";
 
 interface Props {
   messages: MessageInfo[];
@@ -68,6 +74,7 @@ interface Props {
   creatingSession: boolean;
   onCreateSession: () => void;
   onOpenModelPicker: (trigger: HTMLElement | null) => void;
+  onConfigureVision?: (trigger: HTMLElement | null) => void;
   onOpenImageSettings: () => void;
 }
 
@@ -100,6 +107,7 @@ export function ChatPanel({
   creatingSession,
   onCreateSession,
   onOpenModelPicker,
+  onConfigureVision,
   onOpenImageSettings,
 }: Props) {
   const [input, setInput] = useState("");
@@ -116,6 +124,7 @@ export function ChatPanel({
   const [canvasOpen, setCanvasOpen] = useState(false);
   const [followingOutput, setFollowingOutput] = useState(true);
   const [imageProgress, setImageProgress] = useState<ImageGenerationProgress | null>(null);
+  const [imageQueue, setImageQueue] = useState<ImageQueueSnapshot | null>(null);
   const [imageCapability, setImageCapability] = useState<ImageGenerationCapabilityStatus | null>(null);
   const [imageControlsOpen, setImageControlsOpen] = useState(false);
   const [imageSubmitting, setImageSubmitting] = useState(false);
@@ -177,7 +186,7 @@ export function ChatPanel({
       primaryAction === "send_message"
         ? !!input.trim() || !!image
         : primaryAction === "generate_image"
-          ? !!input.trim() && !image
+          ? !!input.trim()
           : false
     );
   const sendDisabledReason = isStreaming
@@ -190,9 +199,7 @@ export function ChatPanel({
           ? "Select a conversation before sending"
           : primaryAction === "unavailable"
             ? "Set up image generation in Settings"
-            : primaryAction === "generate_image" && image
-              ? "Remove the attachment before generating an image"
-              : !input.trim() && !image
+            : !input.trim() && !image
                 ? primaryAction === "generate_image"
                   ? "Describe the image you want to generate"
                   : "Enter a message or attach an image"
@@ -244,6 +251,7 @@ export function ChatPanel({
     setImagePreview(null);
     setComposerError(null);
     setControlsOpen(false);
+    setImageProgress(null);
     updateFollowingOutput(true);
     lastScrollTopRef.current = 0;
     const frame = window.requestAnimationFrame(() => scrollToLatest(false));
@@ -286,6 +294,13 @@ export function ChatPanel({
         .catch(() => {
           // The browser-only Vite preview has no native image runtime.
         });
+      void getImageJobs()
+        .then((snapshot) => {
+          if (mounted) setImageQueue(snapshot);
+        })
+        .catch(() => {
+          // The browser-only Vite preview has no native image runtime.
+        });
     };
     refreshCapability();
     window.addEventListener("ib-image-settings-updated", refreshCapability);
@@ -295,10 +310,25 @@ export function ChatPanel({
       if (mounted) stopListening = unlisten;
       else unlisten();
     });
+    let stopQueueListening: (() => void) | undefined;
+    void listen<ImageJobEvent>("image-jobs-updated", (event) => {
+      if (!mounted) return;
+      setImageQueue(event.payload.snapshot);
+      if (event.payload.kind === "queue.blocked") {
+        setComposerError(
+          event.payload.job?.error ??
+            "The image queue stopped because the chat model could not be restored. Load the chat model again to clear the fault.",
+        );
+      }
+    }).then((unlisten) => {
+      if (mounted) stopQueueListening = unlisten;
+      else unlisten();
+    });
 
     return () => {
       mounted = false;
       stopListening?.();
+      stopQueueListening?.();
       window.removeEventListener("ib-image-settings-updated", refreshCapability);
     };
   }, []);
@@ -318,6 +348,15 @@ export function ChatPanel({
     if (!imageProgress || imageProgress.done) return undefined;
     const timer = window.setInterval(() => setImageClock(Date.now()), 1_000);
     return () => window.clearInterval(timer);
+  }, [imageProgress?.done, imageProgress?.job_id]);
+
+  useEffect(() => {
+    if (!imageProgress?.done) return undefined;
+    const completedJobId = imageProgress.job_id;
+    const timer = window.setTimeout(() => {
+      setImageProgress((current) => current?.job_id === completedJobId ? null : current);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
   }, [imageProgress?.done, imageProgress?.job_id]);
 
   useEffect(() => {
@@ -358,8 +397,8 @@ export function ChatPanel({
       setComposerError("Only image attachments are supported in chat.");
       return;
     }
-    if (file.size > 16 * 1024 * 1024) {
-      setComposerError("Images must be 16 MB or smaller.");
+    if (file.size > 15 * 1024 * 1024) {
+      setComposerError("Images must be 15 MB or smaller.");
       return;
     }
 
@@ -451,6 +490,10 @@ export function ChatPanel({
       sampling_method: options.sampler,
       seed: options.seed,
       negative_prompt: options.negativePrompt || null,
+      reference_image: imagePreview,
+      use_attached_image: !!imagePreview,
+      reference_strength: imagePreview ? 0.55 : null,
+      visual_type: "image",
     }).then(
       (result) => {
         if (result.error) setComposerError(result.error);
@@ -470,7 +513,7 @@ export function ChatPanel({
       const defaultSize =
         imageCapability?.size_presets.find((preset) => preset.id === "recommended_square") ??
         imageCapability?.size_presets[0];
-      if (!trimmed || image || !defaultSize) return;
+      if (!trimmed || !defaultSize) return;
       handleGenerateImage({
         size: defaultSize,
         steps: 50,
@@ -616,9 +659,20 @@ export function ChatPanel({
             {imageProgress && (
               <ImageGenerationProgressCard
                 progress={imageProgress}
+                job={imageQueue?.active_job ?? null}
                 receivedAt={imageProgressReceivedAt}
                 onCancel={() => {
-                  void cancelImageGeneration();
+                  const activeJobId = imageQueue?.active_job?.id;
+                  if (activeJobId) void cancelImageJob(activeJobId);
+                  else void cancelImageGeneration();
+                }}
+              />
+            )}
+            {!!imageQueue?.queued_jobs.length && (
+              <ImageQueueCard
+                snapshot={imageQueue}
+                onCancel={(jobId) => {
+                  void cancelImageJob(jobId);
                 }}
               />
             )}
@@ -646,8 +700,20 @@ export function ChatPanel({
         <div className="shrink-0 px-3 pb-3 pt-2 sm:px-6 sm:pb-4">
           <div className="mx-auto w-full max-w-[var(--content-max)]">
             {(error || composerError) && (
-              <div className="mb-2 rounded-lg border border-rose-400/20 bg-rose-950/25 px-3 py-2 text-xs leading-5 text-rose-200">
-                {composerError ?? error}
+              <div className="mb-2 flex items-center gap-3 rounded-lg border border-rose-400/20 bg-rose-950/25 px-3 py-2 text-xs leading-5 text-rose-200">
+                <span className="min-w-0 flex-1">{composerError ?? error}</span>
+                {composerError === loadedModelVisionStatusText && onConfigureVision && (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-md border border-rose-300/20 bg-white/5 px-2.5 py-1 font-semibold text-rose-100 transition hover:bg-white/10"
+                    onClick={(event) => {
+                      setComposerError(null);
+                      onConfigureVision(event.currentTarget);
+                    }}
+                  >
+                    Reload with projector
+                  </button>
+                )}
               </div>
             )}
 
@@ -697,13 +763,26 @@ export function ChatPanel({
                     <div className="truncate text-xs font-medium text-[var(--text-0)]">
                       {image?.name || "Pasted image"}
                     </div>
-                    <div className={`mt-1 text-[11px] ${loadedModelSupportsVision ? "text-emerald-300" : "text-amber-300"}`}>
+                    <div className={`mt-1 text-[11px] ${
+                      loadedModelSupportsVision || imageCapability?.ready ? "text-emerald-300" : "text-amber-300"
+                    }`}>
                       {loadedModelSupportsVision
                         ? "Vision ready"
+                        : imageCapability?.ready
+                          ? "Ready as a Qwen image reference"
                         : loadedModelVisionConfigured
                           ? "Projector not attached"
                           : "Vision model required"}
                     </div>
+                    {!loadedModelSupportsVision && loadedModelVisionConfigured && onConfigureVision && (
+                      <button
+                        type="button"
+                        className="mt-1.5 text-[10px] font-semibold text-emerald-300 underline decoration-emerald-400/40 underline-offset-2 hover:text-emerald-200"
+                        onClick={(event) => onConfigureVision(event.currentTarget)}
+                      >
+                        Reload with projector
+                      </button>
+                    )}
                     {image && <div className="mt-1 text-[10px] text-[var(--text-3)]">{(image.size / 1024).toFixed(image.size >= 1024 * 1024 ? 0 : 1)} KB · {image.type || "image"}</div>}
                   </div>
                 </div>
@@ -737,13 +816,13 @@ export function ChatPanel({
                     accept="image/*"
                     className="hidden"
                     onChange={handleImageChange}
-                    disabled={isStreaming || !hasModel}
+                    disabled={isStreaming || (!hasModel && !imageCapability?.ready)}
                   />
                   <IconButton
                     label="Attach image"
                     size="md"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={isStreaming || !hasModel}
+                    disabled={isStreaming || (!hasModel && !imageCapability?.ready)}
                   >
                     <Paperclip size={18} />
                   </IconButton>
@@ -799,6 +878,12 @@ export function ChatPanel({
                       />
                     )}
                   </div>
+
+                  <DesktopToolControls
+                    sessionId={sessionId ?? null}
+                    modelSupportsTools={!!loadedModelInfo?.supports_tools}
+                    busy={isStreaming}
+                  />
 
                   {(activePreset || hasCustomSampling || showThinking) && (
                     <span className="ml-1 hidden max-w-[240px] truncate text-[11px] text-[var(--text-2)] sm:inline">
@@ -1068,10 +1153,12 @@ function ImageGenerationControls({
 
 function ImageGenerationProgressCard({
   progress,
+  job,
   receivedAt,
   onCancel,
 }: {
   progress: ImageGenerationProgress;
+  job: ImageJobRecord | null;
   receivedAt: number;
   onCancel: () => void;
 }) {
@@ -1118,6 +1205,13 @@ function ImageGenerationProgressCard({
               <div className={`mt-0.5 text-xs ${failed ? "text-rose-200" : "text-[var(--text-2)]"}`}>
                 {statusText}
               </div>
+              {job && (
+                <div className="mt-1 text-[10px] text-[var(--text-3)]">
+                  {job.source === "api" ? job.client || "API client" : job.source.replace("_", " ")}
+                  {job.has_reference_image ? " · reference image" : ""}
+                  {job.correlation_id ? ` · ${job.correlation_id}` : ""}
+                </div>
+              )}
             </div>
             {!progress.done && (
               <Button variant="ghost" size="sm" icon={<Square size={11} />} onClick={onCancel}>
@@ -1158,6 +1252,57 @@ function ImageGenerationProgressCard({
             </div>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+function ImageQueueCard({
+  snapshot,
+  onCancel,
+}: {
+  snapshot: ImageQueueSnapshot;
+  onCancel: (jobId: string) => void;
+}) {
+  return (
+    <div className="my-5 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-4" aria-live="polite">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <div className="text-sm font-semibold text-[var(--text-0)]">Image queue</div>
+          <div className="mt-0.5 text-xs text-[var(--text-2)]">
+            {snapshot.queued_jobs.length} waiting · one GPU image job runs at a time
+          </div>
+        </div>
+        <div className="rounded-full border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-2)]">
+          {snapshot.queued_jobs.length}/{snapshot.capacity} queued
+        </div>
+      </div>
+      <div className="mt-3 space-y-2">
+        {snapshot.queued_jobs.map((job) => (
+          <div
+            key={job.id}
+            className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-black/10 px-3 py-2.5"
+          >
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-400/10 text-xs font-semibold text-violet-200">
+              {job.queue_position}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-xs font-medium text-[var(--text-0)]" title={job.prompt}>
+                {job.prompt}
+              </div>
+              <div className="mt-0.5 text-[10px] text-[var(--text-2)]">
+                {job.message}
+                {job.source === "api" && (
+                  <> · {job.client || "API client"}</>
+                )}
+                {job.has_reference_image && <> · reference image</>}
+              </div>
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => onCancel(job.id)}>
+              Cancel
+            </Button>
+          </div>
+        ))}
       </div>
     </div>
   );

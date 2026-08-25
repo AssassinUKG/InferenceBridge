@@ -1,4 +1,4 @@
-export const TESS_QWEN_RECOMMENDED_CONTEXT = 32_768;
+export const TESS_QWEN_RECOMMENDED_CONTEXT = 35_000;
 
 export interface LoadProfileModel {
   filename: string;
@@ -24,7 +24,7 @@ export interface SamplingSettings {
 }
 
 export interface RecommendedLoadPreset {
-  id: "general-thinking" | "precise-coding" | "tools-direct";
+  id: "general-thinking" | "precise-coding" | "tools-direct" | "agent-stability";
   name: string;
   description: string;
   reasoningMode: "on" | "off";
@@ -32,6 +32,45 @@ export interface RecommendedLoadPreset {
   sampling: SamplingSettings;
   parallelSlots: number | null;
 }
+
+export type ReasoningDepthId = "deep" | "balanced" | "direct" | "agent";
+
+export interface OfficialSettingOption {
+  id: ReasoningDepthId;
+  label: string;
+  description: string;
+  presetId: RecommendedLoadPreset["id"];
+}
+
+/// User-facing reasoning depth choices backed by the published Tess/Qwen
+/// sampler profiles below. "Agent" is kept as an explicit low-variance mode
+/// because it is useful for tool-loop benchmarking even though reasoning is off.
+export const OFFICIAL_SETTING_OPTIONS: readonly OfficialSettingOption[] = [
+  {
+    id: "deep",
+    label: "Deep",
+    description: "Full thinking for broad and multi-step work.",
+    presetId: "general-thinking",
+  },
+  {
+    id: "balanced",
+    label: "Balanced",
+    description: "Focused reasoning for coding and exact work.",
+    presetId: "precise-coding",
+  },
+  {
+    id: "direct",
+    label: "Direct",
+    description: "Fast answers and reliable serial tool calls.",
+    presetId: "tools-direct",
+  },
+  {
+    id: "agent",
+    label: "Agent",
+    description: "Lowest-variance autonomous tool operation.",
+    presetId: "agent-stability",
+  },
+];
 
 const TESS_QWEN_PRESETS: readonly RecommendedLoadPreset[] = [
   {
@@ -82,6 +121,22 @@ const TESS_QWEN_PRESETS: readonly RecommendedLoadPreset[] = [
     },
     parallelSlots: 1,
   },
+  {
+    id: "agent-stability",
+    name: "Agent Stability",
+    description: "Lowest-variance serial tool calls for autonomous workers and readiness tests.",
+    reasoningMode: "off",
+    contextSize: TESS_QWEN_RECOMMENDED_CONTEXT,
+    sampling: {
+      temperature: 0.1,
+      topP: 0.95,
+      topK: 20,
+      minP: 0,
+      presencePenalty: 0,
+      repeatPenalty: 1,
+    },
+    parallelSlots: 1,
+  },
 ];
 
 export function isTessQwenModel(model: Pick<LoadProfileModel, "filename" | "family" | "gguf_architecture">) {
@@ -95,10 +150,15 @@ export function isTessQwenModel(model: Pick<LoadProfileModel, "filename" | "fami
     filename.includes("qwen3.6") ||
     filename.includes("qwen3_6") ||
     filename.includes("qwen3-6") ||
+    filename.includes("qwen3.8") ||
+    filename.includes("qwen3_8") ||
+    filename.includes("qwen3-8") ||
     family.includes("qwen35") ||
     family.includes("qwen36") ||
+    family.includes("qwen38") ||
     architecture.includes("qwen35") ||
-    architecture.includes("qwen36")
+    architecture.includes("qwen36") ||
+    architecture.includes("qwen38")
   );
 }
 
@@ -107,7 +167,98 @@ export function recommendedLoadPresets(model: LoadProfileModel): readonly Recomm
 }
 
 export function defaultRecommendedLoadPreset(model: LoadProfileModel) {
-  return recommendedLoadPresets(model).find((preset) => preset.id === "tools-direct") ?? null;
+  const defaultId = isQwen38ModelName(model.filename) ? "agent-stability" : "tools-direct";
+  // Qwen3.8 is the locally validated agent runtime. Older unified Qwen/Tess
+  // models retain their existing Direct default instead of inheriting a newer
+  // generation's tuning solely because they share an architecture identifier.
+  return recommendedLoadPresets(model).find((preset) => preset.id === defaultId) ?? null;
+}
+
+export function officialPresetForDepth(model: LoadProfileModel, depth: ReasoningDepthId) {
+  const option = OFFICIAL_SETTING_OPTIONS.find((candidate) => candidate.id === depth);
+  if (!option) return null;
+  return recommendedLoadPresets(model).find((preset) => preset.id === option.presetId) ?? null;
+}
+
+export function matchRecommendedLoadPreset(
+  model: LoadProfileModel,
+  args: readonly string[],
+  reasoningMode?: string | null,
+) {
+  return recommendedLoadPresets(model).find(
+    (preset) =>
+      (!reasoningMode || reasoningMode === "auto" || preset.reasoningMode === reasoningMode) &&
+      samplingArgsMatch(args, preset.sampling),
+  ) ?? null;
+}
+
+export function speculationTypeIsEnabled(value: string | null | undefined) {
+  const normalized = value?.trim().toLowerCase() ?? "";
+  return !!normalized && !["disabled", "off", "none"].includes(normalized);
+}
+
+export type MtpLoadMode = "off" | "self" | "companion";
+
+export function defaultMtpSettings(supportsMtp: boolean) {
+  return {
+    speculativeEnabled: supportsMtp,
+    draftModelPath: "",
+    specType: "draft-mtp",
+    specDraftNMax: supportsMtp ? 2 : 0,
+  } as const;
+}
+
+export function mtpLoadMode(
+  speculativeEnabled: boolean,
+  draftModelPath: string | null | undefined,
+): MtpLoadMode {
+  if (!speculativeEnabled) return "off";
+  return draftModelPath?.trim() ? "companion" : "self";
+}
+
+function normalizedModelIdentity(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+export function isQwen38ModelName(value: string) {
+  return normalizedModelIdentity(value).includes("qwen38");
+}
+
+function parameterScale(value: string) {
+  return value.match(/(?:^|[^\d.])(\d+(?:\.\d+)?)b(?:[^a-z]|$)/i)?.[1] ?? null;
+}
+
+function looksLikeMtpCompanion(value: string) {
+  const filename = value.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  return /(?:^|[-_.])mtp(?:[-_.]|$)/.test(filename);
+}
+
+/**
+ * Guard the easy companion-MTP path against the most common bad pairing:
+ * attaching a full/random draft model or a different Qwen generation/size.
+ * The Rust launch validator repeats this check so API callers cannot bypass it.
+ */
+export function mtpCompanionValidationError(targetModelName: string, draftPath: string) {
+  const draft = draftPath.trim();
+  if (!draft) return "Choose a matching MTP companion GGUF.";
+  if (!draft.toLowerCase().endsWith(".gguf")) return "The MTP companion must be a GGUF file.";
+  if (!looksLikeMtpCompanion(draft)) {
+    return "Choose an MTP-only companion GGUF, not another full chat model.";
+  }
+
+  if (isQwen38ModelName(targetModelName)) {
+    const draftName = draft.split(/[\\/]/).pop() ?? draft;
+    if (!isQwen38ModelName(draftName)) {
+      return "Qwen3.8 requires a Qwen3.8 MTP companion from the same model release.";
+    }
+    const targetScale = parameterScale(targetModelName);
+    const draftScale = parameterScale(draftName);
+    if (targetScale && draftScale !== targetScale) {
+      return `This target is ${targetScale}B; choose the matching Qwen3.8 ${targetScale}B MTP companion.`;
+    }
+  }
+
+  return null;
 }
 
 export function recommendedContextForModel(model: LoadProfileModel, advertisedContext: number) {

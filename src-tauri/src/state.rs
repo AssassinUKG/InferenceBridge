@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use tauri::Emitter;
+use tokio::sync::broadcast;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,9 @@ use crate::config::AppConfig;
 use crate::context::tracker::ContextStatus;
 use crate::engine::process::{LaunchPreview, LlamaProcess, SamplingDefaults};
 use crate::engine::scheduler::RequestScheduler;
+use crate::image_generation::queue::{
+    load_recovered_records, ImageJobEvent, ImageJobRecord, QueuedImageWork,
+};
 use crate::image_generation::ImageGenerationProgress;
 use crate::models::overrides::ModelProfileOverride;
 use crate::models::profiles::ModelProfile;
@@ -132,6 +136,7 @@ pub struct AppState {
     pub model_registry: ModelRegistry,
     pub session_db: Mutex<SessionDb>,
     pub loaded_model: Option<String>,
+    pub loaded_model_ref: Option<crate::models::runtime_ref::RuntimeModelRef>,
     pub loading_generation: u64,
     pub previous_model: Option<String>,
     pub generation_cancel: CancellationToken,
@@ -164,6 +169,12 @@ pub struct AppState {
     pub image_generation_cancel: CancellationToken,
     pub image_generation_mutex: Arc<AsyncMutex<()>>,
     pub image_generation_exclusive: Arc<AtomicBool>,
+    pub image_job_queue: VecDeque<QueuedImageWork>,
+    pub image_job_records: VecDeque<ImageJobRecord>,
+    pub image_job_revision: u64,
+    pub image_job_events: broadcast::Sender<ImageJobEvent>,
+    pub image_queue_worker_running: bool,
+    pub image_queue_blocked_reason: Option<String>,
     pub cumulative_metrics: CumulativeMetrics,
 }
 
@@ -193,12 +204,16 @@ impl AppState {
         if !config.process.llama_diffusion_cli_path.trim().is_empty() {
             process.set_diffusion_cli_path(config.process.llama_diffusion_cli_path.clone().into());
         }
+        let (image_job_events, _) = broadcast::channel(256);
+        let (image_job_records, image_job_revision) =
+            load_recovered_records(config.image_generation.max_queued_jobs);
         Ok(Self {
             config,
             process,
             model_registry: ModelRegistry::new(),
             session_db: Mutex::new(session_db),
             loaded_model: None,
+            loaded_model_ref: None,
             loading_generation: 0,
             previous_model: None,
             generation_cancel: CancellationToken::new(),
@@ -231,6 +246,12 @@ impl AppState {
             image_generation_cancel: CancellationToken::new(),
             image_generation_mutex: Arc::new(AsyncMutex::new(())),
             image_generation_exclusive: Arc::new(AtomicBool::new(false)),
+            image_job_queue: VecDeque::new(),
+            image_job_records,
+            image_job_revision,
+            image_job_events,
+            image_queue_worker_running: false,
+            image_queue_blocked_reason: None,
             cumulative_metrics: CumulativeMetrics::default(),
         })
     }

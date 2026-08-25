@@ -17,12 +17,17 @@ import type {
   ImageGenerationPreview,
   ImageGenerationRequest,
   ImageGenerationResult,
+  ImageJobRecord,
+  ImageQueueSnapshot,
+  ImageSwapCertificationReport,
   LlamaServerInfo,
   LogEntry,
   MessageInfo,
   ModelInfo,
   ProcessStatusInfo,
   RuntimePackInfo,
+  DesktopToolSettings,
+  ToolApprovalRequest,
   RuntimeDoctorReport,
   ServerInfo,
   SessionInfo,
@@ -64,6 +69,15 @@ export const generateImage = (request: ImageGenerationRequest) =>
 export const cancelImageGeneration = () =>
   invoke<void>("cancel_image_generation");
 
+export const getImageJobs = () =>
+  invoke<ImageQueueSnapshot>("get_image_jobs");
+
+export const cancelImageJob = (jobId: string) =>
+  invoke<ImageJobRecord>("cancel_image_job", { jobId });
+
+export const certifyImageModelSwap = () =>
+  invoke<ImageSwapCertificationReport>("certify_image_model_swap");
+
 export const readGeneratedImageDataUrl = (path: string) =>
   invoke<string>("read_generated_image_data_url", { path });
 
@@ -91,8 +105,9 @@ export interface LoadModelOptions {
   mainGpu?: number;
   defragThold?: number;
   ropeFreqScale?: number;
-  cacheTypeK?: string;
-  cacheTypeV?: string;
+  kvCachePrecision?: import("./types").KvCachePrecision;
+  kvCacheTypeK?: import("./types").KvCacheType;
+  kvCacheTypeV?: import("./types").KvCacheType;
   kvUnified?: boolean;
   noWarmup?: boolean;
   ctxShift?: boolean;
@@ -137,8 +152,9 @@ export const loadModel = (modelName: string, options?: LoadModelOptions) =>
       mainGpu: options?.mainGpu,
       defragThold: options?.defragThold,
       ropeFreqScale: options?.ropeFreqScale,
-      cacheTypeK: options?.cacheTypeK,
-      cacheTypeV: options?.cacheTypeV,
+      kvCachePrecision: options?.kvCachePrecision,
+      kvCacheTypeK: options?.kvCacheTypeK,
+      kvCacheTypeV: options?.kvCacheTypeV,
       kvUnified: options?.kvUnified,
       noWarmup: options?.noWarmup,
       ctxShift: options?.ctxShift,
@@ -186,8 +202,9 @@ export const swapModel = (modelName?: string, options?: LoadModelOptions) =>
       mainGpu: options?.mainGpu,
       defragThold: options?.defragThold,
       ropeFreqScale: options?.ropeFreqScale,
-      cacheTypeK: options?.cacheTypeK,
-      cacheTypeV: options?.cacheTypeV,
+      kvCachePrecision: options?.kvCachePrecision,
+      kvCacheTypeK: options?.kvCacheTypeK,
+      kvCacheTypeV: options?.kvCacheTypeV,
       kvUnified: options?.kvUnified,
       noWarmup: options?.noWarmup,
       ctxShift: options?.ctxShift,
@@ -239,6 +256,9 @@ export const listRuntimePacks = () =>
 export const downloadLlamaBuild = (backend: string) =>
   invoke<string>("download_llama_build", { backend });
 
+export const rollbackLlamaBuild = () =>
+  invoke<string>("rollback_llama_build");
+
 // Settings
 
 export const getSettings = () => invoke<AppSettings>("get_settings");
@@ -289,6 +309,22 @@ export const sendMessage = (
   });
 
 export const stopGeneration = () => invoke<void>("stop_generation");
+
+export const getDesktopToolSettings = () =>
+  invoke<DesktopToolSettings>("get_desktop_tool_settings");
+
+export const updateDesktopToolSettings = (settings: DesktopToolSettings) =>
+  invoke<DesktopToolSettings>("update_desktop_tool_settings", { settings });
+
+export const respondDesktopToolApproval = (
+  requestId: string,
+  approved: boolean,
+) => invoke<void>("respond_desktop_tool_approval", {
+  requestId,
+  approved,
+});
+
+export type { ToolApprovalRequest };
 
 // Sessions
 
@@ -362,6 +398,8 @@ export interface HubQuant {
   size_gb: number;
   url: string;
   filename: string;
+  source_revision?: string | null;
+  file_oid?: string | null;
 }
 
 export interface HubModel {
@@ -396,6 +434,8 @@ export interface DownloadProgress {
   partial_path: string | null;
   supports_vision?: boolean | null;
   repo_id?: string | null;
+  source_revision?: string | null;
+  file_oid?: string | null;
   downloaded_bytes: number;
   total_bytes: number;
   percent: number;
@@ -414,6 +454,30 @@ export interface MetadataSyncSummary {
   updated_models: number;
 }
 
+export interface HubModelUpdateFile {
+  kind: "weight" | "projector" | "draft";
+  filename: string;
+  url: string;
+  size_bytes: number | null;
+  file_oid: string | null;
+  local_path: string | null;
+  update_available: boolean;
+  missing: boolean;
+  verified_current: boolean;
+}
+
+export interface HubModelUpdateStatus {
+  model_name: string;
+  repo_id: string;
+  remote_revision: string;
+  installed_revision: string | null;
+  update_available: boolean;
+  total_download_bytes: number;
+  verification_performed: boolean;
+  reason: string;
+  files: HubModelUpdateFile[];
+}
+
 export const searchHubModels = (query: string, offset: number = 0, sort?: string, tag?: string | null) =>
   invoke<HubModel[]>("search_hub_models", { query, offset, sort, tag: tag ?? null });
 
@@ -430,12 +494,16 @@ export const downloadHubModel = (
   url: string,
   filename: string,
   supportsVision?: boolean,
-  repoId?: string
+  repoId?: string,
+  sourceRevision?: string,
+  fileOid?: string,
 ) => invoke<string>("download_hub_model", {
   url,
   filename,
   supportsVision,
   repoId,
+  sourceRevision,
+  fileOid,
 });
 
 export const listDownloads = () =>
@@ -455,6 +523,12 @@ export const getHubAccessStatus = () =>
 
 export const syncLocalModelMetadata = () =>
   invoke<MetadataSyncSummary>("sync_local_model_metadata");
+
+export const checkHubModelUpdate = (modelName: string) =>
+  invoke<HubModelUpdateStatus>("check_hub_model_update", { modelName });
+
+export const updateHubModelBundle = (modelName: string) =>
+  invoke<string>("update_hub_model_bundle", { modelName });
 
 export const getHfSidecarCacheStatus = () =>
   invoke<HfSidecarCacheStatus[]>("get_hf_sidecar_cache_status");

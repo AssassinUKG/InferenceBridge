@@ -258,6 +258,7 @@ function menuActions(
     ["models", "Open Models", Boxes],
     ["browse", "Open Model Hub", Search],
     ["benchmark", "Open Benchmarks", Gauge],
+    ["images", "Open Image Jobs", Image],
     ["settings", "Open Settings", Settings],
   ];
   actions.push({

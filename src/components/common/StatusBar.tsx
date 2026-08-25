@@ -3,14 +3,17 @@ import type {
   ContextStatus,
   LoadProgress,
   ProcessStatusInfo,
+  RuntimePackInfo,
 } from "../../lib/types";
-import { Box, Braces, Database, TriangleAlert } from "lucide-react";
+import { Box, Braces, CircleArrowUp, Database, TriangleAlert } from "lucide-react";
 
 interface Props {
   processStatus: ProcessStatusInfo | null;
   contextStatus: ContextStatus;
   settings: AppSettings | null;
   loadProgress: LoadProgress | null;
+  runtimeUpdate: RuntimePackInfo | null;
+  onOpenRuntimeSettings: () => void;
 }
 
 function buildApiUrl(settings: AppSettings | null) {
@@ -21,7 +24,13 @@ function buildApiUrl(settings: AppSettings | null) {
   return `http://${host}:${settings.server_port}/v1`;
 }
 
-export function StatusBar({ processStatus, contextStatus, settings }: Props) {
+export function StatusBar({
+  processStatus,
+  contextStatus,
+  settings,
+  runtimeUpdate,
+  onOpenRuntimeSettings,
+}: Props) {
   const model = processStatus?.model ?? "No model loaded";
   const hasModel = !!processStatus?.model;
   const crashes = processStatus?.crash_count ?? 0;
@@ -73,7 +82,25 @@ export function StatusBar({ processStatus, contextStatus, settings }: Props) {
       )}
 
       {processStatus?.server_version && (
-        <span className="hidden text-[var(--text-3)] xl:inline">llama.cpp {processStatus.server_version}</span>
+        runtimeUpdate ? (
+          <button
+            type="button"
+            className="group hidden items-center gap-1.5 rounded px-1 py-0.5 text-[var(--text-3)] transition-colors hover:bg-emerald-400/10 hover:text-[var(--text-2)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400 xl:flex"
+            title={`${runtimeUpdate.name} update available: ${runtimeUpdate.installed_version ?? processStatus.server_version} → ${runtimeUpdate.latest_version}. Open Runtime settings.`}
+            aria-label={`llama.cpp ${processStatus.server_version}. Update ${runtimeUpdate.latest_version} available. Open Runtime settings.`}
+            onClick={onOpenRuntimeSettings}
+          >
+            <span>llama.cpp {processStatus.server_version}</span>
+            <CircleArrowUp
+              size={13}
+              strokeWidth={2.25}
+              className="shrink-0 text-emerald-400 drop-shadow-[0_0_4px_rgba(52,211,153,0.45)]"
+              aria-hidden="true"
+            />
+          </button>
+        ) : (
+          <span className="hidden text-[var(--text-3)] xl:inline">llama.cpp {processStatus.server_version}</span>
+        )
       )}
 
       {processStatus?.api_error && (

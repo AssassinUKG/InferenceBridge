@@ -54,10 +54,24 @@ pub struct LoadModelRequest {
     pub parallel_slots: Option<u32>,
     #[serde(default, alias = "mainGpu", alias = "main_gpu")]
     pub main_gpu: Option<i32>,
-    #[serde(default, alias = "cacheTypeK", alias = "cache_type_k")]
-    pub cache_type_k: Option<String>,
-    #[serde(default, alias = "cacheTypeV", alias = "cache_type_v")]
-    pub cache_type_v: Option<String>,
+    #[serde(default, alias = "kvCachePrecision", alias = "kv_cache_precision")]
+    pub kv_cache_precision: Option<String>,
+    #[serde(
+        default,
+        alias = "kvCacheTypeK",
+        alias = "kv_cache_type_k",
+        alias = "cacheTypeK",
+        alias = "cache_type_k"
+    )]
+    pub kv_cache_type_k: Option<String>,
+    #[serde(
+        default,
+        alias = "kvCacheTypeV",
+        alias = "kv_cache_type_v",
+        alias = "cacheTypeV",
+        alias = "cache_type_v"
+    )]
+    pub kv_cache_type_v: Option<String>,
     #[serde(default, alias = "kvUnified", alias = "kv_unified")]
     pub kv_unified: Option<bool>,
     #[serde(default, alias = "noWarmup", alias = "no_warmup")]
@@ -217,8 +231,9 @@ pub async fn load_model(
             cont_batching: req.cont_batching,
             parallel_slots: req.parallel_slots,
             main_gpu: req.main_gpu,
-            cache_type_k: req.cache_type_k.clone(),
-            cache_type_v: req.cache_type_v.clone(),
+            kv_cache_precision: req.kv_cache_precision.clone(),
+            cache_type_k: req.kv_cache_type_k.clone(),
+            cache_type_v: req.kv_cache_type_v.clone(),
             kv_unified: req.kv_unified,
             no_warmup: req.no_warmup,
             ctx_shift: req.ctx_shift,
@@ -335,8 +350,9 @@ mod tests {
                 "gpuLayers": -1,
                 "parallel_slots": 1,
                 "flashAttn": true,
+                "kvCachePrecision": "custom",
                 "cache_type_k": "q8_0",
-                "cacheTypeV": "q8_0",
+                "kvCacheTypeV": "f16",
                 "kvUnified": true,
                 "cont_batching": true,
                 "threads": 8,
@@ -352,8 +368,9 @@ mod tests {
         assert_eq!(request.gpu_layers, Some(-1));
         assert_eq!(request.parallel_slots, Some(1));
         assert_eq!(request.flash_attn, Some(true));
-        assert_eq!(request.cache_type_k.as_deref(), Some("q8_0"));
-        assert_eq!(request.cache_type_v.as_deref(), Some("q8_0"));
+        assert_eq!(request.kv_cache_precision.as_deref(), Some("custom"));
+        assert_eq!(request.kv_cache_type_k.as_deref(), Some("q8_0"));
+        assert_eq!(request.kv_cache_type_v.as_deref(), Some("f16"));
         assert_eq!(request.kv_unified, Some(true));
         assert_eq!(request.cont_batching, Some(true));
         assert_eq!(request.threads, Some(8));
