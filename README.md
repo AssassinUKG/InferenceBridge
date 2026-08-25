@@ -1,39 +1,40 @@
 # InferenceBridge
 
-InferenceBridge is a local LLM desktop app for running GGUF models on your own hardware with a shared OpenAI-compatible API and a clean desktop UI.
+[![CI](https://github.com/AssassinUKG/InferenceBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/AssassinUKG/InferenceBridge/actions/workflows/ci.yml)
 
-Built with Tauri (Rust) and React, it wraps `llama-server` from [llama.cpp](https://github.com/ggerganov/llama.cpp) and manages model discovery, downloads, loading, streaming chat, session history, and API serving in one app.
+InferenceBridge is a local AI workspace for running GGUF models on your own
+hardware. It combines a polished desktop chat, a managed
+[llama.cpp](https://github.com/ggml-org/llama.cpp) runtime, model and download
+management, permission-controlled agent tools, image generation, benchmarks,
+and a shared OpenAI-compatible API in one application.
+
+The Tauri (Rust) backend and React interface use the same live runtime state.
+Models loaded from the desktop are immediately available to API clients, while
+headless clients can keep the same IB instance running in the Windows
+notification area and reopen its interface whenever it is needed.
 
 ## Screenshots
 
-<!-- Chat interface with streaming response -->
-<div style="display: flex; gap: 20px; margin-bottom: 20px;">
-  <figure style="flex: 1; text-align: center;">
-    <figcaption>Chat window</figcaption>
-    <img src="docs/screenshots/chat.png" style="width: 100%;">
-  </figure>
+### Chat workspace
 
-  <figure style="flex: 1; text-align: center;">
-    <figcaption>Browse HF window</figcaption>
-    <img src="docs/screenshots/browse.png" style="width: 100%;">
-  </figure>
-</div>
+![InferenceBridge chat workspace with a loaded local model](docs/screenshots/chat.png)
 
-<div style="display: flex; gap: 20px;">
-  <figure style="flex: 1; text-align: center;">
-    <figcaption>Models window</figcaption>
-    <img src="docs/screenshots/models.png" style="width: 100%;">
-  </figure>
+| Model library and live model intelligence | Runtime, context, KV cache and MTP health |
+| :---: | :---: |
+| ![InferenceBridge model library](docs/screenshots/models.png) | ![InferenceBridge runtime health dashboard](docs/screenshots/context.png) |
 
-  <figure style="flex: 1; text-align: center;">
-    <figcaption>API window</figcaption>
-    <img src="docs/screenshots/api.png" style="width: 100%;">
-  </figure>
-</div>
+| Permission-controlled chat tools | Repeatable model and agent benchmarks |
+| :---: | :---: |
+| ![InferenceBridge chat tool permissions](docs/screenshots/tools.png) | ![InferenceBridge benchmark workspace](docs/screenshots/benchmarks.png) |
+
+| Shared image-generation queue | OpenAI-compatible API workspace |
+| :---: | :---: |
+| ![InferenceBridge Image Jobs workspace](docs/screenshots/image-jobs.png) | ![InferenceBridge API workspace](docs/screenshots/api.png) |
 
 ## Download
 
-Pre-built installers are available on the [Releases](../../releases) page.
+Pre-built installers are available on the
+[Releases](https://github.com/AssassinUKG/InferenceBridge/releases) page.
 
 | Platform | Status |
 | --- | --- |
@@ -45,29 +46,89 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
 
 ## Features
 
-- Browse and download GGUF models from Hugging Face, with restart-safe resumable transfers
-- Update chat templates and tokenizer/config metadata independently of model weights, with revision checks and rollback
-- Auto-detect local model directories and scan for `.gguf` files
-- Load and unload models from the GUI or API
-- Shared desktop UI and OpenAI-compatible API on the same local app state
-- Windows notification-area icon for GUI and headless service mode; launching
-  IB again opens the already-running instance instead of competing for its port
-- Streaming chat, session history, and context monitoring
-- Vision image paste support for compatible models
-- Validated Qwen-Image generation with reference images, measured progress, a dedicated Image Jobs workspace, and an OpenAI-style shared queue/API
-- Interactive in-app API editor and logs workspace
-- Optional API key protection for the public endpoint
+### Models and runtime
+
+- Discover local `.gguf` files automatically or add model folders explicitly.
+- Browse and download GGUF models from Hugging Face with restart-safe,
+  resumable transfers and a persistent Download Manager.
+- Filter models by reasoning, tool, vision, and loaded capabilities; compare GPU
+  fit, quantization quality, recommended context, architecture, sidecars, and
+  live runtime state before switching.
+- Download and update managed CUDA or CPU `llama-server` builds, with a visible
+  update indicator when a newer stable llama.cpp build is available.
+- Match vision projectors and native/external MTP companions to the correct
+  model family instead of attaching an incompatible sidecar.
+- Update chat templates, tokenizer/config metadata, processors, projectors, and
+  model weights independently. Revision-pinned verification, previews, and
+  rollback copies prevent silent model changes.
+
+### Chat and agent tools
+
+- Stream local chat with durable conversation history, Markdown, code,
+  mathematics, diagrams, image paste, and per-request generation controls.
+- Choose **Off**, **Read-only**, **Developer**, or **Custom** tools directly in
+  the composer. Tools stay unavailable until an approved project folder is set.
+- Read, list, search, and inspect local files; inspect Git status/diffs; fetch a
+  bounded public URL; write files; or run a command under the selected policy.
+- Keep filesystem access inside approved folders by default, block known secret
+  and credential paths, and require approval for network, write, and terminal
+  calls. A clearly warned full-access override is available for trusted local
+  sessions and remains off by default.
+- Follow the complete tool loop: model request, visible approval/status card,
+  local execution, result returned to the model, and a final answer. Calls are
+  serial and bounded for reliable Qwen-family agent use.
+- Pick the current project folder with the Windows folder browser and see the
+  active path in the chat composer.
+
+### Runtime insight, images, and APIs
+
+- See sampler health, reasoning continuity, live context pressure, KV-cache
+  precision, MTP status, GPU memory, token counts, and measured tokens/second
+  in the Context workspace.
+- Apply the tested official model profile or launch a benchmark directly from
+  runtime health. The benchmark matrix covers speed, prompt evaluation,
+  context recall, reasoning, coding, tool behavior, samplers, context sizes,
+  and MTP depth.
+- Use compatible vision models by pasting or attaching images after IB verifies
+  that the correct projector is active.
+- Generate images through the chat tool or API with reference images, measured
+  progress, cancellation, chat restoration, and one shared FIFO Image Jobs
+  queue for IB, HelixClaw, Mauler, and other clients.
+- Serve OpenAI-compatible Chat Completions, Responses, Completions, Embeddings,
+  and Images APIs plus an Anthropic Messages-compatible endpoint from the same
+  loaded model.
+- Inspect API routes, launch arguments, logs, raw prompts, parse traces, and
+  runtime diagnostics from the built-in developer workspace.
+- Protect the public endpoint with an optional API key.
+- Keep GUI and headless service modes visible through the Windows notification
+  area. Starting IB again reopens the existing instance instead of competing
+  for its API port.
 
 ## Quick Start
 
-1. Download and install the latest release from [Releases](../../releases).
+1. Download and install the latest release from
+   [Releases](https://github.com/AssassinUKG/InferenceBridge/releases).
 2. Open the app and go to `Settings > llama-server`.
 3. Download the managed `llama-server` build for your machine.
-4. Add or scan model directories, or download a model from the Browse tab.
+4. Add or scan model directories, or download a model from **Model Hub**.
 5. Load a model from the Models tab.
 6. Chat in the app or point external tools at `http://127.0.0.1:8800/v1`.
 
 If you already have GGUF files on disk, add their folder under `Settings > Model Directories`.
+
+### Recommended Qwen3.8 27B profile
+
+For a 24 GB GPU such as an RTX 3090, IB recommends the Q4_K_M balance of model
+quality and GPU fit. Fresh Qwen3.8 27B launches use the validated **Agent
+Stability** profile: approximately 35K context, one serial slot, full CUDA
+offload, Flash Attention, unified FP16 K/V cache, and native self-MTP x2 when
+the GGUF advertises verified prediction heads. The matching BF16 vision
+projector is attached when available.
+
+These are model-aware defaults, not fixed limits. Open **Reload options** to
+change context, KV precision, reasoning depth, vision, or MTP, and use
+**Official settings** in the Context workspace to return to the tested profile.
+Explicit API values and remembered per-model settings take precedence.
 
 ### Windows tray and headless mode
 
@@ -218,9 +279,9 @@ curl "http://127.0.0.1:8800/v1/reliability/agent-action/validate" \
   }'
 ```
 
-## Debug Workspace
+## Developer API Workspace
 
-The Debug tab includes:
+The **API** workspace includes:
 
 - API serve controls
 - a built-in API editor
@@ -278,7 +339,7 @@ threads = 0
 Requirements:
 
 - Rust 1.75+
-- Node.js 18+
+- Node.js 24+
 - platform build tools for Tauri
 
 InferenceBridge intentionally has no STT/TTS/audio runtime dependency. Voice features live in
@@ -288,7 +349,8 @@ local workflow needs them.
 ```bash
 git clone https://github.com/AssassinUKG/InferenceBridge
 cd InferenceBridge
-npm install
+npm ci
+npm test
 npm run tauri build
 ```
 
@@ -358,6 +420,8 @@ That will run the `Release` workflow and create a draft release with platform in
 - [docs/21-chaty-to-inferencebridge-integration-plan.md](docs/21-chaty-to-inferencebridge-integration-plan.md) — adopted Chaty UI scope and exclusions
 - [docs/22-image-generation-integration-plan.md](docs/22-image-generation-integration-plan.md)
 - [docs/23-image-generation-api-queue-plan.md](docs/23-image-generation-api-queue-plan.md)
+- [docs/24-qwen38-default-validation.md](docs/24-qwen38-default-validation.md) — validated Qwen3.8 27B defaults, MTP and RTX 3090 measurements
+- [docs/25-permission-controlled-tool-layer-plan.md](docs/25-permission-controlled-tool-layer-plan.md) — shipped desktop tools, safety contract and MCP roadmap
 
 Superseded plans remain in `docs/` as clearly labelled historical context; they
 are not active implementation checklists.
