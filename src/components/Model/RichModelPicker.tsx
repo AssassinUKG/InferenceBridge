@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { LoadProgress, ModelInfo, ProcessStatusInfo } from "../../lib/types";
+import { automaticModelGenerationPriority, modelPreference } from "../../lib/modelLoadProfiles";
 import { Button } from "../ui/Controls";
 import {
   CapabilityBadge,
@@ -26,7 +27,7 @@ import {
 } from "./modelPresentation";
 
 type CapabilityFilter = "all" | "tools" | "reasoning" | "vision";
-type SortKey = "name" | "size-asc" | "size-desc" | "parameters";
+type SortKey = "recommended" | "name" | "size-asc" | "size-desc" | "parameters";
 
 interface Props {
   open: boolean;
@@ -69,6 +70,11 @@ function sortModels(models: ModelInfo[], sort: SortKey, loadedModel: string | nu
     const bLoaded = b.filename === loadedModel;
     if (aLoaded !== bLoaded) return aLoaded ? -1 : 1;
 
+    if (sort === "recommended") {
+      return automaticModelGenerationPriority(b) - automaticModelGenerationPriority(a)
+        || modelPreference(b).scoreBoost - modelPreference(a).scoreBoost
+        || modelDisplayName(a).localeCompare(modelDisplayName(b), undefined, { numeric: true, sensitivity: "base" });
+    }
     if (sort === "size-asc") return (a.size_gb || Number.POSITIVE_INFINITY) - (b.size_gb || Number.POSITIVE_INFINITY);
     if (sort === "size-desc") return (b.size_gb || -1) - (a.size_gb || -1);
     if (sort === "parameters") return parameterValue(b) - parameterValue(a);
@@ -139,7 +145,7 @@ export function RichModelPicker({
   const listRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<CapabilityFilter>("all");
-  const [sort, setSort] = useState<SortKey>("name");
+  const [sort, setSort] = useState<SortKey>("recommended");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const modelFingerprint = models.map((model) => modelPresentationKey(model)).join("\n");
@@ -173,9 +179,12 @@ export function RichModelPicker({
 
   useEffect(() => {
     if (!open) return;
-    const preferred = models.find((model) => model.filename === loadedModel) ?? models.find((model) => model.provider_managed) ?? null;
+    const preferred = models.find((model) => model.filename === loadedModel)
+      ?? sortModels(models.filter((model) => model.provider_managed), "recommended", loadedModel)[0]
+      ?? null;
     setQuery("");
     setFilter("all");
+    setSort("recommended");
     setSelectedKey(preferred ? modelPresentationKey(preferred) : null);
     setMobileDetailOpen(false);
   }, [loadedModel, modelFingerprint, open]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -339,6 +348,7 @@ export function RichModelPicker({
                 Sort
                 <span className="relative">
                   <select value={sort} onChange={(event) => setSort(event.target.value as SortKey)} className="h-7 appearance-none rounded-md py-0 pl-2 pr-6 text-[10px] outline-none" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}>
+                    <option value="recommended">Recommended</option>
                     <option value="name">Name</option>
                     <option value="size-asc">Smallest</option>
                     <option value="size-desc">Largest</option>

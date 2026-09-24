@@ -45,5 +45,7 @@ ctrlc = "3"
 percent-encoding = "2"
 base64 = "0.22"
 sha2 = "0.10"
+similar = "2.7"
 rayon = "1"
 memmap2 = "0.9"
+rmcp = { version = "3.4", default-features = false, features = ["client", "transport-child-process"] }

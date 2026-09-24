@@ -88,6 +88,17 @@ export function useSession() {
     [refresh]
   );
 
+  const searchSessions = useCallback(async (query: string) => {
+    try {
+      const results = await api.searchSessions(query);
+      setError(null);
+      return results;
+    } catch (err) {
+      setError(String(err));
+      return [];
+    }
+  }, []);
+
   return {
     sessions,
     activeId,
@@ -96,6 +107,7 @@ export function useSession() {
     deleteSession,
     renameSession,
     setSessionPinned,
+    searchSessions,
     error,
     ready,
     isCreating,

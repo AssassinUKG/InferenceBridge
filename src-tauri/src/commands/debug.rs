@@ -281,7 +281,7 @@ pub async fn template_dry_run(
                             .map(|name| name.to_string_lossy().to_string())
                     })
                 })
-                .unwrap_or_else(|| "Qwen3.6-27B-GGUF".to_string())
+                .unwrap_or_else(|| "Qwen3.8-27B-UD-Q4_K_M.gguf".to_string())
         }
     };
 

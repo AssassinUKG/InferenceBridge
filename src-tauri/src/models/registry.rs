@@ -95,6 +95,9 @@ mod tests {
             hf_metadata: None,
             gguf_meta: Some(meta),
             supports_mtp: false,
+            mmproj_candidate: None,
+            mtp_companion_candidate: None,
+            template_candidate: None,
         }]);
 
         assert_eq!(

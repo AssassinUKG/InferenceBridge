@@ -33,57 +33,73 @@ specific call.
 - [x] Approved-folder editor and explicit outside-folder switch.
 - [x] Explicit autonomous full-access override for trusted local sessions.
 - [x] `read_file`, `list_directory`, `search_files`, and `inspect_json`.
-- [x] Read-only `git_status` and `git_diff`.
+- [x] Read-only `git_status`, unstaged/staged diff, recent log, and commit show.
 - [x] Approval-gated bounded public `fetch_url` with redirects blocked and DNS
   targets checked and pinned to public addresses.
 - [x] Approval-gated `write_file` with a replacement preview.
 - [x] Approval-gated `run_command` inside an approved working folder.
 - [x] Structured Qwen3.8-family tool loop using llama.cpp's native chat tool
   schema, with parallel calls disabled.
+- [x] Duplicate-call detection and budget-boundary finalization, so completed
+  tool evidence is synthesized instead of ending in a hard maximum-call error.
+- [x] One-pass bounded Swagger/OpenAPI review for common operation, response,
+  identifier, path-parameter, server, and security-definition issues.
 - [x] Image generation participates in the same tool-result loop, so a
   completed render is attached and returned to the model before its final answer.
 - [x] Persisted tool audit cards for Requested, Approved, Running, Completed,
   Failed, Rejected, and capability-blocked calls.
 - [x] Settings persistence and secret-free example configuration.
+- [x] Large tool results are compacted before returning to the model while the
+  bounded full result remains available in the audit record. Every returned
+  payload is labelled as untrusted tool data.
+- [x] Optional Brave web search returns bounded title, URL, domain, and snippet
+  evidence; the model is explicitly required to cite returned URLs.
 
 ## Next release
 
-- [ ] Add a dedicated web-search tool with source links, result limits, and an
+- [x] Add a dedicated web-search tool with source links, result limits, and an
   allow/deny domain policy.
-- [ ] Upgrade JSON inspection to full JSON Schema and OpenAPI validation with
-  exact line/path findings.
-- [ ] Replace whole-file write previews with unified diffs, hunk selection,
+- [x] Add optional JSON Schema validation with exact instance/schema paths and
+  local `$ref` validation for JSON, Swagger, and OpenAPI documents. Invalid JSON
+  and schema syntax retains exact line/column reporting; external references are
+  identified but deliberately not fetched.
+- [ ] Add opt-in, permission-bounded loading of external OpenAPI/JSON Schema
+  references and complete dialect-level validation beyond the currently
+  supported common 2020-12 keywords.
+- [x] Replace whole-file write previews with unified diffs, hunk selection,
   collision detection, atomic saves, and rollback copies.
-- [ ] Add Git log/show tools and optional staged-diff inspection; keep mutation
+- [x] Add Git log/show tools and staged-diff inspection; keep mutation
   tools separate and approval-gated.
-- [ ] Add per-session permission overrides and an audit/history screen.
-- [ ] Add tool-result compaction for large outputs before they consume the chat
+- [x] Add per-session permission overrides and a searchable audit/history screen.
+- [x] Add tool-result compaction for large outputs before they consume the chat
   context window.
 
 ## MCP phase
 
-- [ ] Add MCP server configuration without starting servers automatically.
-- [ ] Discover server tools and show the exact names/descriptions before grant.
-- [ ] Grant by server and by tool, with the same mode, folder, timeout, and
+- [x] Add MCP server configuration without starting servers automatically.
+- [x] Discover server tools and show the exact names/descriptions before grant.
+- [x] Grant by server and by tool, with the same mode, folder, timeout, and
   maximum-call boundaries used by built-in tools.
-- [ ] Require human approval for risky MCP tools and clearly show which server
+- [x] Require human approval for MCP calls by default and clearly show which server
   receives each argument.
-- [ ] Record connection, request, result, failure, and cancellation events in
+- [x] Record connection, request, result, failure, and cancellation events in
   the same audit-card model.
-- [ ] Test disconnected, malicious-description, oversized-result, timeout, and
-  prompt-injection behavior before enabling MCP by default in any profile.
+- [ ] Complete live certification against disconnected and deliberately hostile
+  third-party MCP servers. The official Rust SDK stdio negotiation, explicit
+  grant, timeout, oversized-result, and prompt-injection boundaries are covered
+  locally; MCP remains off by default in every profile.
 
 ## Certification matrix
 
-- [ ] Approved root accepted; sibling and parent paths rejected.
-- [ ] Symlinks/reparse points cannot escape an approved root.
-- [ ] Environment, credential, private-key, binary, and oversized files blocked.
-- [ ] Denial, approval timeout, maximum calls, command timeout, and cancellation
+- [x] Approved root accepted; sibling and parent paths rejected.
+- [x] Symlinks/reparse points cannot escape an approved root.
+- [x] Environment, credential, private-key, binary, and oversized files blocked.
+- [x] Denial, approval timeout, maximum calls, command timeout, and cancellation
   leave the chat recoverable.
-- [ ] Tool-result prompt injection does not override the system or user request.
-- [ ] Write conflicts do not overwrite newer disk content.
-- [ ] Public URL DNS rebinding, redirects, private networks, and oversized or
+- [x] Tool-result prompt injection does not override the system or user request.
+- [x] Write conflicts do not overwrite newer disk content.
+- [x] Public URL DNS rebinding, redirects, private networks, and oversized or
   binary responses blocked.
-- [ ] Long tool results preserve enough context for the final answer.
-- [ ] Qwen3.8 direct/agent profiles complete repeated serial read/search/inspect
+- [x] Long tool results preserve enough context for the final answer.
+- [x] Qwen3.8 direct/agent profiles complete repeated serial read/search/inspect
   loops without malformed arguments or duplicated calls.

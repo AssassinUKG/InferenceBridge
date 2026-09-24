@@ -75,14 +75,14 @@ test("model settings render custom K and V controls only in custom mode", () => 
   );
 });
 
-test("KV precision is persisted inside each model-specific load configuration", () => {
+test("KV precision is persisted in the shared per-model launch configuration", () => {
   assert.match(
     modelSelectorSource,
-    /inference-bridge:model-load:\$\{modelKey\(model\)\}/,
+    /const stored: StoredModelLoadConfig \| null = remember[\s\S]*\? \{ version: 4, config, runtime: options \}[\s\S]*: null/,
   );
   assert.match(
     modelSelectorSource,
-    /const stored: StoredModelLoadConfig = \{ version: 3, config \};[\s\S]*localStorage\.setItem\(loadDialogStorageKey\(model\), JSON\.stringify\(stored\)\)/,
+    /await api\.setModelRememberedLaunchConfig\(model\.filename, stored\)/,
   );
 });
 
@@ -106,4 +106,12 @@ test("runtime KV card displays the resolved active K and V precision", () => {
     contextPanelSource,
     /title="Active llama\.cpp key\/value cache precision"/,
   );
+});
+
+test("Context provides a dedicated emergency stop for the active generation", () => {
+  assert.match(contextPanelSource, /data-testid="context-stop-generation"/);
+  assert.match(contextPanelSource, /aria-label="Stop active generation"/);
+  assert.match(contextPanelSource, /disabled=\{!activeGeneration \|\| stopRequested\}/);
+  assert.match(contextPanelSource, /await onStopGeneration\(\)/);
+  assert.match(contextPanelSource, /without unloading the model/);
 });

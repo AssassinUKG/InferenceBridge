@@ -39,11 +39,13 @@ import {
   stripKvCacheTypeArgs,
 } from "../../lib/kvCache";
 import {
+  automaticModelGenerationPriority,
   describePromptRendering,
   defaultMtpSettings,
   defaultRecommendedLoadPreset,
-  isQwen38ModelName,
+  isQwen38Model,
   matchRecommendedLoadPreset,
+  modelPreference,
   mtpCompanionValidationError,
   mtpLoadMode,
   OFFICIAL_SETTING_OPTIONS,
@@ -187,10 +189,7 @@ function modelRecommendationScore(model: ModelInfo, gpuStats: GpuStats | null, l
   if (model.supports_mtp) score += 12;
   else if (model.mtp_companion_available) score += 8;
   if (quantQualityLabel(model.quant) === "Balanced quality") score += 25;
-  const normalizedFilename = model.filename.toLowerCase().replace(/[^a-z0-9]/g, "");
-  // Unsloth's current Qwen3.8 recommendation is UD-Q4_K_M. Prefer it when it
-  // is installed, while retaining ordinary Q4_K_M as the proven local fallback.
-  if (normalizedFilename.includes("qwen38") && normalizedFilename.includes("udq4km")) score += 18;
+  score += modelPreference(model).scoreBoost;
   return score;
 }
 
@@ -616,7 +615,8 @@ export function ModelSelector({
       if (left.filename === loadedModel && right.filename !== loadedModel) return -1;
       if (right.filename === loadedModel && left.filename !== loadedModel) return 1;
       if (sort === "recommended") {
-        return modelRecommendationScore(right, gpuStats, loadedModel) - modelRecommendationScore(left, gpuStats, loadedModel)
+        return automaticModelGenerationPriority(right) - automaticModelGenerationPriority(left)
+          || modelRecommendationScore(right, gpuStats, loadedModel) - modelRecommendationScore(left, gpuStats, loadedModel)
           || modelDisplayName(left).localeCompare(modelDisplayName(right));
       }
       if (sort === "size_asc") return (left.size_gb || Number.MAX_VALUE) - (right.size_gb || Number.MAX_VALUE);
@@ -1194,6 +1194,7 @@ function DenseModelRow({
   onSyncSidecars: () => void;
 }) {
   const contextLabel = formatContext(model.context_window, model.max_context_window);
+  const preference = modelPreference(model);
 
   return (
     <div
@@ -1225,6 +1226,19 @@ function DenseModelRow({
               {modelDisplayName(model)}
             </span>
             {loaded && <CheckCircle2 size={13} className="shrink-0 text-emerald-400" aria-label="Loaded" />}
+            {preference.label && (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide"
+                title={preference.detail}
+                style={{
+                  background: preference.kind === "aligned-default" ? "rgba(52,211,153,0.12)" : preference.kind === "unrestricted" ? "rgba(251,191,36,0.10)" : "rgba(96,165,250,0.10)",
+                  border: preference.kind === "aligned-default" ? "1px solid rgba(52,211,153,0.25)" : preference.kind === "unrestricted" ? "1px solid rgba(251,191,36,0.22)" : "1px solid rgba(96,165,250,0.22)",
+                  color: preference.kind === "aligned-default" ? "#6ee7b7" : preference.kind === "unrestricted" ? "#fde68a" : "#93c5fd",
+                }}
+              >
+                {preference.label}
+              </span>
+            )}
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[10px]" style={{ color: "var(--text-2)" }}>
             <span className="truncate" title={model.filename}>{model.filename}</span>
@@ -1313,8 +1327,9 @@ interface ModelLoadConfig {
 }
 
 interface StoredModelLoadConfig {
-  version: 2 | 3;
+  version: 2 | 3 | 4;
   config: ModelLoadConfig;
+  runtime?: LoadModelOptions;
 }
 
 const CONTROLLED_LOAD_FLAGS = new Set([
@@ -1433,7 +1448,7 @@ function defaultModelLoadConfig(
   const previewSpecType = speculationTypeIsEnabled(preview?.spec_type) ? preview?.spec_type : null;
   const savedSpecType = speculationTypeIsEnabled(settings?.spec_type) ? settings?.spec_type : null;
   const nativeMtpDefaults = defaultMtpSettings(
-    model.supports_mtp && isQwen38ModelName(model.filename),
+    model.supports_mtp && isQwen38Model(model),
   );
   const useFreshNativeMtp = !hasPreview && nativeMtpDefaults.speculativeEnabled;
 
@@ -1504,12 +1519,11 @@ function defaultModelLoadConfig(
   };
 }
 
-function readStoredModelLoadConfig(model: ModelInfo, fallback: ModelLoadConfig) {
+function parseStoredModelLoadConfig(rawValue: unknown, fallback: ModelLoadConfig) {
   try {
-    const raw = window.localStorage.getItem(loadDialogStorageKey(model));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredModelLoadConfig>;
-    if ((parsed.version !== 2 && parsed.version !== 3) || !parsed.config || typeof parsed.config !== "object") return null;
+    if (!rawValue) return null;
+    const parsed = (typeof rawValue === "string" ? JSON.parse(rawValue) : rawValue) as Partial<StoredModelLoadConfig>;
+    if ((parsed.version !== 2 && parsed.version !== 3 && parsed.version !== 4) || !parsed.config || typeof parsed.config !== "object") return null;
     const candidate = parsed.config as unknown as Record<string, unknown>;
     const merged = { ...fallback } as unknown as Record<string, unknown>;
     for (const key of Object.keys(fallback)) {
@@ -1526,6 +1540,13 @@ function readStoredModelLoadConfig(model: ModelInfo, fallback: ModelLoadConfig) 
   } catch {
     return null;
   }
+}
+
+function readLegacyStoredModelLoadConfig(model: ModelInfo, fallback: ModelLoadConfig) {
+  return parseStoredModelLoadConfig(
+    window.localStorage.getItem(loadDialogStorageKey(model)),
+    fallback,
+  );
 }
 
 export function ModelLoadDialog({
@@ -1554,9 +1575,10 @@ export function ModelLoadDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const advancedRef = useRef<HTMLElement>(null);
   const baseDefaults = defaultModelLoadConfig(model, settings, processStatus);
-  const storedConfig = readStoredModelLoadConfig(model, baseDefaults);
-  const [config, setConfig] = useState<ModelLoadConfig>(storedConfig ?? baseDefaults);
-  const [remember, setRemember] = useState(!!storedConfig);
+  const [config, setConfig] = useState<ModelLoadConfig>(baseDefaults);
+  const [remember, setRemember] = useState(false);
+  const [preferencesBusy, setPreferencesBusy] = useState(true);
+  const [preferenceError, setPreferenceError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [officialDepth, setOfficialDepth] = useState<ReasoningDepthId>(() => {
     const defaultPreset = defaultRecommendedLoadPreset(model);
@@ -1572,7 +1594,7 @@ export function ModelLoadDialog({
   const memoryState = gpuHeadroomMb == null ? "unknown" : gpuHeadroomMb < 0 ? "over" : gpuHeadroomMb < 2048 ? "near" : "safe";
   const primaryLabel = mode === "reload" ? "Reload model" : mode === "swap" ? "Switch & load" : "Load model";
   const activeMtpMode = mtpLoadMode(config.speculativeEnabled, config.draftModelPath);
-  const isQwen38 = /qwen[^a-z0-9]*3[^a-z0-9]*8/i.test(model.filename);
+  const isQwen38 = isQwen38Model(model);
 
   function updateConfig<K extends keyof ModelLoadConfig>(key: K, value: ModelLoadConfig[K]) {
     setConfig((current) => {
@@ -1610,7 +1632,7 @@ export function ModelLoadDialog({
       speculativeEnabled: model.supports_mtp ? true : current.speculativeEnabled,
       draftModelPath: model.supports_mtp ? "" : current.draftModelPath,
       specType: model.supports_mtp ? "draft-mtp" : current.specType,
-      specDraftNMax: model.supports_mtp ? (current.specDraftNMax || 2) : current.specDraftNMax,
+      specDraftNMax: model.supports_mtp ? 2 : current.specDraftNMax,
       extraArgs: formatEditableArgs(
         replaceSamplingArgs(parseCliArgs(current.extraArgs), preset.sampling),
       ),
@@ -1660,6 +1682,96 @@ export function ModelLoadDialog({
       specDraftNMax: current.specDraftNMax || 2,
     }));
   }
+
+  function runtimeOptionsFor(source: ModelLoadConfig): LoadModelOptions {
+    const extraArgs = stripKvCacheTypeArgs(parseCliArgs(source.extraArgs));
+    return {
+      contextSize: source.contextSize,
+      gpuLayers: source.gpuLayers,
+      threads: source.threads,
+      threadsBatch: source.threadsBatch,
+      batchSize: source.batchSize,
+      ubatchSize: source.ubatchSize,
+      flashAttn: source.flashAttn,
+      useMmap: source.useMmap,
+      useMlock: source.useMlock,
+      contBatching: source.contBatching,
+      parallelSlots: source.parallelSlots,
+      mainGpu: source.mainGpu,
+      defragThold: source.defragThold,
+      ropeFreqScale: source.ropeFreqScale,
+      kvCachePrecision: source.kvCachePrecision,
+      kvCacheTypeK: source.kvCacheTypeK,
+      kvCacheTypeV: source.kvCacheTypeV,
+      kvUnified: source.kvUnified,
+      noWarmup: source.noWarmup,
+      ctxShift: source.ctxShift,
+      fitMode: source.fitMode,
+      cacheRamMb: source.cacheRamMb > 0 ? source.cacheRamMb : undefined,
+      ctxcp: source.ctxcp > 0 ? source.ctxcp : undefined,
+      useJinja: source.useJinja,
+      reasoningMode: source.reasoningMode,
+      reasoningPreserve: source.reasoningPreserve,
+      templateMode: source.templateMode,
+      templateName: source.templateName,
+      customTemplatePath: source.customTemplatePath,
+      chatTemplateKwargsJson: source.chatTemplateKwargsJson,
+      attachMmproj: source.attachMmproj,
+      draftModelPath: source.speculativeEnabled ? source.draftModelPath : "",
+      specType: source.speculativeEnabled ? source.specType : "disabled",
+      specDraftNMax: source.speculativeEnabled ? source.specDraftNMax : 0,
+      draftMaxTokens: source.speculativeEnabled ? source.draftMaxTokens : 0,
+      draftMinTokens: source.speculativeEnabled ? source.draftMinTokens : 0,
+      draftPMin: source.speculativeEnabled ? source.draftPMin : 0,
+      forceReload: mode === "reload",
+      extraArgs:
+        (!!source.extraArgs.trim() || !!settings || processStatus?.model === model.filename)
+          ? extraArgs
+          : undefined,
+    };
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    const legacy = readLegacyStoredModelLoadConfig(model, baseDefaults);
+    void api.getModelLaunchPreferences(model.filename)
+      .then(async (preferences) => {
+        if (cancelled) return;
+        const stored = parseStoredModelLoadConfig(preferences.remembered_config, baseDefaults);
+        const resolved = stored ?? legacy;
+        if (resolved) {
+          setConfig(resolved);
+          setRemember(true);
+        }
+        if (!stored && legacy) {
+          const migrated: StoredModelLoadConfig = {
+            version: 4,
+            config: legacy,
+            runtime: runtimeOptionsFor(legacy),
+          };
+          await api.setModelRememberedLaunchConfig(model.filename, migrated);
+        }
+        window.localStorage.removeItem(loadDialogStorageKey(model));
+        if (!cancelled) {
+          setPreferenceError(null);
+          setPreferencesBusy(false);
+        }
+      })
+      .catch((loadError) => {
+        if (cancelled) return;
+        if (legacy) {
+          setConfig(legacy);
+          setRemember(true);
+        }
+        setPreferenceError(`Could not load shared model settings: ${String(loadError)}`);
+        setPreferencesBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Defaults are intentionally captured when this model's dialog opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model.filename]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -1793,58 +1905,23 @@ export function ModelLoadDialog({
     validationError = `${conflictingArg.split("=")[0]} already has a dedicated control above; remove it from Extra arguments.`;
   }
 
-  const submit = () => {
-    if (validationError || isLoading) return;
-    if (remember) {
-      const stored: StoredModelLoadConfig = { version: 3, config };
-      window.localStorage.setItem(loadDialogStorageKey(model), JSON.stringify(stored));
-    } else {
+  const submit = async () => {
+    if (validationError || isLoading || preferencesBusy) return;
+    const options = runtimeOptionsFor(config);
+    setPreferencesBusy(true);
+    try {
+      const stored: StoredModelLoadConfig | null = remember
+        ? { version: 4, config, runtime: options }
+        : null;
+      await api.setModelRememberedLaunchConfig(model.filename, stored);
       window.localStorage.removeItem(loadDialogStorageKey(model));
+      setPreferenceError(null);
+    } catch (saveError) {
+      setPreferenceError(`Could not save shared model settings: ${String(saveError)}`);
+      setPreferencesBusy(false);
+      return;
     }
-    onSubmit({
-      contextSize: config.contextSize,
-      gpuLayers: config.gpuLayers,
-      threads: config.threads,
-      threadsBatch: config.threadsBatch,
-      batchSize: config.batchSize,
-      ubatchSize: config.ubatchSize,
-      flashAttn: config.flashAttn,
-      useMmap: config.useMmap,
-      useMlock: config.useMlock,
-      contBatching: config.contBatching,
-      parallelSlots: config.parallelSlots,
-      mainGpu: config.mainGpu,
-      defragThold: config.defragThold,
-      ropeFreqScale: config.ropeFreqScale,
-      kvCachePrecision: config.kvCachePrecision,
-      kvCacheTypeK: config.kvCacheTypeK,
-      kvCacheTypeV: config.kvCacheTypeV,
-      kvUnified: config.kvUnified,
-      noWarmup: config.noWarmup,
-      ctxShift: config.ctxShift,
-      fitMode: config.fitMode,
-      cacheRamMb: config.cacheRamMb > 0 ? config.cacheRamMb : undefined,
-      ctxcp: config.ctxcp > 0 ? config.ctxcp : undefined,
-      useJinja: config.useJinja,
-      reasoningMode: config.reasoningMode,
-      reasoningPreserve: config.reasoningPreserve,
-      templateMode: config.templateMode,
-      templateName: config.templateName,
-      customTemplatePath: config.customTemplatePath,
-      chatTemplateKwargsJson: config.chatTemplateKwargsJson,
-      attachMmproj: config.attachMmproj,
-      draftModelPath: config.speculativeEnabled ? config.draftModelPath : "",
-      specType: config.speculativeEnabled ? config.specType : "disabled",
-      specDraftNMax: config.speculativeEnabled ? config.specDraftNMax : 0,
-      draftMaxTokens: config.speculativeEnabled ? config.draftMaxTokens : 0,
-      draftMinTokens: config.speculativeEnabled ? config.draftMinTokens : 0,
-      draftPMin: config.speculativeEnabled ? config.draftPMin : 0,
-      forceReload: mode === "reload",
-      extraArgs:
-        (!!config.extraArgs.trim() || !!settings || processStatus?.model === model.filename)
-          ? parsedExtraArgs
-          : undefined,
-    });
+    onSubmit(options);
   };
 
   return (
@@ -1988,7 +2065,7 @@ export function ModelLoadDialog({
                       Official model settings
                     </div>
                     <p className="mt-1 max-w-2xl text-[10px] leading-4" style={{ color: "var(--text-2)" }}>
-                      Select a reasoning depth, then apply the matched sampler, 35K context, FP16 KV cache, Jinja template, and verified built-in MTP defaults when this GGUF contains them.
+                      Select a reasoning depth, then apply the matched sampler, 35K context, FP16 KV cache, and Jinja template. MTP remains opt-in so an incompatible prediction head cannot stall an agent request.
                     </p>
                   </div>
                   {activeRecommendedPreset && (
@@ -2215,7 +2292,7 @@ export function ModelLoadDialog({
 
                 {isQwen38 && (
                   <p className="rounded-md px-2.5 py-2 text-[9px] leading-3.5" style={{ background: "rgba(245,158,11,0.07)", border: "1px solid rgba(245,158,11,0.20)", color: "#fcd34d" }}>
-                    Qwen3.8 recommendation: use Unsloth UD-Q4_K_M when installed (ordinary Q4_K_M remains a strong 24 GB fallback), FP16 draft KV, and built-in MTP ×2. A separate Q4_0 companion is optional. Compare MTP with Off in Benchmark because acceptance varies by prompt and backend.
+                    Qwen3.8 recommendation: for aligned quality use Unsloth UD-Q4_K_M; for unrestricted agent work use RVN Q4_K_M multilingual (prefer the embedded-MTP twin). On 24 GB keep MTP at ×2 and FP16 cache for 35K quality, or switch KV to Q8_0 when prioritising 90K+ context. Compare MTP with Off in Benchmark because acceptance varies by prompt and backend.
                   </p>
                 )}
               </div>
@@ -2242,14 +2319,14 @@ export function ModelLoadDialog({
             </section>
           )}
 
-          {validationError && <div className="mt-4 rounded-lg px-3 py-2 text-xs" role="alert" style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.24)", color: "#fca5a5" }}>{validationError}</div>}
+          {(validationError || preferenceError) && <div className="mt-4 rounded-lg px-3 py-2 text-xs" role="alert" style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.24)", color: "#fca5a5" }}>{validationError ?? preferenceError}</div>}
         </div>
 
         <footer className="flex min-h-[68px] flex-wrap items-center gap-3 border-t px-4 py-3 sm:px-5" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
           <div className="flex flex-col gap-1.5">
             <label className="flex cursor-pointer items-center gap-2 text-xs" style={{ color: "var(--text-1)" }}>
               <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
-              Remember settings for this model
+              Remember for UI, API and headless loads
             </label>
             <button type="button" role="switch" aria-checked={advancedOpen} aria-expanded={advancedOpen} aria-controls="model-load-advanced" onClick={() => setAdvancedOpen((open) => !open)} className="flex items-center gap-2 text-left text-xs" style={{ color: "var(--text-1)" }}>
               <span className="relative h-4 w-7 shrink-0 rounded-full transition" style={{ background: advancedOpen ? "#3b82f6" : "var(--surface-3)", border: "1px solid var(--border-mid)" }}><span className="absolute top-[2px] h-2.5 w-2.5 rounded-full bg-white transition" style={{ left: advancedOpen ? 14 : 2 }} /></span>
@@ -2262,7 +2339,7 @@ export function ModelLoadDialog({
           <div className="ml-auto flex items-center gap-2">
             <Button type="button" size="sm" variant="ghost" onClick={() => setConfig(baseDefaults)} disabled={isLoading}>Reset</Button>
             <Button type="button" size="sm" variant="secondary" onClick={onClose} disabled={isLoading}>Cancel</Button>
-            <Button type="submit" size="sm" variant="primary" icon={<Play size={13} />} disabled={isLoading || !!validationError}>{isLoading ? "Starting…" : primaryLabel}</Button>
+            <Button type="submit" size="sm" variant="primary" icon={<Play size={13} />} disabled={isLoading || preferencesBusy || !!validationError}>{isLoading ? "Starting…" : preferencesBusy ? "Saving…" : primaryLabel}</Button>
           </div>
         </footer>
       </form>
@@ -2408,6 +2485,7 @@ function ModelInspector({
   const lastMetrics = processStatus?.model === model.filename ? processStatus.last_generation_metrics : null;
   const canOpenHfCache = !!(sidecarStatus?.sidecar_cache_dir || sidecarStatus?.template_cache_path);
   const fit = modelFitSummary(model, gpuStats);
+  const preference = modelPreference(model);
   const recommendedPreset = defaultRecommendedLoadPreset(model);
   const primaryLabel = loaded ? "Reload options" : loadedModel ? "Switch options" : "Load options";
   const hfActionLabel = sidecarSyncing
@@ -2457,6 +2535,11 @@ function ModelInspector({
             </button>
           )}
         </div>
+        {preference.label && (
+          <div className="mt-3 rounded-md px-3 py-2 text-[11px]" style={{ background: preference.kind === "unrestricted" ? "rgba(251,191,36,0.07)" : preference.kind === "experimental" ? "rgba(96,165,250,0.07)" : "rgba(52,211,153,0.07)", border: `1px solid ${preference.kind === "unrestricted" ? "rgba(251,191,36,0.18)" : preference.kind === "experimental" ? "rgba(96,165,250,0.18)" : "rgba(52,211,153,0.18)"}`, color: "var(--text-1)" }}>
+            <span className="font-semibold" style={{ color: preference.kind === "unrestricted" ? "#fde68a" : preference.kind === "experimental" ? "#93c5fd" : "#6ee7b7" }}>{preference.label}:</span> {preference.detail}
+          </div>
+        )}
       </div>
 
       <section className="border-b px-4 py-4" style={{ borderColor: "var(--border)" }}>
@@ -3378,22 +3461,44 @@ function ModelRow({
   const [chatTemplateKwargsJson, setChatTemplateKwargsJson] = useState("");
   const [extraArgs, setExtraArgs] = useState("");
   const [configName, setConfigName] = useState("");
-  const [savedConfigs, setSavedConfigs] = useState<SavedModelConfig[]>(() => {
-    try {
-      const parsed = JSON.parse(window.localStorage.getItem(savedConfigKey(model.filename)) ?? "[]");
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
+  const [savedConfigs, setSavedConfigs] = useState<SavedModelConfig[]>([]);
   const [supportsVision, setSupportsVision] = useState(model.supports_vision);
   const [visionSaving, setVisionSaving] = useState(false);
   const isExternalProvider = !model.provider_managed;
   const recommendedProfiles = recommendedProfilesForModel(model);
 
+  useEffect(() => {
+    let cancelled = false;
+    let legacy: SavedModelConfig[] = [];
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(savedConfigKey(model.filename)) ?? "[]");
+      if (Array.isArray(parsed)) legacy = parsed as SavedModelConfig[];
+    } catch {
+      // Ignore malformed browser-era settings and prefer the shared store.
+    }
+    void api.getModelLaunchPreferences(model.filename).then(async (preferences) => {
+      if (cancelled) return;
+      const shared = preferences.saved_configs.filter(
+        (entry): entry is SavedModelConfig => !!entry && typeof entry === "object" && "name" in entry,
+      );
+      const resolved = shared.length > 0 ? shared : legacy;
+      setSavedConfigs(resolved);
+      if (shared.length === 0 && legacy.length > 0) {
+        await api.setModelSavedLaunchConfigs(model.filename, legacy);
+      }
+      window.localStorage.removeItem(savedConfigKey(model.filename));
+    }).catch(() => {
+      if (!cancelled) setSavedConfigs(legacy);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [model.filename]);
+
   function persistSavedConfigs(configs: SavedModelConfig[]) {
     setSavedConfigs(configs);
-    window.localStorage.setItem(savedConfigKey(model.filename), JSON.stringify(configs));
+    void api.setModelSavedLaunchConfigs(model.filename, configs);
+    window.localStorage.removeItem(savedConfigKey(model.filename));
   }
 
   function applySavedConfig(config: SavedModelConfig) {

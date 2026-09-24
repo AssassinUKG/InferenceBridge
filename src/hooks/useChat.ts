@@ -233,5 +233,84 @@ export function useChat(sessionId: string | null) {
     }));
   }, [cancelStreamingFlush]);
 
-  return { ...state, sendMessage, stopGeneration };
+  const retryFromMessage = useCallback(async (
+    messageId: number,
+    sampling?: SamplingParams,
+    showThinking?: boolean | null,
+  ) => {
+    if (!sessionId || state.isStreaming) return;
+    const messageIndex = state.messages.findIndex((message) => message.id === messageId);
+    if (messageIndex < 0) return;
+    const requested = state.messages[messageIndex];
+    let userIndex = requested.role === "user" ? messageIndex : -1;
+    if (userIndex < 0) {
+      for (let index = messageIndex - 1; index >= 0; index -= 1) {
+        if (state.messages[index].role === "user") {
+          userIndex = index;
+          break;
+        }
+      }
+    }
+    if (userIndex < 0) return;
+    const userMessage = state.messages[userIndex];
+    const content = userMessage.content ?? "";
+    const imageBase64 = userMessage.image_base64 ?? null;
+
+    try {
+      await api.truncateMessagesFrom(sessionId, userMessage.id);
+      setState((current) => ({
+        ...current,
+        messages: current.messages.filter((message) => message.id < userMessage.id),
+        error: null,
+      }));
+      await sendMessage(content, sampling, imageBase64, showThinking);
+    } catch (error) {
+      setState((current) => ({ ...current, error: String(error) }));
+    }
+  }, [sendMessage, sessionId, state.isStreaming, state.messages]);
+
+  const editAndResend = useCallback(async (
+    messageId: number,
+    content: string,
+    sampling?: SamplingParams,
+    showThinking?: boolean | null,
+  ) => {
+    if (!sessionId || state.isStreaming || !content.trim()) return;
+    const message = state.messages.find((candidate) => candidate.id === messageId);
+    if (!message || message.role !== "user") return;
+    try {
+      await api.truncateMessagesFrom(sessionId, message.id);
+      setState((current) => ({
+        ...current,
+        messages: current.messages.filter((candidate) => candidate.id < message.id),
+        error: null,
+      }));
+      await sendMessage(content.trim(), sampling, message.image_base64 ?? null, showThinking);
+    } catch (error) {
+      setState((current) => ({ ...current, error: String(error) }));
+    }
+  }, [sendMessage, sessionId, state.isStreaming, state.messages]);
+
+  const deleteMessage = useCallback(async (messageId: number) => {
+    if (!sessionId || state.isStreaming) return;
+    try {
+      await api.deleteMessage(sessionId, messageId);
+      setState((current) => ({
+        ...current,
+        messages: current.messages.filter((message) => message.id !== messageId),
+        error: null,
+      }));
+    } catch (error) {
+      setState((current) => ({ ...current, error: String(error) }));
+    }
+  }, [sessionId, state.isStreaming]);
+
+  return {
+    ...state,
+    sendMessage,
+    stopGeneration,
+    retryFromMessage,
+    editAndResend,
+    deleteMessage,
+  };
 }

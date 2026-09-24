@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +8,13 @@ use super::profiles::{ModelProfile, ParserType, RendererType, ThinkTagStyle, Too
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelProfileOverride {
+    /// Versioned GUI launch settings. Kept as JSON so new controls remain
+    /// backward-compatible without forcing a migration of this store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered_launch_config: Option<serde_json::Value>,
+    /// User-named launch presets shown by the model inspector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_launch_configs: Option<Vec<serde_json::Value>>,
     pub supports_vision: Option<bool>,
     pub hf_repo_id: Option<String>,
     pub hf_file: Option<String>,
@@ -154,6 +162,11 @@ fn overrides_path() -> PathBuf {
     crate::config::app_support_dir().join("model-overrides.json")
 }
 
+fn overrides_store_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
 fn arch_defaults_path() -> PathBuf {
     crate::config::app_support_dir().join("model-defaults.json")
 }
@@ -189,7 +202,7 @@ fn save_overrides(store: &ModelOverrideStore) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_overrides() -> ModelOverrideStore {
+fn load_overrides_unlocked() -> ModelOverrideStore {
     let path = overrides_path();
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -203,6 +216,13 @@ pub fn load_overrides() -> ModelOverrideStore {
             ModelOverrideStore::default()
         }
     }
+}
+
+pub fn load_overrides() -> ModelOverrideStore {
+    let _guard = overrides_store_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_overrides_unlocked()
 }
 
 pub fn detect_effective_profile(model_name: &str) -> ModelProfile {
@@ -230,6 +250,66 @@ pub fn detect_effective_profile_with_arch(
 
 pub fn effective_override(model_name: &str) -> Option<ModelProfileOverride> {
     load_overrides().matching_override(model_name).cloned()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelLaunchPreferences {
+    pub remembered_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub saved_configs: Vec<serde_json::Value>,
+}
+
+fn normalized_model_key(model_name: &str) -> Result<String, String> {
+    let key = model_name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("Model name cannot be empty when saving launch settings".to_string());
+    }
+    Ok(key)
+}
+
+pub fn model_launch_preferences(model_name: &str) -> ModelLaunchPreferences {
+    let key = model_name.trim().to_ascii_lowercase();
+    let Some(entry) = load_overrides().models.get(&key).cloned() else {
+        return ModelLaunchPreferences::default();
+    };
+    ModelLaunchPreferences {
+        remembered_config: entry.remembered_launch_config,
+        saved_configs: entry.saved_launch_configs.unwrap_or_default(),
+    }
+}
+
+pub fn set_remembered_launch_config(
+    model_name: &str,
+    config: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let key = normalized_model_key(model_name)?;
+    let _guard = overrides_store_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_overrides_unlocked();
+    store
+        .models
+        .entry(key)
+        .or_default()
+        .remembered_launch_config = config;
+    save_overrides(&store)
+}
+
+pub fn set_saved_launch_configs(
+    model_name: &str,
+    configs: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    let key = normalized_model_key(model_name)?;
+    let _guard = overrides_store_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_overrides_unlocked();
+    store.models.entry(key).or_default().saved_launch_configs = if configs.is_empty() {
+        None
+    } else {
+        Some(configs)
+    };
+    save_overrides(&store)
 }
 
 pub fn effective_hf_metadata(model_name: &str) -> Option<HfModelMetadata> {
@@ -267,7 +347,10 @@ pub fn set_model_supports_vision_override(
         return Err("Model name cannot be empty when saving overrides".to_string());
     }
 
-    let mut store = load_overrides();
+    let _guard = overrides_store_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_overrides_unlocked();
     let entry = store.models.entry(normalized_name).or_default();
     entry.supports_vision = Some(supports_vision);
     save_overrides(&store)
@@ -282,7 +365,10 @@ pub fn set_model_hf_metadata_override(
         return Err("Model name cannot be empty when saving overrides".to_string());
     }
 
-    let mut store = load_overrides();
+    let _guard = overrides_store_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_overrides_unlocked();
     let entry = store.models.entry(normalized_name).or_default();
     let same_source = entry.hf_repo_id == metadata.repo_id && entry.hf_file == metadata.file;
     entry.hf_repo_id = metadata.repo_id;

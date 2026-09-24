@@ -7,6 +7,12 @@ import {
   Hash,
   Image as ImageIcon,
   Maximize2,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  Check,
+  X,
 } from "lucide-react";
 import type { MessageInfo, ToolCallInfo } from "../../lib/types";
 import { readGeneratedImageDataUrl, showInFolder } from "../../lib/tauri";
@@ -27,6 +33,10 @@ import { stripToolEnvelopesForDisplay } from "../../lib/conversationUi";
 interface Props {
   message: MessageInfo;
   onOpenHtml?: (html: string) => void;
+  actionsDisabled?: boolean;
+  onRetry?: () => void;
+  onEditAndResend?: (content: string) => void;
+  onDelete?: () => void;
 }
 
 function splitLegacyReasoning(content: string) {
@@ -67,6 +77,7 @@ function extractLegacyToolCards(content: string) {
         calls.push({
           id: -(calls.length + 1),
           call_id: typeof parsed.id === "string" ? parsed.id : null,
+          request_id: null,
           name: parsed.name,
           arguments: typeof parsed.arguments === "string" ? parsed.arguments : JSON.stringify(parsed.arguments ?? {}),
           result: null,
@@ -81,7 +92,16 @@ function extractLegacyToolCards(content: string) {
   return { visible: visible.trim(), calls };
 }
 
-export function MessageBubble({ message, onOpenHtml }: Props) {
+export function MessageBubble({
+  message,
+  onOpenHtml,
+  actionsDisabled = false,
+  onRetry,
+  onEditAndResend,
+  onDelete,
+}: Props) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content ?? "");
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
   const rawContent = message.content ?? "";
@@ -118,12 +138,34 @@ export function MessageBubble({ message, onOpenHtml }: Props) {
         <div className="max-w-[82%] sm:max-w-[72%]">
           <div className="overflow-hidden rounded-[20px] bg-[var(--surface-3)] px-4 py-2.5 text-[15px] leading-6 text-[var(--text-0)]">
             {imageSrc && <img src={imageSrc} alt="User attachment" className={`max-h-[360px] w-auto max-w-full rounded-xl object-contain ${textContent ? "mb-2" : ""}`} />}
-            {textContent && <p className="whitespace-pre-wrap break-words">{textContent}</p>}
+            {editing ? (
+              <textarea
+                autoFocus
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                rows={Math.min(12, Math.max(3, draft.split("\n").length))}
+                className="min-w-[320px] resize-y bg-transparent text-[15px] leading-6 text-[var(--text-0)] outline-none"
+                aria-label="Edit message"
+              />
+            ) : textContent ? <p className="whitespace-pre-wrap break-words">{textContent}</p> : null}
             {!imageSrc && !textContent && <span className="italic text-[var(--text-2)]">Empty message</span>}
           </div>
-          <div className="mt-1 flex h-7 items-center justify-end gap-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+          <div className={`mt-1 flex h-7 items-center justify-end gap-1 transition-opacity ${editing ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"}`}>
+            {message.request_id && <button type="button" onClick={() => void navigator.clipboard.writeText(message.request_id!)} title={`Copy request ID ${message.request_id}`} className="max-w-28 truncate rounded px-1.5 py-1 font-mono text-[9px] text-[var(--text-3)] hover:bg-white/5">trace {message.request_id.slice(0, 8)}</button>}
             {message.token_count != null && message.token_count > 0 && <span className="text-[10px] text-[var(--text-3)]">{message.token_count} tokens</span>}
             {copyText && <CopyButton text={copyText} small />}
+            {editing ? (
+              <>
+                <MessageAction label="Cancel edit" icon={<X size={13} />} onClick={() => { setDraft(message.content ?? ""); setEditing(false); }} />
+                <MessageAction label="Save and resend" icon={<Check size={13} />} disabled={!draft.trim()} onClick={() => { onEditAndResend?.(draft); setEditing(false); }} />
+              </>
+            ) : (
+              <>
+                {onEditAndResend && <MessageAction label="Edit and resend" icon={<Pencil size={13} />} disabled={actionsDisabled} onClick={() => setEditing(true)} />}
+                {onRetry && <MessageAction label="Retry from here" icon={<RefreshCw size={13} />} disabled={actionsDisabled} onClick={onRetry} />}
+                {onDelete && <MessageAction label="Delete message" icon={<Trash2 size={13} />} disabled={actionsDisabled} onClick={onDelete} danger />}
+              </>
+            )}
           </div>
         </div>
       </article>
@@ -134,7 +176,10 @@ export function MessageBubble({ message, onOpenHtml }: Props) {
     <article className="group flex gap-3 py-4" data-context-copy={copyText || undefined} data-context-label="response">
       <div className="ib-brand-mark mt-0.5 h-7 w-7 text-[9px]">IB</div>
       <div className="min-w-0 flex-1">
-        <div className="mb-1 text-[13px] font-semibold text-[var(--text-0)]">InferenceBridge</div>
+        <div className="mb-1 flex items-center gap-2 text-[13px] font-semibold text-[var(--text-0)]">
+          <span>InferenceBridge</span>
+          {message.request_id && <button type="button" onClick={() => void navigator.clipboard.writeText(message.request_id!)} title={`Copy request ID ${message.request_id}`} className="max-w-36 truncate rounded bg-white/[0.04] px-1.5 py-0.5 font-mono text-[9px] font-normal text-[var(--text-3)] hover:bg-white/[0.07]">trace {message.request_id.slice(0, 8)}</button>}
+        </div>
         {imageSrc && <img src={imageSrc} alt="Assistant attachment" className="mb-3 max-h-[520px] max-w-full rounded-xl object-contain" />}
         {!imageSrc && message.image_path && (
           <GeneratedImageAttachment
@@ -157,9 +202,38 @@ export function MessageBubble({ message, onOpenHtml }: Props) {
         <div className="mt-1 flex h-8 items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
           {copyText && <CopyButton text={copyText} small />}
           {message.token_count != null && message.token_count > 0 && <span className="text-[10px] text-[var(--text-3)]">{message.token_count} tokens</span>}
+          {onRetry && <MessageAction label="Regenerate response" icon={<RotateCcw size={13} />} disabled={actionsDisabled} onClick={onRetry} />}
+          {onDelete && <MessageAction label="Delete response" icon={<Trash2 size={13} />} disabled={actionsDisabled} onClick={onDelete} danger />}
         </div>
       </div>
     </article>
+  );
+}
+
+function MessageAction({
+  label,
+  icon,
+  onClick,
+  disabled = false,
+  danger = false,
+}: {
+  label: string;
+  icon: ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className={`rounded-md p-1 transition disabled:cursor-not-allowed disabled:opacity-35 ${danger ? "text-[var(--text-3)] hover:bg-rose-400/10 hover:text-rose-300" : "text-[var(--text-3)] hover:bg-white/5 hover:text-[var(--text-0)]"}`}
+    >
+      {icon}
+    </button>
   );
 }
 

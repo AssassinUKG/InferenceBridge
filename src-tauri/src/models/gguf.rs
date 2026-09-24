@@ -420,6 +420,31 @@ pub fn read_gguf_meta_cached(path: &Path) -> Option<GgufMeta> {
     meta
 }
 
+/// Remove metadata for model files that were not present in the latest full
+/// scan. This is best-effort and intentionally separate from directory-local
+/// scans, which do not know the complete live model set.
+pub fn prune_gguf_cache(live_paths: &[PathBuf]) {
+    let live = live_paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<std::collections::HashSet<_>>();
+    let Ok(mut guard) = cache().lock() else {
+        return;
+    };
+    if retain_live_cache_entries(&mut guard.entries, &live) {
+        guard.dirty = true;
+    }
+}
+
+fn retain_live_cache_entries(
+    entries: &mut HashMap<String, GgufCacheEntry>,
+    live: &std::collections::HashSet<String>,
+) -> bool {
+    let previous_len = entries.len();
+    entries.retain(|path, _| live.contains(path));
+    entries.len() != previous_len
+}
+
 /// Flush the in-memory cache to disk if it changed. Call once at the end of a
 /// scan pass. Best-effort: persistence failures are logged, not fatal.
 pub fn flush_gguf_cache() {
@@ -464,6 +489,34 @@ mod tests {
             bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor data offset
         }
         bytes
+    }
+
+    #[test]
+    fn cache_pruning_removes_only_paths_missing_from_a_full_scan() {
+        let mut entries = HashMap::from([
+            (
+                "C:\\models\\live.gguf".to_string(),
+                GgufCacheEntry {
+                    size: 1,
+                    mtime: 1,
+                    meta: None,
+                },
+            ),
+            (
+                "C:\\models\\deleted.gguf".to_string(),
+                GgufCacheEntry {
+                    size: 2,
+                    mtime: 2,
+                    meta: None,
+                },
+            ),
+        ]);
+        let live = std::collections::HashSet::from(["C:\\models\\live.gguf".to_string()]);
+
+        assert!(retain_live_cache_entries(&mut entries, &live));
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key("C:\\models\\live.gguf"));
+        assert!(!retain_live_cache_entries(&mut entries, &live));
     }
 
     #[test]

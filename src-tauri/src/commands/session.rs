@@ -1,6 +1,6 @@
 //! Tauri commands for session management.
 
-use crate::session::db::SessionInfo;
+use crate::session::db::{SavedPromptInfo, SessionInfo};
 use crate::state::SharedState;
 
 #[tauri::command]
@@ -26,6 +26,16 @@ pub async fn list_sessions(
     let s = state.read().await;
     let db = s.session_db.lock().map_err(|e| e.to_string())?;
     db.list_sessions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn search_sessions(
+    state: tauri::State<'_, SharedState>,
+    query: String,
+) -> Result<Vec<SessionInfo>, String> {
+    let s = state.read().await;
+    let db = s.session_db.lock().map_err(|e| e.to_string())?;
+    db.search_sessions(&query).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -70,4 +80,81 @@ pub async fn get_session_messages(
     let s = state.read().await;
     let db = s.session_db.lock().map_err(|e| e.to_string())?;
     db.get_messages(&session_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_message(
+    state: tauri::State<'_, SharedState>,
+    session_id: String,
+    message_id: i64,
+) -> Result<(), String> {
+    let s = state.read().await;
+    let db = s.session_db.lock().map_err(|e| e.to_string())?;
+    db.delete_message(&session_id, message_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn truncate_messages_from(
+    state: tauri::State<'_, SharedState>,
+    session_id: String,
+    message_id: i64,
+) -> Result<(), String> {
+    let s = state.read().await;
+    let db = s.session_db.lock().map_err(|e| e.to_string())?;
+    db.truncate_messages_from(&session_id, message_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_session_system_prompt(
+    state: tauri::State<'_, SharedState>,
+    session_id: String,
+    content: Option<String>,
+) -> Result<(), String> {
+    let s = state.read().await;
+    let app_handle = s.app_handle.clone();
+    {
+        let db = s.session_db.lock().map_err(|e| e.to_string())?;
+        db.set_session_system_prompt(&session_id, content.as_deref())
+            .map_err(|e| e.to_string())?;
+    }
+    drop(s);
+    if let Some(handle) = app_handle {
+        use tauri::Emitter;
+        let _ = handle.emit("session-messages-changed", session_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_saved_prompts(
+    state: tauri::State<'_, SharedState>,
+) -> Result<Vec<SavedPromptInfo>, String> {
+    let s = state.read().await;
+    let db = s.session_db.lock().map_err(|e| e.to_string())?;
+    db.list_saved_prompts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_prompt(
+    state: tauri::State<'_, SharedState>,
+    id: Option<String>,
+    name: String,
+    content: String,
+) -> Result<String, String> {
+    let s = state.read().await;
+    let db = s.session_db.lock().map_err(|e| e.to_string())?;
+    db.save_prompt(id.as_deref(), &name, &content)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_saved_prompt(
+    state: tauri::State<'_, SharedState>,
+    id: String,
+) -> Result<(), String> {
+    let s = state.read().await;
+    let db = s.session_db.lock().map_err(|e| e.to_string())?;
+    db.delete_saved_prompt(&id).map_err(|e| e.to_string())
 }

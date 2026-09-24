@@ -173,21 +173,17 @@ pub async fn find_release_asset(pattern: &str) -> anyhow::Result<(String, String
 
     let patterns: Vec<&str> = pattern.split('|').map(|p| p.trim()).collect();
 
-    for release in releases.iter() {
-        for p in &patterns {
-            if let Some(asset) = find_matching_asset(&release.assets, p) {
-                tracing::debug!(
-                    version = %release.tag_name,
-                    asset = %asset.name,
-                    "Found matching server binary"
-                );
-                return Ok((
-                    release.tag_name.clone(),
-                    asset.browser_download_url.clone(),
-                    asset.size,
-                ));
-            }
-        }
+    if let Some((release, asset)) = find_preferred_release_asset(&releases, &patterns) {
+        tracing::debug!(
+            version = %release.tag_name,
+            asset = %asset.name,
+            "Found matching server binary"
+        );
+        return Ok((
+            release.tag_name.clone(),
+            asset.browser_download_url.clone(),
+            asset.size,
+        ));
     }
 
     // Collect all asset names from the first release for the error message
@@ -597,41 +593,32 @@ pub async fn check_for_update() -> anyhow::Result<Option<(String, String, u64)>>
     let current = current_version();
     let patterns = server_binary_patterns();
 
-    // Scan releases for the first one with a matching Windows server binary
-    for release in releases.iter() {
-        // Releases are newest-first. If the installed build is equal to or
-        // ahead of this release, every remaining stable release is older too.
+    // Pattern priority must win across releases. A freshly published release
+    // can temporarily contain only the CPU archive while its CUDA artifacts
+    // are still uploading. Selecting release-first silently downgraded an
+    // existing CUDA install to CPU in that window.
+    if let Some((release, asset)) = find_preferred_release_asset(&releases, &patterns) {
         if !release_is_newer(current.as_deref(), &release.tag_name) {
             tracing::debug!(
                 installed = ?current,
                 available = %release.tag_name,
-                "llama-server is up-to-date or ahead of the stable channel"
+                asset = %asset.name,
+                "llama-server is up-to-date or ahead of the preferred package channel"
             );
             return Ok(None);
         }
 
-        // Try to find a server binary in this release
-        if let Some(asset) = patterns
-            .iter()
-            .find_map(|p| find_matching_asset(&release.assets, p))
-        {
-            tracing::debug!(
-                version = %release.tag_name,
-                asset = %asset.name,
-                size_mb = asset.size / (1024 * 1024),
-                "Update available for llama-server"
-            );
-            return Ok(Some((
-                release.tag_name.clone(),
-                asset.browser_download_url.clone(),
-                asset.size,
-            )));
-        }
-
         tracing::debug!(
             version = %release.tag_name,
-            "Release has no Windows server binary, checking older releases..."
+            asset = %asset.name,
+            size_mb = asset.size / (1024 * 1024),
+            "Update available for llama-server"
         );
+        return Ok(Some((
+            release.tag_name.clone(),
+            asset.browser_download_url.clone(),
+            asset.size,
+        )));
     }
 
     let releases_checked: Vec<&str> = releases.iter().map(|r| r.tag_name.as_str()).collect();
@@ -639,6 +626,17 @@ pub async fn check_for_update() -> anyhow::Result<Option<(String, String, u64)>>
         "No compatible llama-server binary found in {len} recent releases: {releases_checked:?}",
         len = releases.len()
     ))
+}
+
+fn find_preferred_release_asset<'a>(
+    releases: &'a [GithubRelease],
+    patterns: &[&str],
+) -> Option<(&'a GithubRelease, &'a GithubAsset)> {
+    patterns.iter().find_map(|pattern| {
+        releases.iter().find_map(|release| {
+            find_matching_asset(&release.assets, pattern).map(|asset| (release, asset))
+        })
+    })
 }
 
 fn find_matching_asset<'a>(assets: &'a [GithubAsset], pattern: &str) -> Option<&'a GithubAsset> {
@@ -1009,7 +1007,8 @@ fn file_is_locked(error: &std::io::Error) -> bool {
 mod tests {
     use super::{
         asset_pattern_for, cuda_package_flavor, file_is_locked, find_matching_asset,
-        matching_cuda_runtime_asset, release_is_newer, GithubAsset,
+        find_preferred_release_asset, matching_cuda_runtime_asset, release_is_newer, GithubAsset,
+        GithubRelease,
     };
 
     fn asset(name: &str) -> GithubAsset {
@@ -1055,6 +1054,26 @@ mod tests {
             .split('|')
             .find_map(|pattern| find_matching_asset(&assets, pattern))
             .expect("a CUDA package should match");
+        assert!(selected.name.contains("cuda-12.4"));
+    }
+
+    #[test]
+    fn preferred_cuda_package_is_not_replaced_by_newer_cpu_only_release() {
+        let releases = vec![
+            GithubRelease {
+                tag_name: "b10870".to_string(),
+                assets: vec![asset("llama-b10870-bin-win-cpu-x64.zip")],
+            },
+            GithubRelease {
+                tag_name: "b10869".to_string(),
+                assets: vec![asset("llama-b10869-bin-win-cuda-12.4-x64.zip")],
+            },
+        ];
+        let patterns = super::server_binary_patterns();
+        let (release, selected) = find_preferred_release_asset(&releases, &patterns)
+            .expect("the CUDA package should remain preferred");
+
+        assert_eq!(release.tag_name, "b10869");
         assert!(selected.name.contains("cuda-12.4"));
     }
 

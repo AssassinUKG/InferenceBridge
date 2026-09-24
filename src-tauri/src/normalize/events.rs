@@ -168,11 +168,7 @@ pub fn parse_normalized_for_profile(raw: &str, profile: &ModelProfile) -> Normal
             text: Some(visible_text.clone()),
             tool_call: None,
             raw_span: Some(visible_text.clone()),
-            parser_stage: if normalized_calls.is_empty() {
-                "strict_profile".to_string()
-            } else {
-                tool_stage.to_string()
-            },
+            parser_stage: tool_stage.to_string(),
             decision: "preserved user-visible text".to_string(),
         });
     }

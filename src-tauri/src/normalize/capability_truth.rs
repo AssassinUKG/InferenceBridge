@@ -267,14 +267,124 @@ enum StreamGateMode {
     PassthroughThenBuffered,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamPrefixDecision {
+    Wait,
+    Passthrough,
+    Buffered,
+}
+
 const STREAM_TOOL_MARKERS: &[&str] = &[
     "<tool_call>",
     "<|tool_call>",
     "<function=",
+    "<div class=\"tool_code\"",
     "[tool_call]",
     "<channel|>",
     "<|channel>",
 ];
+
+const STREAM_JSON_TOOL_KEYS: &[&str] = &[
+    "action",
+    "name",
+    "tool",
+    "tool_call",
+    "tool_calls",
+    "tool_name",
+];
+
+fn first_json_object_key(value: &str) -> Option<&str> {
+    let object = value.strip_prefix('{')?.trim_start();
+    let key_body = object.strip_prefix('"')?;
+    let mut escaped = false;
+    for (index, ch) in key_body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some(&key_body[..index]),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn classify_stream_prefix(value: &str) -> StreamPrefixDecision {
+    let normalized = value.trim_start().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return StreamPrefixDecision::Wait;
+    }
+
+    for marker in STREAM_TOOL_MARKERS {
+        if normalized.starts_with(marker) {
+            return StreamPrefixDecision::Buffered;
+        }
+        if marker.starts_with(&normalized) {
+            return StreamPrefixDecision::Wait;
+        }
+    }
+
+    if normalized.starts_with('[') && !normalized.starts_with("[{") {
+        let array_body = normalized[1..].trim_start();
+        let starts_as_json_array = array_body.starts_with(|ch: char| {
+            ch == '"' || ch == '-' || ch == '[' || ch == ']' || ch.is_ascii_digit()
+        }) || array_body.starts_with("true")
+            || array_body.starts_with("false")
+            || array_body.starts_with("null");
+        if starts_as_json_array {
+            return StreamPrefixDecision::Passthrough;
+        }
+        let Some(close) = normalized.find(']') else {
+            return if normalized.len() < 128 {
+                StreamPrefixDecision::Wait
+            } else {
+                StreamPrefixDecision::Passthrough
+            };
+        };
+        let after_label = normalized[close + 1..].trim_start();
+        if after_label.is_empty() {
+            return StreamPrefixDecision::Wait;
+        }
+        return if after_label.starts_with('{') {
+            StreamPrefixDecision::Buffered
+        } else {
+            StreamPrefixDecision::Passthrough
+        };
+    }
+
+    let json_object = if normalized.starts_with('{') {
+        Some(normalized.as_str())
+    } else if normalized.starts_with("[{") {
+        Some(&normalized[1..])
+    } else {
+        None
+    };
+    if let Some(json_object) = json_object {
+        let object_body = json_object[1..].trim_start();
+        if !object_body.is_empty() && !object_body.starts_with('"') {
+            return StreamPrefixDecision::Passthrough;
+        }
+        if let Some(key) = first_json_object_key(json_object) {
+            return if STREAM_JSON_TOOL_KEYS.contains(&key) {
+                StreamPrefixDecision::Buffered
+            } else {
+                StreamPrefixDecision::Passthrough
+            };
+        }
+
+        // Hold only long enough to identify the first object key. Ordinary
+        // Markdown and JSON should never be delayed for the whole response.
+        return if json_object.len() < 128 {
+            StreamPrefixDecision::Wait
+        } else {
+            StreamPrefixDecision::Passthrough
+        };
+    }
+
+    StreamPrefixDecision::Passthrough
+}
 
 /// Prevent structured tool envelopes from flashing as ordinary assistant text
 /// while preserving token-by-token streaming for normal prose.
@@ -302,16 +412,17 @@ impl ToolOutputStreamGate {
             StreamGateMode::Buffered | StreamGateMode::PassthroughThenBuffered => None,
             StreamGateMode::Undecided => {
                 self.pending.push_str(delta);
-                let Some(first) = self.pending.chars().find(|ch| !ch.is_whitespace()) else {
-                    return None;
-                };
-                if matches!(first, '{' | '[' | '<' | '`') {
-                    self.mode = StreamGateMode::Buffered;
-                    None
-                } else {
-                    self.mode = StreamGateMode::Passthrough;
-                    let pending = std::mem::take(&mut self.pending);
-                    self.push_passthrough(&pending)
+                match classify_stream_prefix(&self.pending) {
+                    StreamPrefixDecision::Wait => None,
+                    StreamPrefixDecision::Buffered => {
+                        self.mode = StreamGateMode::Buffered;
+                        None
+                    }
+                    StreamPrefixDecision::Passthrough => {
+                        self.mode = StreamGateMode::Passthrough;
+                        let pending = std::mem::take(&mut self.pending);
+                        self.push_passthrough(&pending)
+                    }
                 }
             }
         }
@@ -479,6 +590,75 @@ mod tests {
         assert_eq!(prose_gate.push("Hello"), Some("Hello".to_string()));
         assert_eq!(prose_gate.push(" world"), Some(" world".to_string()));
         assert!(!prose_gate.should_emit_final());
+    }
+
+    #[test]
+    fn stream_gate_streams_markdown_and_normal_json_without_waiting_for_completion() {
+        let mut code_gate = ToolOutputStreamGate::default();
+        assert_eq!(
+            code_gate.push("```python\nprint('hello')\n"),
+            Some("```python\nprint('hello')\n".to_string())
+        );
+        assert!(!code_gate.should_emit_final());
+
+        let mut markdown_gate = ToolOutputStreamGate::default();
+        assert_eq!(markdown_gate.push("["), None);
+        assert_eq!(
+            markdown_gate.push("Read the docs](https://example.com)"),
+            Some("[Read the docs](https://example.com)".to_string())
+        );
+        assert!(!markdown_gate.should_emit_final());
+
+        let mut checkbox_gate = ToolOutputStreamGate::default();
+        assert_eq!(checkbox_gate.push("[x]"), None);
+        assert_eq!(
+            checkbox_gate.push(" completed"),
+            Some("[x] completed".to_string())
+        );
+
+        let mut json_gate = ToolOutputStreamGate::default();
+        assert_eq!(
+            json_gate.push("{\"message\":\"hello\","),
+            Some("{\"message\":\"hello\",".to_string())
+        );
+        assert_eq!(
+            json_gate.push("\"ok\":true}"),
+            Some("\"ok\":true}".to_string())
+        );
+        assert!(!json_gate.should_emit_final());
+
+        let mut config_gate = ToolOutputStreamGate::default();
+        assert_eq!(
+            config_gate.push("{\"path\":\"C:/models\","),
+            Some("{\"path\":\"C:/models\",".to_string())
+        );
+        assert!(!config_gate.should_emit_final());
+
+        let mut array_gate = ToolOutputStreamGate::default();
+        assert_eq!(array_gate.push("[1, 2,"), Some("[1, 2,".to_string()));
+        assert_eq!(array_gate.push(" 3]"), Some(" 3]".to_string()));
+        assert!(!array_gate.should_emit_final());
+    }
+
+    #[test]
+    fn stream_gate_waits_only_for_an_actual_fragmented_tool_marker() {
+        let mut gate = ToolOutputStreamGate::default();
+        assert_eq!(gate.push("<tool_"), None);
+        assert_eq!(gate.push("call>{\"name\":\"read_file\"}"), None);
+        assert!(gate.should_emit_final());
+
+        let mut square_gate = ToolOutputStreamGate::default();
+        assert_eq!(square_gate.push("[read_file]"), None);
+        assert_eq!(square_gate.push("{\"path\":\"README.md\"}"), None);
+        assert!(square_gate.should_emit_final());
+
+        let mut html_gate = ToolOutputStreamGate::default();
+        assert_eq!(html_gate.push("<"), None);
+        assert_eq!(
+            html_gate.push("p>Visible HTML</p>"),
+            Some("<p>Visible HTML</p>".to_string())
+        );
+        assert!(!html_gate.should_emit_final());
     }
 
     #[test]

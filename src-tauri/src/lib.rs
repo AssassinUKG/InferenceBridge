@@ -30,6 +30,57 @@ fn command_no_window(program: &str) -> std::process::Command {
 }
 
 #[cfg(windows)]
+fn clear_stale_managed_runtime_on_startup(api_host: &str, api_port: u16) {
+    let killed = match engine::process::LlamaProcess::kill_all_managed_processes() {
+        Ok(killed) => killed,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "Startup managed llama-server cleanup failed"
+            );
+            return;
+        }
+    };
+
+    if killed == 0 {
+        return;
+    }
+
+    tracing::warn!(
+        killed,
+        api_port,
+        "Startup removed stale managed llama-server process(es)"
+    );
+
+    // A force-closed IB process can leave its managed llama-server holding an
+    // inherited copy of the public API socket. Windows continues to attribute
+    // that listener to the dead IB PID until the child exits. Wait here, before
+    // Tauri schedules API startup, so the new instance binds cleanly on its
+    // first attempt instead of presenting a stale-owner recovery banner.
+    let bind_addr = api::server::socket_bind_address(api_host, api_port);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if std::net::TcpListener::bind(&bind_addr).is_ok() {
+            tracing::info!(
+                %bind_addr,
+                killed,
+                "Startup cleanup released the configured API port"
+            );
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                %bind_addr,
+                killed,
+                "Configured API port remained busy after startup managed-runtime cleanup"
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
 struct SingleInstanceGuard {
     handle: *mut std::ffi::c_void,
 }
@@ -254,6 +305,13 @@ fn run_desktop(
         None => return,
     };
 
+    // Only the primary instance reaches this point. Clean up a managed
+    // llama-server orphaned by a previous forced/crashed IB process before the
+    // new UI or public API starts. A second launch while IB is genuinely alive
+    // returns above and therefore never interrupts its loaded model.
+    #[cfg(windows)]
+    clear_stale_managed_runtime_on_startup(&app_config.server.host, app_config.server.port);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -286,6 +344,9 @@ fn run_desktop(
         })
         .invoke_handler(tauri::generate_handler![
             commands::model::list_models,
+            commands::model::get_model_launch_preferences,
+            commands::model::set_model_remembered_launch_config,
+            commands::model::set_model_saved_launch_configs,
             commands::model::scan_models,
             commands::model::load_model,
             commands::model::unload_model,
@@ -305,10 +366,17 @@ fn run_desktop(
             commands::chat::stop_generation,
             commands::session::create_session,
             commands::session::list_sessions,
+            commands::session::search_sessions,
             commands::session::delete_session,
             commands::session::rename_session,
             commands::session::set_session_pinned,
             commands::session::get_session_messages,
+            commands::session::delete_message,
+            commands::session::truncate_messages_from,
+            commands::session::set_session_system_prompt,
+            commands::session::list_saved_prompts,
+            commands::session::save_prompt,
+            commands::session::delete_saved_prompt,
             commands::context::get_context_status,
             commands::debug::get_raw_prompt,
             commands::debug::get_parse_trace,
@@ -329,7 +397,11 @@ fn run_desktop(
             commands::settings::rollback_llama_build,
             commands::tools::get_desktop_tool_settings,
             commands::tools::update_desktop_tool_settings,
+            commands::tools::get_session_desktop_tool_settings,
+            commands::tools::update_session_desktop_tool_settings,
+            commands::tools::list_desktop_tool_audit,
             commands::tools::respond_desktop_tool_approval,
+            commands::tools::inspect_mcp_server_tools,
             commands::benchmark::run_model_test,
             commands::benchmark::run_agent_tool_loop,
             commands::model::get_hf_sidecar_cache_status,

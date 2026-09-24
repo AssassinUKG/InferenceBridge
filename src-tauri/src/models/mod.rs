@@ -1,4 +1,5 @@
 pub mod gguf;
+pub mod identity;
 pub mod overrides;
 pub mod profiles;
 pub mod registry;

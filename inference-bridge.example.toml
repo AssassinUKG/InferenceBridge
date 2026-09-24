@@ -52,12 +52,21 @@ list_directory = true
 search_files = true
 inspect_json = true
 fetch_url = false
+# Audited web search uses Brave Search when an API key is configured. Results
+# are bounded and can be restricted to an allowlist or denylist of domains.
+web_search = false
+web_search_provider = "brave"
+web_search_api_key = ""
+web_search_allowed_domains = []
+web_search_blocked_domains = []
 git_tools = true
 write_file = false
 terminal = false
-# MCP configuration is reserved for the audited connector phase. Enabling
-# ordinary chat tools does not start an MCP server.
+# MCP stdio servers are launched only for an explicit Inspect action or an
+# approved tool call. Every server needs an explicit allowed_tools grant.
 mcp_enabled = false
+# Example:
+# mcp_servers = [{ name = "git", command = "uvx", args = ["mcp-server-git"], enabled = true, allowed_tools = ["git_status"], require_approval = true }]
 mcp_servers = []
 
 [process]
@@ -83,7 +92,7 @@ fit_mode = ""
 # cache_ram_mb = 8192
 # ctxcp = 4
 use_jinja = true
-reasoning_mode = "" # Tess/Qwen3.6 profiles resolve this explicitly to on or off
+reasoning_mode = "" # Qwen3.8 is the preferred default; model profiles resolve this to on or off
 template_mode = "repo"
 # template_name = "chatml"
 # custom_template_path = "C:\\path\\to\\template.jinja"

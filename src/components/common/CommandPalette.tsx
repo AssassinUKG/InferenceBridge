@@ -9,6 +9,7 @@ import {
   Plus,
   Search,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
 } from "lucide-react";
 import type { SessionInfo } from "../../lib/types";
@@ -36,6 +37,7 @@ const destinations: Array<{ id: AppNavId; label: string; icon: React.ReactNode }
   { id: "browse", label: "Model Hub", icon: <Search size={16} /> },
   { id: "benchmark", label: "Benchmarks", icon: <Gauge size={16} /> },
   { id: "context", label: "Context", icon: <Library size={16} /> },
+  { id: "tools", label: "Tool Audit", icon: <ShieldCheck size={16} /> },
   { id: "images", label: "Image Jobs", icon: <Image size={16} /> },
   { id: "debug", label: "API", icon: <Braces size={16} /> },
   { id: "settings", label: "Settings", icon: <Settings size={16} /> },

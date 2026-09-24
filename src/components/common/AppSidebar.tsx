@@ -18,6 +18,7 @@ import {
   ScrollText,
   Search,
   Settings,
+  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
@@ -31,6 +32,7 @@ export type AppNavId =
   | "benchmark"
   | "context"
   | "logs"
+  | "tools"
   | "images"
   | "debug"
   | "settings";
@@ -51,6 +53,7 @@ interface Props {
   onRenameSession: (id: string, name: string) => Promise<boolean>;
   onSetSessionPinned: (id: string, pinned: boolean) => Promise<boolean>;
   onExportSession: (session: SessionInfo) => void;
+  onSearchSessions: (query: string) => Promise<SessionInfo[]>;
 }
 
 const mainNavigation = [
@@ -63,6 +66,7 @@ const workspaceNavigation = [
   { id: "benchmark" as const, label: "Benchmarks", icon: Gauge },
   { id: "context" as const, label: "Context", icon: Library },
   { id: "logs" as const, label: "Logs", icon: ScrollText },
+  { id: "tools" as const, label: "Tool Audit", icon: ShieldCheck },
   { id: "images" as const, label: "Image Jobs", icon: Image },
   { id: "debug" as const, label: "API", icon: Braces },
 ];
@@ -83,22 +87,45 @@ export function AppSidebar({
   onRenameSession,
   onSetSessionPinned,
   onExportSession,
+  onSearchSessions,
 }: Props) {
   const [collapsed, setCollapsed] = useState(() => window.matchMedia("(max-width: 720px)").matches);
   const [query, setQuery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<SessionInfo[]>([]);
+  const [searching, setSearching] = useState(false);
   const sidebarHomeRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const apiRunning = apiState === "Running";
-  const filteredSessions = useMemo(() => {
-    const normalized = query.trim().toLocaleLowerCase();
-    if (!normalized) return sessions;
-    return sessions.filter((session) =>
-      (session.name ?? `Chat ${session.id.slice(0, 6)}`).toLocaleLowerCase().includes(normalized)
-    );
-  }, [query, sessions]);
+  const filteredSessions = useMemo(
+    () => query.trim() ? searchResults : sessions,
+    [query, searchResults, sessions],
+  );
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setSearchResults([]);
+      setSearching(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timeout = window.setTimeout(() => {
+      void onSearchSessions(trimmed).then((results) => {
+        if (!cancelled) {
+          setSearchResults(results);
+          setSearching(false);
+        }
+      });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [onSearchSessions, query, sessions]);
 
   useEffect(() => {
     if (!openMenuId) return undefined;
@@ -264,8 +291,10 @@ export function AppSidebar({
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {sessions.length === 0 ? (
               <div className="px-2 py-3 text-xs leading-5 text-[var(--text-3)]">No chats yet</div>
+            ) : searching ? (
+              <div className="px-2 py-3 text-xs leading-5 text-[var(--text-3)]">Searching conversations…</div>
             ) : filteredSessions.length === 0 ? (
-              <div className="px-2 py-3 text-xs leading-5 text-[var(--text-3)]">No matching chats</div>
+              <div className="px-2 py-3 text-xs leading-5 text-[var(--text-3)]">No matching chats or messages</div>
             ) : (
               filteredSessions.map((session) => {
                 const active = session.id === activeSessionId && activeTab === "chat";

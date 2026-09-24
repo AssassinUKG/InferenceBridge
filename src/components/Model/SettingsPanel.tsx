@@ -1040,6 +1040,8 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
     !!persistedSettings &&
     (persistedSettings.server_host !== settings.server_host ||
       persistedSettings.server_port !== settings.server_port ||
+      persistedSettings.permissive_cors !== settings.permissive_cors ||
+      persistedSettings.allowed_origins.join("\n") !== settings.allowed_origins.join("\n") ||
       (persistedSettings.api_key ?? "") !== (settings.api_key ?? ""));
   const dirtyApiMessage = `Unsaved API changes: ${serverUrl} will not be used until you save. Current saved endpoint is ${persistedServerUrl}.`;
   const statusMessage = apiStopping
@@ -1226,6 +1228,42 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
             value={settings.api_key ?? ""}
             onChange={(v) => setSettings({ ...settings, api_key: v || null })}
           />
+          <Divider />
+          <FieldRow
+            label="Allowed browser origins"
+            hint="One exact origin per line. Localhost and 127.0.0.1 are always allowed."
+          >
+            <textarea
+              value={settings.allowed_origins.join("\n")}
+              onChange={(event) => setSettings({
+                ...settings,
+                allowed_origins: event.target.value.split(/\r?\n/),
+              })}
+              rows={3}
+              placeholder={"https://my-dashboard.example\ntauri://localhost"}
+              className="ib-field w-full resize-y font-mono text-xs"
+            />
+          </FieldRow>
+          <Divider />
+          <FieldRow
+            label="Allow every browser origin"
+            hint="Legacy compatibility mode. Leave off unless a trusted client cannot use an exact origin."
+          >
+            <Toggle
+              checked={settings.permissive_cors}
+              onChange={() => setSettings({
+                ...settings,
+                permissive_cors: !settings.permissive_cors,
+              })}
+            />
+          </FieldRow>
+          {(isLanMode || settings.permissive_cors) && (
+            <div className="border-t border-amber-400/20 bg-amber-400/7 px-4 py-3 text-xs text-amber-200">
+              {isLanMode
+                ? "Network exposure is enabled. Use an API key and allow only the browser origins you trust."
+                : "Any website can call this API from your browser while permissive CORS is enabled."}
+            </div>
+          )}
           <Divider />
           <FieldRow
             label="Automatic model changes"

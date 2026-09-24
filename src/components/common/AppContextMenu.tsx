@@ -13,6 +13,7 @@ import {
   Scissors,
   Search,
   Settings,
+  ShieldCheck,
   Undo2,
 } from "lucide-react";
 import {
@@ -259,6 +260,7 @@ function menuActions(
     ["browse", "Open Model Hub", Search],
     ["benchmark", "Open Benchmarks", Gauge],
     ["images", "Open Image Jobs", Image],
+    ["tools", "Open Tool Audit", ShieldCheck],
     ["settings", "Open Settings", Settings],
   ];
   actions.push({

@@ -21,6 +21,11 @@ function settings(overrides = {}) {
     search_files: true,
     inspect_json: true,
     fetch_url: false,
+    web_search: false,
+    web_search_provider: "brave",
+    web_search_api_key: null,
+    web_search_allowed_domains: [],
+    web_search_blocked_domains: [],
     git_tools: true,
     write_file: false,
     terminal: false,
@@ -58,6 +63,16 @@ test("tool profile counts match the schemas shown in the composer", () => {
     write_file: true,
     terminal: true,
   })), 8);
+  assert.equal(desktopToolActiveCount(settings({
+    mode: "developer",
+    web_search: true,
+    web_search_api_key: "configured",
+  })), 10);
+  assert.equal(desktopToolActiveCount(settings({
+    mode: "developer",
+    mcp_enabled: true,
+    mcp_servers: [{ name: "git", command: "uvx", args: [], enabled: true, allowed_tools: ["status"], require_approval: true }],
+  })), 10);
 });
 
 test("Windows verbatim prefixes are hidden from tool paths", () => {

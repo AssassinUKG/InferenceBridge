@@ -42,6 +42,11 @@ export interface ModelInfo {
   has_chat_template: boolean;
 }
 
+export interface ModelLaunchPreferences {
+  remembered_config: unknown | null;
+  saved_configs: unknown[];
+}
+
 export type KvCacheType = "f16" | "bf16" | "q8_0" | "q4_0";
 
 export type KvCachePrecision =
@@ -413,9 +418,18 @@ export interface SessionInfo {
   updated_at: string;
 }
 
+export interface SavedPromptInfo {
+  id: string;
+  name: string;
+  content: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MessageInfo {
   id: number;
   role: string;
+  request_id?: string | null;
   content: string | null;
   display_content?: string | null;
   reasoning_content?: string | null;
@@ -432,6 +446,7 @@ export interface MessageInfo {
 export interface ToolCallInfo {
   id: number;
   call_id: string | null;
+  request_id?: string | null;
   name: string;
   arguments: string | null;
   result: string | null;
@@ -444,6 +459,14 @@ export interface McpServerSettings {
   command: string;
   args: string[];
   enabled: boolean;
+  allowed_tools: string[];
+  require_approval: boolean;
+}
+
+export interface McpToolDescriptor {
+  name: string;
+  description: string | null;
+  input_schema: Record<string, unknown>;
 }
 
 export interface DesktopToolSettings {
@@ -459,6 +482,11 @@ export interface DesktopToolSettings {
   search_files: boolean;
   inspect_json: boolean;
   fetch_url: boolean;
+  web_search: boolean;
+  web_search_provider: string;
+  web_search_api_key: string | null;
+  web_search_allowed_domains: string[];
+  web_search_blocked_domains: string[];
   git_tools: boolean;
   write_file: boolean;
   terminal: boolean;
@@ -474,7 +502,26 @@ export interface ToolApprovalRequest {
   arguments: Record<string, unknown>;
   summary: string;
   preview: string | null;
+  diff_hunks: Array<{
+    index: number;
+    header: string;
+    lines: string[];
+  }> | null;
+  base_sha256: string | null;
   risk: "network" | "write" | "terminal" | string;
+}
+
+export interface ToolAuditEntry {
+  id: number;
+  session_id: string;
+  session_name: string | null;
+  message_id: number;
+  call_id: string | null;
+  request_id: string | null;
+  name: string;
+  arguments: string | null;
+  result: string | null;
+  created_at: string;
 }
 
 export interface ContextStatus {
@@ -497,6 +544,8 @@ export interface AppSettings {
   backend_preference: string;
   server_host: string;
   server_port: number;
+  permissive_cors: boolean;
+  allowed_origins: string[];
   api_model_autoload_enabled: boolean;
   scan_dirs: string[];
   batch_size: number;
@@ -625,6 +674,7 @@ export interface HubAccessStatus {
   reachable: boolean;
   user: string | null;
   error: string | null;
+  destination_dir: string | null;
 }
 
 export interface HfSidecarSyncFile {

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::state::ApiServerState;
@@ -124,6 +124,15 @@ async fn serve_api_server(
 
     update_api_status(&state, ApiServerState::Starting, None).await;
 
+    let (permissive_cors, allowed_origins) = {
+        let app_state = state.read().await;
+        (
+            app_state.config.server.permissive_cors,
+            app_state.config.server.allowed_origins.clone(),
+        )
+    };
+    let cors = api_cors_layer(permissive_cors, allowed_origins);
+
     let app = Router::new()
         .nest("/v1", api_routes())
         .nest("/api/v1", native_api_routes())
@@ -140,7 +149,7 @@ async fn serve_api_server(
             require_api_key,
         ))
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state.clone());
 
     // Attempt to evict any stale process holding our port before binding.
@@ -190,6 +199,47 @@ async fn serve_api_server(
     }
 
     Ok(())
+}
+
+fn api_cors_layer(permissive: bool, allowed_origins: Vec<String>) -> CorsLayer {
+    if permissive {
+        return CorsLayer::permissive();
+    }
+
+    let configured = allowed_origins
+        .into_iter()
+        .map(|origin| origin.trim().trim_end_matches('/').to_ascii_lowercase())
+        .filter(|origin| !origin.is_empty())
+        .collect::<Vec<_>>();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _request_parts| {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            origin_is_loopback(origin)
+                || configured
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(origin.trim_end_matches('/')))
+        }))
+        .allow_methods(Any)
+        .allow_headers(Any)
+}
+
+fn origin_is_loopback(origin: &str) -> bool {
+    let normalized = origin.trim().to_ascii_lowercase();
+    let Some((scheme, remainder)) = normalized.split_once("://") else {
+        return false;
+    };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let authority = remainder.split('/').next().unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,8 +1061,8 @@ impl Drop for ApiServerGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        constant_time_eq, is_api_auth_exempt, port_owner_is_killable, reachable_api_url,
-        socket_bind_address, strip_utf8_bom,
+        constant_time_eq, is_api_auth_exempt, origin_is_loopback, port_owner_is_killable,
+        reachable_api_url, socket_bind_address, strip_utf8_bom,
     };
     use axum::body::Bytes;
     use axum::http::Method;
@@ -1075,5 +1125,14 @@ mod tests {
     fn ipv6_socket_checks_preserve_wildcard_while_http_probes_use_loopback() {
         assert_eq!(socket_bind_address("::", 8800), "[::]:8800");
         assert_eq!(reachable_api_url("::", 8800), "http://[::1]:8800/v1");
+    }
+
+    #[test]
+    fn cors_loopback_detection_allows_local_ports_but_rejects_remote_origins() {
+        assert!(origin_is_loopback("http://localhost:5173"));
+        assert!(origin_is_loopback("https://127.0.0.1:8800"));
+        assert!(origin_is_loopback("http://[::1]:3000"));
+        assert!(!origin_is_loopback("https://example.com"));
+        assert!(!origin_is_loopback("file://localhost/app"));
     }
 }

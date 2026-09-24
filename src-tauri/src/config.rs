@@ -38,6 +38,18 @@ pub struct DesktopToolsConfig {
     pub search_files: bool,
     pub inspect_json: bool,
     pub fetch_url: bool,
+    /// Search the public web through the configured provider. Queries and
+    /// result URLs are recorded in the normal desktop-tool audit trail.
+    pub web_search: bool,
+    /// Currently supported: "brave". Empty keeps search unavailable.
+    pub web_search_provider: String,
+    /// Provider credential. Kept in the local IB config and never returned in
+    /// tool results or exposed to the model.
+    pub web_search_api_key: Option<String>,
+    /// Optional domain allow/deny controls applied to both the request and the
+    /// returned result set.
+    pub web_search_allowed_domains: Vec<String>,
+    pub web_search_blocked_domains: Vec<String>,
     pub git_tools: bool,
     pub write_file: bool,
     pub terminal: bool,
@@ -45,13 +57,31 @@ pub struct DesktopToolsConfig {
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServerConfig {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
     pub enabled: bool,
+    /// Only these discovered tools are exposed to the model. An empty list
+    /// means the server is configured but grants no tool access.
+    pub allowed_tools: Vec<String>,
+    /// Preserve a human-in-the-loop boundary for every MCP call by default.
+    pub require_approval: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            enabled: false,
+            allowed_tools: Vec::new(),
+            require_approval: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +90,10 @@ pub struct ServerConfig {
     pub port: u16,
     pub host: String,
     pub autostart: bool,
+    /// Opt back into the legacy allow-any-origin API behavior.
+    pub permissive_cors: bool,
+    /// Additional exact browser origins allowed alongside localhost origins.
+    pub allowed_origins: Vec<String>,
     /// Server-level default temperature (overridden by per-request value).
     pub default_temperature: Option<f32>,
     /// Server-level default top-p.
@@ -319,6 +353,11 @@ impl Default for DesktopToolsConfig {
             search_files: true,
             inspect_json: true,
             fetch_url: false,
+            web_search: false,
+            web_search_provider: "brave".to_string(),
+            web_search_api_key: None,
+            web_search_allowed_domains: Vec::new(),
+            web_search_blocked_domains: Vec::new(),
             git_tools: true,
             write_file: false,
             terminal: false,
@@ -334,6 +373,12 @@ impl Default for ServerConfig {
             port: 8800,
             host: "127.0.0.1".to_string(),
             autostart: true,
+            permissive_cors: false,
+            allowed_origins: vec![
+                "tauri://localhost".to_string(),
+                "http://tauri.localhost".to_string(),
+                "https://tauri.localhost".to_string(),
+            ],
             default_temperature: None,
             default_top_p: None,
             default_top_k: None,
@@ -568,6 +613,22 @@ impl Default for UiConfig {
     }
 }
 
+// Test state must never open the operator's sessions/download/job databases.
+// Windows known-folder APIs do not honor an APPDATA environment override.
+#[cfg(test)]
+pub fn app_support_dir() -> PathBuf {
+    static TEST_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TEST_DIR
+        .get_or_init(|| {
+            let path = std::env::temp_dir()
+                .join(format!("inferencebridge-tests-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create isolated test support directory");
+            path
+        })
+        .clone()
+}
+
+#[cfg(not(test))]
 pub fn app_support_dir() -> PathBuf {
     let mut candidates = Vec::new();
 
@@ -591,6 +652,7 @@ pub fn app_support_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+#[cfg(not(test))]
 fn directory_is_writable(path: &PathBuf) -> bool {
     if std::fs::create_dir_all(path).is_err() {
         return false;

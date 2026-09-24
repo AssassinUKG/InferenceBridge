@@ -6,9 +6,14 @@ import {
   HUB_LIST_MIN_WIDTH,
   HUB_SEPARATOR_WIDTH,
   adjustHubListWidthByKeyboard,
+  assessQuantFit,
   chooseRecommendedQuant,
   clampHubListWidth,
   defaultHubListWidth,
+  isSmallQuant,
+  localLoadPresetEligible,
+  modelHubRecommendationScore,
+  quantQualityLabel,
   resizeHubListWidth,
 } from "../src/lib/modelHubLayout.ts";
 
@@ -27,11 +32,94 @@ test("Q4_K_M is the preferred balanced quant", () => {
   assert.equal(chooseRecommendedQuant([q5, q4Generic, q4]), q4);
 });
 
+test("Flash-Next repositories prefer their published Q4_K_XL over full precision", () => {
+  const bf16 = quant("BF16", { size_bytes: 250 * 1024 ** 3 });
+  const xl = quant("UD-Q4_K_XL", { size_bytes: 111 * 1024 ** 3 });
+  assert.equal(chooseRecommendedQuant([bf16, xl]), xl);
+});
+
 test("installation state does not influence the recommendation", () => {
   const installedQ4 = quant("Q4_K_M", { installed: true });
   const availableQ6 = quant("Q6_K", { installed: false });
   assert.equal(chooseRecommendedQuant([availableQ6, installedQ4]), installedQ4);
   assert.equal(chooseRecommendedQuant([]), null);
+});
+
+test("quant guidance explains common quality tiers", () => {
+  assert.equal(quantQualityLabel(quant("Q4_K_M")), "Balanced quality and size");
+  assert.equal(quantQualityLabel(quant("Q8_0")), "Highest quantized quality");
+  assert.equal(quantQualityLabel(quant("IQ2_XXS")), "Minimum memory");
+  assert.equal(quantQualityLabel(quant("BF16")), "Maximum fidelity");
+  assert.equal(quantQualityLabel(quant("UD-Q4_K_M")), "Balanced quality and size");
+});
+
+test("GPU fit guidance keeps headroom for context", () => {
+  const comfortable = quant("Q4_K_M", { size_bytes: 4 * 1024 ** 3 });
+  const tight = quant("Q8_0", { size_bytes: 21 * 1024 ** 3 });
+  const spill = quant("F16", { size_bytes: 28 * 1024 ** 3 });
+
+  assert.equal(assessQuantFit(comfortable, 24 * 1024).label, "Comfortable GPU fit");
+  assert.equal(assessQuantFit(tight, 24 * 1024).label, "Tight at large context");
+  assert.equal(assessQuantFit(spill, 24 * 1024).label, "RAM spill likely");
+});
+
+test("Flash-Next is rejected by the RTX 3090 host-memory fit gate", () => {
+  const flashNextQ4 = quant("UD-Q4_K_XL", { size_bytes: 111 * 1024 ** 3 });
+  const fit = assessQuantFit(flashNextQ4, 24 * 1024, 64 * 1024);
+  assert.equal(fit.label, "Does not fit this PC");
+  assert.equal(localLoadPresetEligible(flashNextQ4, 24 * 1024, 64 * 1024), false);
+});
+
+test("small-model filtering requires a known file at or below the limit", () => {
+  assert.equal(isSmallQuant(quant("Q8_0", { size_bytes: 278 * 1024 ** 2 })), true);
+  assert.equal(isSmallQuant(quant("Q4_K_M", { size_gb: 4.01 })), false);
+  assert.equal(isSmallQuant(quant("Q4_K_M")), false);
+});
+
+test("Hub recommendations prefer established fitting Unsloth chat models over fresh utility repos", () => {
+  const unsloth = {
+    id: "unsloth/Qwen3.8-27B-GGUF",
+    name: "Qwen3.8 27B",
+    author: "unsloth",
+    downloads: 7_000_000,
+    likes: 3_000,
+    tags: ["conversational", "text-generation", "agentic-coding"],
+    pipeline_tag: "text-generation",
+    quants: [quant("UD-Q4_K_M", { size_bytes: 16.5 * 1024 ** 3 })],
+  };
+  const bootstrap = {
+    id: "patdev/k3-a40-bootstrap",
+    name: "k3 a40 bootstrap",
+    author: "patdev",
+    downloads: 870,
+    likes: 0,
+    tags: ["vllm", "runpod"],
+    pipeline_tag: null,
+    quants: [quant("Q8_0", { size_bytes: 2.23 * 1024 ** 3 })],
+  };
+
+  assert.ok(modelHubRecommendationScore(unsloth, 24 * 1024) > modelHubRecommendationScore(bootstrap, 24 * 1024));
+});
+
+test("24 GB recommendations keep dense Qwen3.8 ahead of Flash-Next", () => {
+  const dense = {
+    id: "unsloth/Qwen3.8-27B-GGUF",
+    downloads: 20_000,
+    likes: 600,
+    tags: ["conversational", "text-generation"],
+    pipeline_tag: "text-generation",
+    quants: [quant("UD-Q4_K_M", { size_bytes: 16.5 * 1024 ** 3 })],
+  };
+  const flashNext = {
+    id: "unsloth/Qwen3.8-Flash-Next-GGUF",
+    downloads: 2_000_000,
+    likes: 5_000,
+    tags: ["conversational", "text-generation"],
+    pipeline_tag: "text-generation",
+    quants: [quant("UD-Q4_K_XL", { size_bytes: 111 * 1024 ** 3 })],
+  };
+
+  assert.ok(modelHubRecommendationScore(dense, 24 * 1024) > modelHubRecommendationScore(flashNext, 24 * 1024));
 });
 
 test("the default split is about 36 percent and respects panel minima", () => {

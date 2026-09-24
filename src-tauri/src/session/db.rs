@@ -41,6 +41,7 @@ impl SessionDb {
                 id          TEXT PRIMARY KEY,
                 name        TEXT,
                 model_id    TEXT,
+                tool_policy_override TEXT,
                 automatic_name INTEGER NOT NULL DEFAULT 0,
                 pinned      INTEGER NOT NULL DEFAULT 0,
                 created_at  TEXT NOT NULL DEFAULT (datetime('now')),
@@ -51,6 +52,7 @@ impl SessionDb {
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id        TEXT NOT NULL REFERENCES sessions(id),
                 role              TEXT NOT NULL,
+                request_id        TEXT,
                 content           TEXT,
                 display_content   TEXT,
                 reasoning_content TEXT,
@@ -67,6 +69,7 @@ impl SessionDb {
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id  INTEGER NOT NULL REFERENCES messages(id),
                 call_id     TEXT,
+                request_id  TEXT,
                 name        TEXT NOT NULL,
                 arguments   TEXT,
                 result      TEXT
@@ -83,10 +86,19 @@ impl SessionDb {
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
             CREATE INDEX IF NOT EXISTS idx_tool_calls_message ON tool_calls(message_id);
             CREATE INDEX IF NOT EXISTS idx_context_snapshots_session ON context_snapshots(session_id);
+
+            CREATE TABLE IF NOT EXISTS prompt_library (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                content     TEXT NOT NULL,
+                created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            );
             ",
         )?;
         self.ensure_session_columns()?;
         self.ensure_message_columns()?;
+        self.ensure_tool_call_columns()?;
         self.renumber_automatic_sessions()?;
         Ok(())
     }
@@ -133,6 +145,16 @@ impl SessionDb {
                 [],
             )?;
         }
+        if !names.iter().any(|column| column == "system_prompt") {
+            self.conn
+                .execute("ALTER TABLE sessions ADD COLUMN system_prompt TEXT", [])?;
+        }
+        if !names.iter().any(|column| column == "tool_policy_override") {
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN tool_policy_override TEXT",
+                [],
+            )?;
+        }
 
         Ok(())
     }
@@ -174,7 +196,22 @@ impl SessionDb {
             self.conn
                 .execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT", [])?;
         }
+        if !names.iter().any(|col| col == "request_id") {
+            self.conn
+                .execute("ALTER TABLE messages ADD COLUMN request_id TEXT", [])?;
+        }
 
+        Ok(())
+    }
+
+    fn ensure_tool_call_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(tool_calls)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let names = columns.filter_map(|column| column.ok()).collect::<Vec<_>>();
+        if !names.iter().any(|column| column == "request_id") {
+            self.conn
+                .execute("ALTER TABLE tool_calls ADD COLUMN request_id TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -244,6 +281,36 @@ impl SessionDb {
         Ok(rows.filter_map(|row| row.ok()).collect())
     }
 
+    pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionInfo>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.list_sessions();
+        }
+
+        let needle = query.to_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT s.id, s.name, s.model_id, s.pinned, s.created_at, s.updated_at
+             FROM sessions s
+             LEFT JOIN messages m ON m.session_id = s.id
+             WHERE instr(lower(COALESCE(s.name, '')), ?1) > 0
+                OR instr(lower(COALESCE(s.system_prompt, '')), ?1) > 0
+                OR instr(lower(COALESCE(m.content, '')), ?1) > 0
+                OR instr(lower(COALESCE(m.display_content, '')), ?1) > 0
+             ORDER BY s.pinned DESC, s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![needle], |row| {
+            Ok(SessionInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                model_id: row.get(2)?,
+                pinned: row.get::<_, i64>(3)? != 0,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|row| row.ok()).collect())
+    }
+
     pub fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), "Conversation title cannot be empty");
@@ -276,9 +343,21 @@ impl SessionDb {
         token_count: u32,
         image_base64: Option<&str>,
     ) -> Result<i64> {
+        self.add_message_for_request(session_id, role, content, token_count, image_base64, None)
+    }
+
+    pub fn add_message_for_request(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        token_count: u32,
+        image_base64: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO messages (session_id, role, content, image_base64, token_count) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![session_id, role, content, image_base64, token_count],
+            "INSERT INTO messages (session_id, role, content, image_base64, token_count, request_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![session_id, role, content, image_base64, token_count, request_id],
         )?;
         let message_id = self.conn.last_insert_rowid();
         self.conn.execute(
@@ -286,6 +365,14 @@ impl SessionDb {
             rusqlite::params![session_id],
         )?;
         Ok(message_id)
+    }
+
+    pub fn set_message_request_id(&self, message_id: i64, request_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET request_id = ?2 WHERE id = ?1",
+            rusqlite::params![message_id, request_id],
+        )?;
+        Ok(())
     }
 
     pub fn update_message_generation_stats(
@@ -357,44 +444,249 @@ impl SessionDb {
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<MessageInfo>> {
         let mut messages = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, role, content, display_content, reasoning_content, image_base64, image_path, image_metadata, token_count, tokens_evaluated, tokens_predicted, created_at FROM messages WHERE session_id = ?1 ORDER BY id",
+                "SELECT id, role, request_id, content, display_content, reasoning_content, image_base64, image_path, image_metadata, token_count, tokens_evaluated, tokens_predicted, created_at FROM messages WHERE session_id = ?1 ORDER BY id",
             )?;
             let rows = stmt.query_map(rusqlite::params![session_id], |row| {
                 Ok(MessageInfo {
                     id: row.get(0)?,
                     role: row.get(1)?,
-                    content: row.get(2)?,
-                    display_content: row.get(3)?,
-                    reasoning_content: row.get(4)?,
-                    image_base64: row.get(5)?,
-                    image_path: row.get(6)?,
-                    image_metadata: row.get(7)?,
-                    token_count: row.get(8)?,
-                    tokens_evaluated: row.get(9)?,
-                    tokens_predicted: row.get(10)?,
-                    created_at: row.get(11)?,
+                    request_id: row.get(2)?,
+                    content: row.get(3)?,
+                    display_content: row.get(4)?,
+                    reasoning_content: row.get(5)?,
+                    image_base64: row.get(6)?,
+                    image_path: row.get(7)?,
+                    image_metadata: row.get(8)?,
+                    token_count: row.get(9)?,
+                    tokens_evaluated: row.get(10)?,
+                    tokens_predicted: row.get(11)?,
+                    created_at: row.get(12)?,
                     tool_calls: Vec::new(),
                 })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
+        let system_prompt = self.conn.query_row(
+            "SELECT system_prompt FROM sessions WHERE id = ?1",
+            rusqlite::params![session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )?;
+        if let Some(prompt) = system_prompt.filter(|prompt| !prompt.trim().is_empty()) {
+            messages.insert(
+                0,
+                MessageInfo {
+                    id: 0,
+                    role: "system".to_string(),
+                    request_id: None,
+                    content: Some(prompt),
+                    display_content: None,
+                    reasoning_content: None,
+                    image_base64: None,
+                    image_path: None,
+                    image_metadata: None,
+                    token_count: None,
+                    tokens_evaluated: None,
+                    tokens_predicted: None,
+                    created_at: String::new(),
+                    tool_calls: Vec::new(),
+                },
+            );
+        }
+
         let mut tool_stmt = self.conn.prepare(
-            "SELECT id, call_id, name, arguments, result FROM tool_calls WHERE message_id = ?1 ORDER BY id",
+            "SELECT id, call_id, request_id, name, arguments, result FROM tool_calls WHERE message_id = ?1 ORDER BY id",
         )?;
         for message in &mut messages {
             let calls = tool_stmt.query_map(rusqlite::params![message.id], |row| {
                 Ok(ToolCallInfo {
                     id: row.get(0)?,
                     call_id: row.get(1)?,
-                    name: row.get(2)?,
-                    arguments: row.get(3)?,
-                    result: row.get(4)?,
+                    request_id: row.get(2)?,
+                    name: row.get(3)?,
+                    arguments: row.get(4)?,
+                    result: row.get(5)?,
                 })
             })?;
             message.tool_calls = calls.collect::<rusqlite::Result<Vec<_>>>()?;
         }
         Ok(messages)
+    }
+
+    pub fn set_session_system_prompt(&self, session_id: &str, content: Option<&str>) -> Result<()> {
+        let normalized = content.map(str::trim).filter(|value| !value.is_empty());
+        let changed = self.conn.execute(
+            "UPDATE sessions SET system_prompt = ?2, updated_at = datetime('now') WHERE id = ?1",
+            rusqlite::params![session_id, normalized],
+        )?;
+        anyhow::ensure!(changed == 1, "Conversation not found");
+        self.conn.execute(
+            "DELETE FROM context_snapshots WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_tool_policy_override(&self, session_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT tool_policy_override FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn set_session_tool_policy_override(
+        &self,
+        session_id: &str,
+        settings: Option<&str>,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE sessions
+             SET tool_policy_override = ?2, updated_at = datetime('now')
+             WHERE id = ?1",
+            rusqlite::params![session_id, settings],
+        )?;
+        anyhow::ensure!(changed == 1, "Conversation not found");
+        Ok(())
+    }
+
+    pub fn list_tool_audit(&self, query: Option<&str>, limit: u32) -> Result<Vec<ToolAuditInfo>> {
+        let needle = query.map(str::trim).filter(|value| !value.is_empty());
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT tc.id, m.session_id, s.name, m.id, tc.call_id, tc.request_id,
+                    tc.name, tc.arguments, tc.result, m.created_at
+             FROM tool_calls tc
+             JOIN messages m ON m.id = tc.message_id
+             JOIN sessions s ON s.id = m.session_id
+             WHERE ?1 IS NULL
+                OR instr(lower(COALESCE(s.name, '')), lower(?1)) > 0
+                OR instr(lower(COALESCE(tc.name, '')), lower(?1)) > 0
+                OR instr(lower(COALESCE(tc.call_id, '')), lower(?1)) > 0
+                OR instr(lower(COALESCE(tc.request_id, '')), lower(?1)) > 0
+                OR instr(lower(COALESCE(tc.arguments, '')), lower(?1)) > 0
+                OR instr(lower(COALESCE(tc.result, '')), lower(?1)) > 0
+             ORDER BY tc.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![needle, limit], |row| {
+            Ok(ToolAuditInfo {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                session_name: row.get(2)?,
+                message_id: row.get(3)?,
+                call_id: row.get(4)?,
+                request_id: row.get(5)?,
+                name: row.get(6)?,
+                arguments: row.get(7)?,
+                result: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        Ok(rows.filter_map(|row| row.ok()).collect())
+    }
+
+    pub fn list_saved_prompts(&self) -> Result<Vec<SavedPromptInfo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, content, created_at, updated_at FROM prompt_library ORDER BY lower(name)",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SavedPromptInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                content: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(|row| row.ok()).collect())
+    }
+
+    pub fn save_prompt(&self, id: Option<&str>, name: &str, content: &str) -> Result<String> {
+        let name = name.trim();
+        let content = content.trim();
+        anyhow::ensure!(!name.is_empty(), "Prompt name cannot be empty");
+        anyhow::ensure!(!content.is_empty(), "Prompt content cannot be empty");
+        let id = id
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.conn.execute(
+            "INSERT INTO prompt_library (id, name, content) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, content = excluded.content, updated_at = datetime('now')",
+            rusqlite::params![id, name, content],
+        )?;
+        Ok(id)
+    }
+
+    pub fn delete_saved_prompt(&self, id: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "DELETE FROM prompt_library WHERE id = ?1",
+            rusqlite::params![id],
+        )?;
+        anyhow::ensure!(changed == 1, "Saved prompt not found");
+        Ok(())
+    }
+
+    pub fn delete_message(&self, session_id: &str, message_id: i64) -> Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let belongs = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2)",
+            rusqlite::params![message_id, session_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        anyhow::ensure!(belongs, "Message not found in this conversation");
+        transaction.execute(
+            "DELETE FROM tool_calls WHERE message_id = ?1",
+            rusqlite::params![message_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM messages WHERE id = ?1 AND session_id = ?2",
+            rusqlite::params![message_id, session_id],
+        )?;
+        // Snapshots represent the old transcript and must never survive an edit.
+        transaction.execute(
+            "DELETE FROM context_snapshots WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        transaction.execute(
+            "UPDATE sessions SET updated_at = datetime('now') WHERE id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn truncate_messages_from(&self, session_id: &str, message_id: i64) -> Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let belongs = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2)",
+            rusqlite::params![message_id, session_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        anyhow::ensure!(belongs, "Message not found in this conversation");
+        transaction.execute(
+            "DELETE FROM tool_calls WHERE message_id IN (
+                SELECT id FROM messages WHERE session_id = ?1 AND id >= ?2
+             )",
+            rusqlite::params![session_id, message_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND id >= ?2",
+            rusqlite::params![session_id, message_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM context_snapshots WHERE session_id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        transaction.execute(
+            "UPDATE sessions SET updated_at = datetime('now') WHERE id = ?1",
+            rusqlite::params![session_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn add_tool_call(
@@ -405,9 +697,21 @@ impl SessionDb {
         arguments: &str,
         result: Option<&str>,
     ) -> Result<i64> {
+        self.add_tool_call_for_request(message_id, call_id, name, arguments, result, None)
+    }
+
+    pub fn add_tool_call_for_request(
+        &self,
+        message_id: i64,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        result: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO tool_calls (message_id, call_id, name, arguments, result) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![message_id, call_id, name, arguments, result],
+            "INSERT INTO tool_calls (message_id, call_id, name, arguments, result, request_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![message_id, call_id, name, arguments, result, request_id],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -504,6 +808,7 @@ pub struct SessionInfo {
 pub struct MessageInfo {
     pub id: i64,
     pub role: String,
+    pub request_id: Option<String>,
     pub content: Option<String>,
     pub display_content: Option<String>,
     pub reasoning_content: Option<String>,
@@ -518,12 +823,36 @@ pub struct MessageInfo {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
+pub struct SavedPromptInfo {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolCallInfo {
     pub id: i64,
     pub call_id: Option<String>,
+    pub request_id: Option<String>,
     pub name: String,
     pub arguments: Option<String>,
     pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolAuditInfo {
+    pub id: i64,
+    pub session_id: String,
+    pub session_name: Option<String>,
+    pub message_id: i64,
+    pub call_id: Option<String>,
+    pub request_id: Option<String>,
+    pub name: String,
+    pub arguments: Option<String>,
+    pub result: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -623,6 +952,32 @@ mod tests {
     }
 
     #[test]
+    fn request_trace_is_shared_by_messages_and_tool_calls() {
+        let db = in_memory_db();
+        let session = db.create_automatic_session(None).expect("create chat");
+        let request_id = "request-certification-123";
+        let message = db
+            .add_message_for_request(&session, "assistant", "checked", 1, None, Some(request_id))
+            .expect("add traced message");
+        db.add_tool_call_for_request(
+            message,
+            "call-1",
+            "inspect_json",
+            "{}",
+            Some("{\"status\":\"completed\"}"),
+            Some(request_id),
+        )
+        .expect("add traced tool call");
+
+        let messages = db.get_messages(&session).expect("read chat");
+        assert_eq!(messages[0].request_id.as_deref(), Some(request_id));
+        assert_eq!(
+            messages[0].tool_calls[0].request_id.as_deref(),
+            Some(request_id)
+        );
+    }
+
+    #[test]
     fn rename_and_pin_are_persisted_and_pinned_sessions_sort_first() {
         let db = in_memory_db();
         let first = db
@@ -678,5 +1033,105 @@ mod tests {
             )
             .expect("custom marker");
         assert_eq!(custom_marker, 0);
+    }
+
+    #[test]
+    fn search_matches_titles_system_prompts_and_message_content() {
+        let db = in_memory_db();
+        let title_match = db.create_session("Release checklist", None).unwrap();
+        let content_match = db.create_session("Chat notes", None).unwrap();
+        let system_match = db.create_session("Agent chat", None).unwrap();
+        db.add_message(
+            &content_match,
+            "user",
+            "Investigate the cobalt parser",
+            0,
+            None,
+        )
+        .unwrap();
+        db.set_session_system_prompt(&system_match, Some("You are a careful cartographer"))
+            .unwrap();
+
+        assert_eq!(db.search_sessions("release").unwrap()[0].id, title_match);
+        assert_eq!(db.search_sessions("cobalt").unwrap()[0].id, content_match);
+        assert_eq!(
+            db.search_sessions("cartographer").unwrap()[0].id,
+            system_match
+        );
+    }
+
+    #[test]
+    fn retry_truncation_removes_downstream_turns_and_stale_snapshots() {
+        let db = in_memory_db();
+        let session = db.create_session("Retry", None).unwrap();
+        let first = db.add_message(&session, "user", "first", 0, None).unwrap();
+        db.add_message(&session, "assistant", "old reply", 0, None)
+            .unwrap();
+        db.add_message(&session, "user", "later", 0, None).unwrap();
+        db.add_context_snapshot(&session, "stale", 42).unwrap();
+
+        db.truncate_messages_from(&session, first).unwrap();
+
+        assert!(db.get_messages(&session).unwrap().is_empty());
+        assert!(db.latest_context_snapshot(&session).unwrap().is_none());
+    }
+
+    #[test]
+    fn prompt_library_and_active_system_prompt_are_persistent() {
+        let db = in_memory_db();
+        let session = db.create_session("Prompted", None).unwrap();
+        let id = db.save_prompt(None, "Code review", "Be precise").unwrap();
+        db.set_session_system_prompt(&session, Some("Be precise"))
+            .unwrap();
+
+        let prompts = db.list_saved_prompts().unwrap();
+        assert_eq!(prompts[0].id, id);
+        assert_eq!(prompts[0].name, "Code review");
+        let messages = db.get_messages(&session).unwrap();
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content.as_deref(), Some("Be precise"));
+    }
+
+    #[test]
+    fn chat_tool_policy_override_can_be_set_and_cleared() {
+        let db = in_memory_db();
+        let session = db.create_session("Scoped tools", None).unwrap();
+        assert!(db.session_tool_policy_override(&session).unwrap().is_none());
+        db.set_session_tool_policy_override(&session, Some("{\"mode\":\"read_only\"}"))
+            .unwrap();
+        assert_eq!(
+            db.session_tool_policy_override(&session)
+                .unwrap()
+                .as_deref(),
+            Some("{\"mode\":\"read_only\"}")
+        );
+        db.set_session_tool_policy_override(&session, None).unwrap();
+        assert!(db.session_tool_policy_override(&session).unwrap().is_none());
+    }
+
+    #[test]
+    fn tool_audit_searches_calls_across_sessions() {
+        let db = in_memory_db();
+        let session = db.create_session("API review", None).unwrap();
+        let message = db
+            .add_message(&session, "assistant", "checking", 1, None)
+            .unwrap();
+        db.add_tool_call_for_request(
+            message,
+            "call-audit",
+            "inspect_json",
+            "{\"path\":\"swagger.json\"}",
+            Some("{\"status\":\"completed\"}"),
+            Some("request-audit"),
+        )
+        .unwrap();
+        assert_eq!(db.list_tool_audit(Some("swagger"), 20).unwrap().len(), 1);
+        assert_eq!(db.list_tool_audit(Some("missing"), 20).unwrap().len(), 0);
+        let row = db
+            .list_tool_audit(Some("API review"), 20)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.name, "inspect_json");
+        assert_eq!(row.request_id.as_deref(), Some("request-audit"));
     }
 }

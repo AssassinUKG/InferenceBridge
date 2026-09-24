@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 
 use super::{gguf::GgufMeta, overrides::HfModelMetadata, profiles::ModelProfile};
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CachedTemplateCandidate {
+    pub path: PathBuf,
+    pub source_repo: String,
+    pub source: String,
+}
+
 /// Information about a discovered model file.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScannedModel {
@@ -18,6 +25,11 @@ pub struct ScannedModel {
     /// True only when the GGUF tensor table contains native MTP/next-token
     /// prediction heads. Directory and repository names are not trusted.
     pub supports_mtp: bool,
+    /// Sidecars and managed templates are resolved once during the scan. The
+    /// UI-facing model list must remain an in-memory projection with no file I/O.
+    pub mmproj_candidate: Option<PathBuf>,
+    pub mtp_companion_candidate: Option<PathBuf>,
+    pub template_candidate: Option<CachedTemplateCandidate>,
 }
 
 /// Scan a directory recursively for .gguf files.
@@ -29,6 +41,7 @@ pub fn scan_directory(dir: &Path) -> Vec<ScannedModel> {
     let mut paths = Vec::new();
     collect_gguf_paths(dir, &mut paths);
     let mut models = parse_paths(&paths);
+    super::gguf::flush_gguf_cache();
     models.sort_by(|a, b| a.filename.cmp(&b.filename));
     models
 }
@@ -75,7 +88,6 @@ fn parse_paths(paths: &[PathBuf]) -> Vec<ScannedModel> {
         .par_iter()
         .filter_map(|p| parse_model_file(p))
         .collect();
-    super::gguf::flush_gguf_cache();
     models
 }
 
@@ -87,8 +99,21 @@ fn parse_model_file(path: &Path) -> Option<ScannedModel> {
         .as_ref()
         .and_then(|meta| meta.architecture.as_deref());
     let profile = super::overrides::detect_effective_profile_with_arch(&filename, architecture);
-    let hf_metadata = super::overrides::effective_hf_metadata(&filename);
+    let hf_metadata = super::overrides::effective_hf_metadata(&filename)
+        .or_else(|| infer_hf_metadata_from_model_path(path));
     let supports_mtp = super::gguf::has_mtp_tensors(path);
+    let mmproj_candidate = crate::engine::process::find_mmproj_for_model(path);
+    let mtp_companion_candidate = find_mtp_companion_for_model(path);
+    let template_candidate = hf_metadata.as_ref().and_then(|metadata| {
+        let repo_id = metadata.repo_id.as_deref()?;
+        let (path, source_repo, source) =
+            super::sidecars::effective_template_cache(repo_id, metadata.template_path.as_deref())?;
+        Some(CachedTemplateCandidate {
+            path,
+            source_repo,
+            source,
+        })
+    });
     Some(ScannedModel {
         path: path.to_path_buf(),
         filename,
@@ -97,6 +122,51 @@ fn parse_model_file(path: &Path) -> Option<ScannedModel> {
         hf_metadata,
         gguf_meta,
         supports_mtp,
+        mmproj_candidate,
+        mtp_companion_candidate,
+        template_candidate,
+    })
+}
+
+/// Recover Hugging Face identity from the conventional LM Studio layout:
+/// `.../models/<owner>/<repo>/<file>.gguf`.
+///
+/// This deliberately accepts only that exact shape. Arbitrary local folders
+/// must not be presented as remote repositories merely because their parent
+/// directories happen to resemble an owner and repository name.
+fn infer_hf_metadata_from_model_path(path: &Path) -> Option<HfModelMetadata> {
+    let filename = path.file_name()?.to_str()?.trim();
+    let repo_dir = path.parent()?;
+    let owner_dir = repo_dir.parent()?;
+    let models_dir = owner_dir.parent()?;
+    if !models_dir
+        .file_name()?
+        .to_str()?
+        .eq_ignore_ascii_case("models")
+    {
+        return None;
+    }
+
+    let repo = repo_dir.file_name()?.to_str()?.trim();
+    let owner = owner_dir.file_name()?.to_str()?.trim();
+    if filename.is_empty()
+        || repo.is_empty()
+        || owner.is_empty()
+        || repo.starts_with('.')
+        || owner.starts_with('.')
+    {
+        return None;
+    }
+
+    Some(HfModelMetadata {
+        repo_id: Some(format!("{owner}/{repo}")),
+        file: Some(filename.to_string()),
+        source_revision: None,
+        file_oid: None,
+        file_size: None,
+        template_path: None,
+        has_repo_template: false,
+        supports_vision: None,
     })
 }
 
@@ -130,14 +200,6 @@ fn is_auxiliary_file(filename: &str) -> bool {
     false
 }
 
-fn normalized_model_name(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn is_mtp_companion_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     lower.starts_with("mtp-")
@@ -149,8 +211,7 @@ fn is_mtp_companion_filename(filename: &str) -> bool {
 }
 
 fn qwen38_27b_name(filename: &str) -> bool {
-    let normalized = normalized_model_name(filename);
-    normalized.contains("qwen3827b")
+    crate::models::identity::is_qwen38_27b(filename)
 }
 
 /// Find a conservative, exact-family MTP companion beside a Qwen3.8 target.
@@ -216,7 +277,28 @@ pub fn find_mtp_companion_for_model(model_path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_mtp_companion_for_model, is_auxiliary_file};
+    use super::{
+        find_mtp_companion_for_model, infer_hf_metadata_from_model_path, is_auxiliary_file,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn infers_hugging_face_identity_from_lm_studio_model_layout() {
+        let path = Path::new(
+            r"C:\cache\lm-studio\models\unsloth\Qwen3.8-27B-GGUF\Qwen3.8-27B-UD-Q4_K_M.gguf",
+        );
+        let metadata = infer_hf_metadata_from_model_path(path).expect("infer HF metadata");
+        assert_eq!(
+            metadata.repo_id.as_deref(),
+            Some("unsloth/Qwen3.8-27B-GGUF")
+        );
+        assert_eq!(metadata.file.as_deref(), Some("Qwen3.8-27B-UD-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn leaves_arbitrary_local_model_paths_unlinked() {
+        assert!(infer_hf_metadata_from_model_path(Path::new(r"C:\models\loose.gguf")).is_none());
+    }
 
     #[test]
     fn treats_dot_mmproj_files_as_auxiliary() {
@@ -294,6 +376,8 @@ pub fn scan_all(dirs: &[PathBuf]) -> Vec<ScannedModel> {
     paths.dedup();
 
     let mut all = parse_paths(&paths);
+    super::gguf::prune_gguf_cache(&paths);
+    super::gguf::flush_gguf_cache();
     all.sort_by(|a, b| a.path.cmp(&b.path));
     all.dedup_by(|a, b| a.path == b.path);
     all

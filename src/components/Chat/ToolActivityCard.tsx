@@ -130,7 +130,12 @@ export function ToolActivityCard({ call }: { call: ToolCallInfo }) {
               <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/20 p-2.5 text-[11px] leading-5 text-[var(--text-1)]">{resultText}</pre>
             </>
           )}
-          {call.call_id && <div className="mt-2 truncate font-mono text-[9px] text-[var(--text-3)]">{call.call_id}</div>}
+          {(call.request_id || call.call_id) && (
+            <div className="mt-2 space-y-1 font-mono text-[9px] text-[var(--text-3)]">
+              {call.request_id && <button type="button" onClick={() => void navigator.clipboard.writeText(call.request_id!)} title="Copy request trace ID" className="block max-w-full truncate rounded px-1 py-0.5 hover:bg-white/5">request {call.request_id}</button>}
+              {call.call_id && <div className="truncate px-1">tool {call.call_id}</div>}
+            </div>
+          )}
         </div>
       )}
     </section>

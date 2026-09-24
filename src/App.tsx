@@ -21,6 +21,7 @@ import { DebugInspector } from "./components/Debug/DebugInspector";
 import { ModelBrowser } from "./components/Model/ModelBrowser";
 import { BenchmarkPanel } from "./components/Benchmark/BenchmarkPanel";
 import { ImageJobsPanel } from "./components/Image/ImageJobsPanel";
+import { ToolAuditPanel } from "./components/Tools/ToolAuditPanel";
 import type { AppSettings, LiveStreamDelta, LiveStreamSnapshot, LoadProgress, ModelInfo, RuntimePackInfo } from "./lib/types";
 import * as api from "./lib/tauri";
 import type { DownloadProgress } from "./lib/tauri";
@@ -50,6 +51,7 @@ const TAB_LABELS: Record<Tab, string> = {
   benchmark: "Benchmark",
   context: "Context",
   logs: "Logs",
+  tools: "Tool Audit",
   images: "Image Jobs",
   debug: "API",
   settings: "Settings",
@@ -62,6 +64,7 @@ const TAB_DESCRIPTIONS: Record<Tab, string> = {
   benchmark: "Performance workspace",
   context: "Context and KV state",
   logs: "Inference event stream",
+  tools: "Permissioned tool history",
   images: "Shared image generation queue",
   debug: "OpenAI-compatible developer API",
   settings: "Runtime and app preferences",
@@ -74,6 +77,7 @@ interface ContextWorkspaceProps {
   model: ModelInfo | null;
   onConfigureModel: (trigger: HTMLElement | null) => void;
   onOpenBenchmarks: () => void;
+  onStopGeneration: () => Promise<void> | void;
 }
 
 interface UiNotice {
@@ -1028,6 +1032,7 @@ function ContextWorkspace({
   model,
   onConfigureModel,
   onOpenBenchmarks,
+  onStopGeneration,
 }: ContextWorkspaceProps) {
   return (
     <ContextPanel
@@ -1037,6 +1042,7 @@ function ContextWorkspace({
       model={model}
       onConfigureModel={onConfigureModel}
       onOpenBenchmarks={onOpenBenchmarks}
+      onStopGeneration={onStopGeneration}
     />
   );
 }
@@ -1246,6 +1252,7 @@ function App() {
         onRenameSession={session.renameSession}
         onSetSessionPinned={session.setSessionPinned}
         onExportSession={(sessionInfo) => { void handleExportSession(sessionInfo); }}
+        onSearchSessions={session.searchSessions}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -1433,6 +1440,9 @@ function App() {
               loadedModelVisionStatusText={loadedModelVisionStatusText}
               onSend={chat.sendMessage}
               onStop={chat.stopGeneration}
+              onRetryMessage={chat.retryFromMessage}
+              onEditAndResend={chat.editAndResend}
+              onDeleteMessage={chat.deleteMessage}
               canCreateSession={session.ready}
               creatingSession={session.isCreating}
               onCreateSession={() => { void handleNewSession(); }}
@@ -1451,6 +1461,7 @@ function App() {
             <ModelBrowser
               models={model.models}
               onRefresh={model.scanModels}
+              onOpenModels={() => setActiveTab("models")}
             />
           </div>
 
@@ -1493,6 +1504,7 @@ function App() {
                 if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
               }}
               onOpenBenchmarks={() => openBenchmarksForModel(loadedModelEntry)}
+              onStopGeneration={chat.stopGeneration}
             />
           </div>
 
@@ -1501,6 +1513,10 @@ function App() {
               snapshot={model.processStatus?.live_stream ?? null}
               snapshots={model.processStatus?.live_streams ?? []}
             />
+          </div>
+
+          <div className={`h-full ${activeTab === "tools" ? "block" : "hidden"}`}>
+            <ToolAuditPanel />
           </div>
 
           <div className={`h-full ${activeTab === "images" ? "block" : "hidden"}`}>

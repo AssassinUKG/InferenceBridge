@@ -104,10 +104,33 @@ impl ModelProfile {
         // instead of inheriting Qwen3.5's direct-chat sampler blindly.
         let normalized_name = model_name.to_lowercase().replace('_', "-");
         let is_qwen36 = normalized_name.contains("qwen3.6");
-        let is_qwen38 = normalized_name.contains("qwen3.8");
+        // The RVN Qwen3.8 unrestricted release uses compact artifact names
+        // such as `RVN-Q4_K_M-multilingual-mtp.gguf`. Recognize the published
+        // family prefix so copied/local files still receive Qwen3.8 defaults.
+        let is_qwen38 = crate::models::identity::is_qwen38(model_name);
         if is_qwen36 || is_qwen38 {
             profile.default_max_output_tokens = Some(8192);
-            profile.default_context_window = Some(35000);
+            profile.default_context_window = Some(
+                if is_qwen38
+                    && normalized_name.contains("27b")
+                    && normalized_name.contains("iq4-xs")
+                {
+                    // The 15 GB IQ4_XS lane deliberately spends its saved weight
+                    // memory on a larger working window. The launcher pairs this
+                    // tier with Q8 KV unless the caller explicitly overrides it.
+                    65_536
+                } else if is_qwen38
+                    && normalized_name.contains("27b")
+                    && (normalized_name.contains("q5-k-m") || normalized_name.contains("q5-k-p"))
+                {
+                    // On a 24 GB card, Q5 is the quality lane rather than the
+                    // long-context lane. Keep enough headroom for runtime buffers,
+                    // embedded MTP and an optional vision projector.
+                    16_384
+                } else {
+                    35_000
+                },
+            );
             profile.max_context_window = Some(262144);
             profile.supports_vision = true;
             // Qwen3.6 already uses this proven low-variance sampler, and Qwen3.8
@@ -182,6 +205,17 @@ impl ModelProfile {
             Self::gemma4()
         } else if lower.contains("gemma") {
             Self::gemma()
+        } else if lower.contains("hermes") {
+            // Hermes releases commonly wrap Llama-family weights but use the
+            // Hermes XML tool envelope and standard think tags. Filename
+            // detection must therefore win over the generic Llama native-API
+            // profile or streamed XML calls are left as visible text.
+            let mut profile = Self::llama3();
+            profile.tool_call_format = ToolCallFormat::HermesXml;
+            profile.think_tag_style = ThinkTagStyle::Standard;
+            profile.parser_type = ParserType::HermesFallback;
+            profile.allow_fallback_extraction = true;
+            profile
         } else if lower.contains("llama")
             && (lower.contains("3.")
                 || lower.contains("3-")
@@ -731,6 +765,39 @@ mod tests {
         assert_eq!(profile.default_presence_penalty, Some(0.0));
         assert!(profile.disable_thinking_for_tools);
         assert!(!profile.stop_markers.is_empty());
+    }
+
+    #[test]
+    fn qwen3_8_27b_quant_tiers_choose_vram_aware_context_defaults() {
+        let quality = ModelProfile::detect("Qwen3.8-27B-Uncensored-Q5_K_M.gguf");
+        let quality_perfect =
+            ModelProfile::detect("Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q5_K_P.gguf");
+        let long_context = ModelProfile::detect("Qwen3.8-27B-Uncensored-IQ4_XS.gguf");
+
+        assert_eq!(quality.default_context_window, Some(16_384));
+        assert_eq!(quality_perfect.default_context_window, Some(16_384));
+        assert_eq!(long_context.default_context_window, Some(65_536));
+        assert_eq!(long_context.max_context_window, Some(262_144));
+    }
+
+    #[test]
+    fn rvn_qwen3_8_artifact_uses_agent_stability_defaults() {
+        let profile =
+            ModelProfile::detect_with_arch("RVN-Q4_K_M-multilingual-mtp.gguf", Some("qwen35"));
+        assert_eq!(profile.default_context_window, Some(35000));
+        assert_eq!(profile.default_temperature, Some(0.1));
+        assert_eq!(profile.default_top_p, Some(0.95));
+        assert!(!profile.supports_parallel_tools);
+        assert!(profile.disable_thinking_for_tools);
+    }
+
+    #[test]
+    fn hermes_filename_uses_xml_tools_and_standard_reasoning_tags() {
+        let profile = ModelProfile::detect("Hermes-3-Llama-3.1-8B.Q4_K_M.gguf");
+        assert_eq!(profile.tool_call_format, ToolCallFormat::HermesXml);
+        assert_eq!(profile.think_tag_style, ThinkTagStyle::Standard);
+        assert_eq!(profile.parser_type, ParserType::HermesFallback);
+        assert!(profile.allow_fallback_extraction);
     }
 
     #[test]

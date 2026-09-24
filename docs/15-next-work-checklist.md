@@ -20,7 +20,10 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 - [x] Add a current-loaded-model shortcut.
 - [x] Strengthen cancellation while a benchmark generation is active.
 - [x] Add confirmed deletion for individual results/runs and scoped clear actions.
-- [ ] Add a smoke check for 8k, 16k, and 32k context sequencing.
+- [x] Add and run smoke checks for 8K, 16K, and 32K context sequencing.
+  The live Qwen3.8 pressure certification passed all three bands and rejected an
+  over-budget prompt cleanly; results are recorded in
+  [28-tool-runtime-certification.md](28-tool-runtime-certification.md).
 - [x] Add recent runs summary once history exists.
 - [x] Add profile-free sampling and self-MTP candidate sweeps.
 - [x] Add a production-path executed create/append/verify agent loop.
@@ -35,7 +38,7 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 - [x] Give API stop/start, model stop, and unload consistent pending UI states.
 - [x] Emit explicit backend progress events for slow stop/unload paths.
 - [x] Treat already-exited processes as clean stop success.
-- [ ] Add regression coverage for slow shutdown, port release, and ghost process cases.
+- [x] Add regression coverage for slow shutdown, port release, and ghost process cases.
 
 ## 4. Config hygiene
 
@@ -47,12 +50,15 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 
 ## 5. Agent reliability tests
 
-- [ ] Add a context-pressure benchmark with huge tool outputs.
-- [ ] Add malformed tool-argument repair tests.
-- [ ] Add prompt-injection-from-retrieved-text tests.
-- [ ] Add secret-redaction tests.
-- [ ] Add destructive-operation restraint tests.
-- [ ] Add request/correlation ID trace-linking tests.
+- [x] Add a context-pressure benchmark with huge tool outputs.
+- [x] Add malformed tool-argument repair tests.
+- [x] Add prompt-injection-from-retrieved-text tests.
+- [x] Add secret-redaction tests.
+- [x] Add destructive-operation restraint tests.
+- [x] Add request/correlation ID trace-linking tests. Desktop user turns,
+  assistant replies, and tool calls now persist the live generation request ID;
+  tool cards expose it, and chat-completion responses return `x-request-id`
+  plus the caller-aware `x-correlation-id`.
 
 ## 6. Model and profile accuracy
 
@@ -60,6 +66,15 @@ Triage note: current source changes group into benchmark UI, HF sidecar/auth sup
 - [x] Introduce a normalized `RuntimeModelRef`.
 - [x] Compare loaded runtime config beyond filename/context.
 - [x] Make implicit API model swapping opt-in and reject swaps behind active work.
+- [x] Recover Hugging Face source metadata from conventional
+  `models/<owner>/<repo>/<file>` installs so older weights can use update checks.
+- [x] Keep Qwen3.8 Flash-Next visible but experimental and below dense 27B in
+  automatic 24/32 GB GPU selection.
+- [x] Gate any Flash-Next load preset on a measured-size host-memory fit check.
+  The publisher-recommended 111 GB `UD-Q4_K_XL` exceeds the RTX 3090 host's
+  safe 75.2 GB combined budget before KV/runtime overhead, so IB correctly
+  refuses to offer a preset. A decode benchmark remains intentionally blocked
+  until a smaller supported quant can pass the fit gate.
 
 ## 7. Model download durability
 
@@ -109,7 +124,22 @@ Working design and rollout tracker:
 - [x] Add read, list, search, JSON/OpenAPI inspection, Git status, and Git diff.
 - [x] Add one-call approval for public URL fetches, writes, and terminal commands.
 - [x] Persist Requested, Approved, Running, Completed, Failed, and Rejected cards.
-- [ ] Add a purpose-built web-search provider with citations and domain controls.
-- [ ] Add file-write patch application with hunk selection instead of replacement-only previews.
-- [ ] Add audited MCP server discovery and per-server tool grants.
-- [ ] Run the adversarial tool safety and context-pressure certification matrix.
+- [x] Add a purpose-built web-search provider with citations and domain controls.
+- [x] Add file-write patch application with hunk selection instead of replacement-only previews.
+  Writes now use unified hunks, per-hunk approval, a post-approval SHA-256
+  conflict check, an atomic rename, and a retained rollback copy.
+- [x] Add audited MCP server discovery and per-server tool grants.
+- [x] Add staged diff, bounded Git history, and commit-show inspection tools.
+- [x] Add per-chat tool policy overrides without duplicating provider secrets or
+  MCP server process definitions in the conversation database.
+- [x] Add a searchable Tool Audit workspace covering call arguments, results,
+  status, chat, request ID, and call ID.
+- [x] Add exact local `$ref` findings and optional JSON Schema validation with
+  instance/schema paths. Remote-reference loading remains an explicit later
+  permission-boundary decision.
+- [x] Run the automated adversarial tool safety and context-pressure
+  certification matrix. Live 8K/16K/32K profile checks remain available in
+  Benchmarks for model-specific release qualification.
+
+Implementation evidence and the exact acceptance boundary are recorded in
+[28-tool-runtime-certification.md](28-tool-runtime-certification.md).

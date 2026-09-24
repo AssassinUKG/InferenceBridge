@@ -1,4 +1,6 @@
 export const TESS_QWEN_RECOMMENDED_CONTEXT = 35_000;
+export const QWEN38_QUALITY_CONTEXT = 16_384;
+export const QWEN38_LONG_CONTEXT = 65_536;
 
 export interface LoadProfileModel {
   filename: string;
@@ -163,11 +165,14 @@ export function isTessQwenModel(model: Pick<LoadProfileModel, "filename" | "fami
 }
 
 export function recommendedLoadPresets(model: LoadProfileModel): readonly RecommendedLoadPreset[] {
-  return isTessQwenModel(model) ? TESS_QWEN_PRESETS : [];
+  if (!isTessQwenModel(model)) return [];
+  const advertised = model.max_context_window ?? model.context_window ?? TESS_QWEN_RECOMMENDED_CONTEXT;
+  const contextSize = recommendedContextForModel(model, advertised) ?? TESS_QWEN_RECOMMENDED_CONTEXT;
+  return TESS_QWEN_PRESETS.map((preset) => ({ ...preset, contextSize }));
 }
 
 export function defaultRecommendedLoadPreset(model: LoadProfileModel) {
-  const defaultId = isQwen38ModelName(model.filename) ? "agent-stability" : "tools-direct";
+  const defaultId = isQwen38Model(model) ? "agent-stability" : "tools-direct";
   // Qwen3.8 is the locally validated agent runtime. Older unified Qwen/Tess
   // models retain their existing Direct default instead of inheriting a newer
   // generation's tuning solely because they share an architecture identifier.
@@ -224,6 +229,103 @@ export function isQwen38ModelName(value: string) {
   return normalizedModelIdentity(value).includes("qwen38");
 }
 
+/**
+ * Qwen3.8 conversions normally retain the family name, but the current RVN
+ * unrestricted release deliberately uses short `RVN-*` artifact names. Keep
+ * those files on the Qwen3.8 agent profile even when they were copied into the
+ * scan folder without Hugging Face download metadata.
+ */
+export function isQwen38Model(model: Pick<LoadProfileModel, "filename" | "hf_repo">) {
+  const filename = normalizedModelIdentity(model.filename);
+  return (
+    isQwen38ModelName(model.filename) ||
+    isQwen38ModelName(model.hf_repo ?? "") ||
+    filename.startsWith("rvnq")
+  );
+}
+
+/**
+ * Flash-Next is a 125B-total / 6B-active architecture preview. It is part of
+ * the Qwen3.8 family, but its much larger weight footprint makes it unsuitable
+ * as an automatic 24 GB desktop default.
+ */
+export function isQwen38FlashNextModel(
+  model: Pick<LoadProfileModel, "filename" | "hf_repo">,
+) {
+  return normalizedModelIdentity(`${model.filename} ${model.hf_repo ?? ""}`).includes("qwen38flashnext");
+}
+
+/**
+ * Generation gate for automatic model selection. An already-loaded model is
+ * still kept by the callers, but whenever IB needs to choose a fresh default,
+ * an installed Qwen3.8 must sort ahead of older Qwen generations and unrelated
+ * fallback models. Quality/fit scoring then chooses the best Qwen3.8 variant.
+ */
+export function automaticModelGenerationPriority(
+  model: Pick<LoadProfileModel, "filename" | "hf_repo">,
+) {
+  if (isQwen38FlashNextModel(model)) return 1;
+  return isQwen38Model(model) ? 2 : 0;
+}
+
+export type ModelPreferenceKind = "aligned-default" | "aligned-fallback" | "unrestricted" | "experimental" | "standard";
+
+export interface ModelPreference {
+  kind: ModelPreferenceKind;
+  label: string | null;
+  detail: string;
+  scoreBoost: number;
+}
+
+/**
+ * Keep the normal default aligned and evidence-backed. Unrestricted variants
+ * remain easy to find, but they are alternatives for prompts that need them,
+ * not a blanket quality upgrade over the official model.
+ */
+export function modelPreference(model: Pick<LoadProfileModel, "filename" | "hf_repo">): ModelPreference {
+  const identity = normalizedModelIdentity(`${model.filename} ${model.hf_repo ?? ""}`);
+  if (!isQwen38Model(model)) {
+    return { kind: "standard", label: null, detail: "Standard model", scoreBoost: 0 };
+  }
+  if (isQwen38FlashNextModel(model)) {
+    return {
+      kind: "experimental",
+      label: "Experimental",
+      detail: "125B / 6B-active architecture preview; not a 24 GB automatic default",
+      scoreBoost: 10,
+    };
+  }
+
+  const unrestricted = /(?:uncensored|abliterated|heretic)/.test(identity) || identity.includes("rvnq");
+  const unsloth = identity.includes("unsloth");
+  const preferredQuant = identity.includes("udq4km");
+
+  if (!unrestricted && (unsloth || preferredQuant)) {
+    return {
+      kind: "aligned-default",
+      label: "Default",
+      detail: "Preferred aligned Unsloth Qwen3.8 build",
+      scoreBoost: preferredQuant ? 140 : 120,
+    };
+  }
+  if (!unrestricted) {
+    return {
+      kind: "aligned-fallback",
+      label: "Aligned",
+      detail: "Aligned Qwen3.8 fallback until the Unsloth UD-Q4_K_M build is installed",
+      scoreBoost: 90,
+    };
+  }
+  return {
+    kind: "unrestricted",
+    label: "Unrestricted",
+    detail: identity.includes("rvnq")
+      ? "Preferred unrestricted Qwen3.8 alternative"
+      : "Use when an unrestricted response is specifically required",
+    scoreBoost: identity.includes("rvnq") ? 60 : 30,
+  };
+}
+
 function parameterScale(value: string) {
   return value.match(/(?:^|[^\d.])(\d+(?:\.\d+)?)b(?:[^a-z]|$)/i)?.[1] ?? null;
 }
@@ -263,6 +365,15 @@ export function mtpCompanionValidationError(targetModelName: string, draftPath: 
 
 export function recommendedContextForModel(model: LoadProfileModel, advertisedContext: number) {
   if (!isTessQwenModel(model)) return null;
+  if (isQwen38Model(model)) {
+    const identity = normalizedModelIdentity(`${model.filename} ${model.hf_repo ?? ""}`);
+    if (identity.includes("27b") && identity.includes("iq4xs")) {
+      return Math.min(QWEN38_LONG_CONTEXT, advertisedContext);
+    }
+    if (identity.includes("27b") && (identity.includes("q5km") || identity.includes("q5kp"))) {
+      return Math.min(QWEN38_QUALITY_CONTEXT, advertisedContext);
+    }
+  }
   return Math.min(TESS_QWEN_RECOMMENDED_CONTEXT, advertisedContext);
 }
 

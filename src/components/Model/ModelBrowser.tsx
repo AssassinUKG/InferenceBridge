@@ -30,21 +30,26 @@ import type { DownloadProgress, HubAccessStatus, HubModel, HubQuant } from "../.
 import { isClearableDownload, mergeDownloadSnapshots } from "../../lib/downloads";
 import {
   adjustHubListWidthByKeyboard,
+  assessQuantFit,
   chooseRecommendedQuant,
   clampHubListWidth,
   defaultHubListWidth,
+  isSmallQuant,
+  modelHubRecommendationScore,
+  quantQualityLabel,
   resizeHubListWidth,
 } from "../../lib/modelHubLayout";
-import type { ModelInfo } from "../../lib/types";
+import type { GpuStats, ModelInfo } from "../../lib/types";
 
 interface Props {
   models: ModelInfo[];
   onRefresh: () => void;
+  onOpenModels: () => void;
 }
 
 const PAGE_SIZE = 20;
 const panelStyle = { background: "var(--surface-1)", border: "1px solid var(--border)" };
-type HubSortMode = "downloads" | "lastModified" | "largest" | "smallest" | "likes" | "name";
+type HubSortMode = "recommended" | "downloads" | "lastModified" | "largest" | "smallest" | "likes" | "name";
 
 const TAG_COLORS: Record<string, { bg: string; color: string; border: string }> = {
   reasoning: { bg: "rgba(251,191,36,0.10)", color: "#fde68a", border: "rgba(251,191,36,0.20)" },
@@ -296,7 +301,7 @@ function modelCardBackground(selected: boolean, installed: boolean) {
 
 function HubStat({ label, value }: { label: string; value: string }) {
   return (
-    <span className="rounded-full px-3 py-1.5 text-xs" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}>
+    <span className="shrink-0 rounded-full px-2.5 py-1 text-[11px]" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}>
       <span style={{ color: "var(--text-2)" }}>{label}</span> <span className="font-semibold" style={{ color: "var(--text-0)" }}>{value}</span>
     </span>
   );
@@ -307,6 +312,71 @@ function DetailRow({ label, value }: { label: string; value: string }) {
     <div className="flex min-w-0 items-center justify-between gap-4 border-b py-2.5 last:border-b-0" style={{ borderColor: "var(--border)" }}>
       <span className="shrink-0 text-[10px] font-semibold uppercase tracking-[0.16em]" style={{ color: "var(--text-2)" }}>{label}</span>
       <span className="min-w-0 truncate text-right font-mono text-xs" style={{ color: "var(--text-0)" }} title={value}>{value}</span>
+    </div>
+  );
+}
+
+function fitToneStyle(tone: ReturnType<typeof assessQuantFit>["tone"]) {
+  if (tone === "good") return { color: "#34d399", background: "rgba(52,211,153,.10)", border: "rgba(52,211,153,.24)" };
+  if (tone === "warn") return { color: "#fbbf24", background: "rgba(251,191,36,.10)", border: "rgba(251,191,36,.24)" };
+  if (tone === "risk") return { color: "#f87171", background: "rgba(248,113,113,.10)", border: "rgba(248,113,113,.24)" };
+  return { color: "var(--text-1)", background: "var(--surface-2)", border: "var(--border)" };
+}
+
+function DownloadVramPreview({
+  quant,
+  gpuStats,
+  loading,
+  error,
+  onRefresh,
+}: {
+  quant: HubQuant;
+  gpuStats: GpuStats | null;
+  loading: boolean;
+  error?: string | null;
+  onRefresh: () => void;
+}) {
+  const weightBytes = quantSizeBytes(quant);
+  const weightMb = weightBytes / 1_048_576;
+  const dedicatedMb = gpuStats?.dedicated_mb ?? 0;
+  const remainingMb = dedicatedMb > 0 && weightMb > 0 ? dedicatedMb - weightMb : null;
+  const weightPercent = dedicatedMb > 0 && weightMb > 0 ? Math.min(100, (weightMb / dedicatedMb) * 100) : 0;
+  const fit = assessQuantFit(quant, dedicatedMb, gpuStats?.system_ram_mb);
+  const style = fitToneStyle(fit.tone);
+
+  return (
+    <div className="mt-2.5 rounded-lg px-3 py-2.5" style={{ background: "rgba(96,165,250,0.055)", border: "1px solid rgba(96,165,250,0.18)" }}>
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-[10px] font-semibold uppercase tracking-[0.16em]" style={{ color: "#93c5fd" }}>VRAM preview</div>
+        <button type="button" onClick={onRefresh} disabled={loading} className="inline-flex items-center gap-1 text-[10px] disabled:opacity-60" style={{ color: "var(--text-2)" }} title={error ?? "Refresh live GPU memory"}>
+          <RefreshCw size={10} className={loading ? "animate-spin" : ""} />{loading ? "Checking" : "Refresh"}
+        </button>
+      </div>
+      <div className="mt-2 flex items-end justify-between gap-3">
+        <div>
+          <div className="text-sm font-semibold" style={{ color: "var(--text-0)" }}>{weightBytes > 0 ? `≈ ${formatBytes(weightBytes)} model weights` : "Weight size unavailable"}</div>
+          <div className="mt-0.5 text-[10px]" style={{ color: "var(--text-2)" }}>Context, KV cache and runtime need additional VRAM.</div>
+        </div>
+        <span className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold" style={{ color: style.color, background: style.background, border: `1px solid ${style.border}` }}>{fit.label}</span>
+      </div>
+      {gpuStats && dedicatedMb > 0 ? (
+        <>
+          <div className="mt-2 h-2 overflow-hidden rounded-full" style={{ background: "rgba(255,255,255,0.08)" }} title={`${formatBytes(weightBytes)} estimated weights of ${formatBytes(dedicatedMb * 1_048_576)} dedicated VRAM`}>
+            <div className="h-full rounded-full" style={{ width: `${Math.max(weightBytes > 0 ? 2 : 0, weightPercent)}%`, background: remainingMb !== null && remainingMb < 0 ? "#f87171" : weightPercent > 78 ? "#fbbf24" : "#34d399" }} />
+          </div>
+          <div className="mt-1.5 flex flex-wrap justify-between gap-x-4 gap-y-1 text-[10px]" style={{ color: "var(--text-2)" }}>
+            <span><span style={{ color: "var(--text-1)" }}>{gpuStats.name}</span> · {formatBytes(dedicatedMb * 1_048_576)} total</span>
+            <span>{formatBytes(gpuStats.free_mb * 1_048_576)} currently free</span>
+            <span style={{ color: remainingMb !== null && remainingMb < 0 ? "#f87171" : "var(--text-1)" }}>
+              {remainingMb === null ? "Headroom unknown" : remainingMb >= 0 ? `≈ ${formatBytes(remainingMb * 1_048_576)} left before context` : `≈ ${formatBytes(Math.abs(remainingMb) * 1_048_576)} CPU offload needed`}
+            </span>
+          </div>
+        </>
+      ) : (
+        <div className="mt-2 rounded-md px-2.5 py-2 text-[10px]" style={{ background: "rgba(251,191,36,0.07)", border: "1px solid rgba(251,191,36,0.18)", color: "#fde68a" }}>
+          GPU telemetry is unavailable, but the model-weight estimate is still shown. Use Refresh to retry detection.
+        </div>
+      )}
     </div>
   );
 }
@@ -372,6 +442,11 @@ function HubPreview({
   downloads,
   detailsLoading,
   detailsError,
+  gpuStats,
+  gpuLoading,
+  gpuError,
+  onRefreshGpuStats,
+  destinationDir,
   isInstalled,
   onDownload,
   onCancel,
@@ -381,6 +456,11 @@ function HubPreview({
   downloads: Record<string, DownloadProgress>;
   detailsLoading: boolean;
   detailsError?: string | null;
+  gpuStats: GpuStats | null;
+  gpuLoading: boolean;
+  gpuError?: string | null;
+  onRefreshGpuStats: () => void;
+  destinationDir?: string | null;
   isInstalled: (quant: HubQuant) => boolean;
   onDownload: (model: HubModel, quant: HubQuant) => void;
   onCancel: (id: string) => void;
@@ -400,6 +480,8 @@ function HubPreview({
   const selectedInstalled = selectedQuant ? isInstalled(selectedQuant) : false;
   const tone = progressTone(progress?.status ?? "", progress?.error);
   const selectedSize = formatQuantSize(selectedQuant, detailsLoading);
+  const fit = selectedQuant ? assessQuantFit(selectedQuant, gpuStats?.dedicated_mb, gpuStats?.system_ram_mb) : null;
+  const fitStyle = fitToneStyle(fit?.tone ?? "neutral");
 
   useEffect(() => {
     setSelectedQuantUrl(null);
@@ -415,7 +497,7 @@ function HubPreview({
   }
 
   return (
-    <aside className="h-full overflow-y-auto rounded-lg" style={{ border: "1px solid var(--border)", background: "var(--surface-0)" }}>
+    <aside className="grid h-full min-h-0 grid-rows-[auto_auto_minmax(0,1fr)_auto] overflow-hidden rounded-lg" style={{ border: "1px solid var(--border)", background: "var(--surface-0)" }}>
       {detailsError && <div role="alert" className="border-b px-4 py-2 text-xs" style={{ borderColor: "rgba(248,113,113,.25)", background: "rgba(248,113,113,.10)", color: "#fca5a5" }}>Some Hugging Face details could not be refreshed: {detailsError}</div>}
       <div className="px-5 py-5" style={{ borderBottom: "1px solid var(--border)", background: "var(--surface-1)" }}>
         <div className="flex items-start justify-between gap-4">
@@ -470,7 +552,7 @@ function HubPreview({
         ))}
       </div>
       {panelTab === "overview" && (
-        <div className="border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
+        <div className="min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
           <div className="rounded-lg px-3" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
             <DetailRow label="Repo" value={model.id} />
             <DetailRow label="Publisher" value={model.author || model.family} />
@@ -487,8 +569,8 @@ function HubPreview({
         </div>
       )}
       {panelTab === "files" && (
-        <div className="border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
-          <div className="max-h-72 overflow-y-auto rounded-lg" style={{ border: "1px solid var(--border)", background: "var(--surface-1)" }}>
+        <div className="min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
+          <div className="overflow-hidden rounded-lg" style={{ border: "1px solid var(--border)", background: "var(--surface-1)" }}>
             {model.quants.map((quant) => {
               const installed = isInstalled(quant);
               return (
@@ -503,7 +585,7 @@ function HubPreview({
         </div>
       )}
       {panelTab === "readme" && (
-        <div className="border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
+        <div className="min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
           {detailsLoading && !model.readme ? (
             <div className="rounded-lg px-3 py-6 text-sm" style={{ background: "var(--surface-1)", border: "1px solid var(--border)", color: "var(--text-2)" }}>Loading README...</div>
           ) : readmePreview(model.readme) ? (
@@ -513,12 +595,15 @@ function HubPreview({
           )}
         </div>
       )}
-      <div className="px-5 py-4">
+      <div className="px-5 py-3 shadow-[0_-12px_28px_rgba(0,0,0,.24)]" style={{ background: "var(--surface-1)", borderTop: "1px solid var(--border)" }}>
         <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="text-xs font-semibold uppercase tracking-[0.16em]" style={{ color: "var(--text-2)" }}>GGUF file</div>
+          <div>
+            <div className="text-xs font-semibold uppercase tracking-[0.16em]" style={{ color: "var(--text-1)" }}>Download plan</div>
+            <div className="mt-0.5 text-[10px]" style={{ color: "var(--text-2)" }}>Always visible while you inspect the model</div>
+          </div>
           <span className="text-[11px]" style={{ color: "var(--text-2)" }}>{detailsLoading ? "checking file metadata" : `${model.quants.length} options`}</span>
         </div>
-        <div className="rounded-lg p-3" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
+        <div className="rounded-lg p-3" style={{ background: "var(--surface-0)", border: "1px solid var(--border-mid)" }}>
           <div className="flex flex-col gap-3">
             <select
               value={selectedQuant?.url ?? ""}
@@ -532,17 +617,24 @@ function HubPreview({
               ))}
             </select>
             {selectedQuant && (
-              <div className="min-w-0 rounded-lg px-3 py-3" style={{ background: "rgba(255,255,255,0.045)", border: "1px solid var(--border-mid)" }}>
+              <div className="min-w-0 rounded-lg px-3 py-2.5" style={{ background: "rgba(255,255,255,0.045)", border: "1px solid var(--border)" }}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.16em]" style={{ color: "var(--text-1)" }}>Selected download</span>
-                  <span className="rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ background: "rgba(255,255,255,0.08)", color: "var(--text-0)", border: "1px solid var(--border-mid)" }}>{selectedSize}</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.16em]" style={{ color: "var(--text-1)" }}>{quantQualityLabel(selectedQuant)}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ background: "rgba(255,255,255,0.08)", color: "var(--text-0)", border: "1px solid var(--border-mid)" }}>{selectedQuant.quant}</span>
+                    <span className="rounded-full px-2 py-0.5 text-[11px] font-semibold" style={{ background: "rgba(255,255,255,0.08)", color: "var(--text-0)", border: "1px solid var(--border-mid)" }}>{selectedSize}</span>
+                  </div>
                 </div>
-                <div className="mt-1 truncate font-mono text-[11px]" style={{ color: "var(--text-2)" }}>{selectedQuant.filename}</div>
-                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--text-1)" }}>
-                  <span>{selectedQuant.quant}</span>
-                  <span>{selectedSize === "unknown" ? "download size unknown" : selectedSize}</span>
+                <div className="mt-1.5 truncate font-mono text-[11px]" style={{ color: "var(--text-0)" }} title={selectedQuant.filename}>{selectedQuant.filename}</div>
+                <DownloadVramPreview quant={selectedQuant} gpuStats={gpuStats} loading={gpuLoading} error={gpuError} onRefresh={onRefreshGpuStats} />
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--text-1)" }}>
+                  {fit && <span className="rounded-full px-2 py-0.5 font-semibold" style={{ color: fitStyle.color, background: fitStyle.background, border: `1px solid ${fitStyle.border}` }} title={fit.detail}>{fit.label}</span>}
                   {recommended?.url === selectedQuant.url && <span style={{ color: "#fde68a" }}>Recommended</span>}
                   {selectedInstalled && <span style={{ color: "#34d399" }}>Installed</span>}
+                  {selectedQuant.file_oid && <span style={{ color: "#8ab4f8" }}>SHA-256 checked</span>}
+                </div>
+                <div className="mt-2 grid gap-1 text-[10px]" style={{ color: "var(--text-2)" }}>
+                  <div className="truncate" title={destinationDir ?? undefined}>Saves to <span className="font-mono" style={{ color: "var(--text-1)" }}>{destinationDir ?? "your first configured model folder"}</span></div>
                 </div>
               </div>
             )}
@@ -570,7 +662,7 @@ function HubPreview({
               ) : (
                 <button disabled={!selectedQuant} onClick={() => selectedQuant && onDownload(model, selectedQuant)} className="ib-button ib-button-primary h-9 px-4 text-xs disabled:opacity-50">
                   <Download size={14} />
-                  {selectedSize === "unknown" ? "Download selected" : `Download ${selectedSize}`}
+                  {selectedSize === "unknown" ? `Download ${selectedQuant?.quant ?? "selected"}` : `Download ${selectedQuant?.quant ?? "file"} · ${selectedSize}`}
                 </button>
               )}
             </div>
@@ -589,12 +681,17 @@ interface HubModelDialogProps {
   downloads: Record<string, DownloadProgress>;
   detailLoadingIds: Set<string>;
   detailErrors: Record<string, string>;
+  gpuStats: GpuStats | null;
+  gpuLoading: boolean;
+  gpuError?: string | null;
+  destinationDir?: string | null;
   isInstalled: (quant: HubQuant) => boolean;
   onSelectModel: (modelId: string) => void;
   onClose: () => void;
   onDownload: (model: HubModel, quant: HubQuant) => void;
   onCancel: (id: string) => void;
   onPause: (id: string) => void;
+  onRefreshGpuStats: () => void;
 }
 
 function HubModelDialog({
@@ -605,12 +702,17 @@ function HubModelDialog({
   downloads,
   detailLoadingIds,
   detailErrors,
+  gpuStats,
+  gpuLoading,
+  gpuError,
+  destinationDir,
   isInstalled,
   onSelectModel,
   onClose,
   onDownload,
   onCancel,
   onPause,
+  onRefreshGpuStats,
 }: HubModelDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -800,7 +902,7 @@ function HubModelDialog({
                 <span className="min-w-0 flex-1 truncate text-[10px]" style={{ color: "var(--text-2)" }}>{detailsOnly ? "Expanded model details" : compact ? "Model details" : "Drag the divider to resize"}</span>
                 {selectedModel && <button type="button" onClick={() => void navigator.clipboard?.writeText(selectedModel.id)} className="ib-icon-button h-7 w-7" title="Copy repository ID"><Copy size={13} /></button>}
               </div>
-              <HubPreview model={selectedModel} downloads={downloads} detailsLoading={selectedModel ? detailLoadingIds.has(selectedModel.id) : false} detailsError={selectedModel ? detailErrors[selectedModel.id] ?? null : null} isInstalled={isInstalled} onDownload={onDownload} onCancel={onCancel} onPause={onPause} />
+              <HubPreview model={selectedModel} downloads={downloads} detailsLoading={selectedModel ? detailLoadingIds.has(selectedModel.id) : false} detailsError={selectedModel ? detailErrors[selectedModel.id] ?? null : null} gpuStats={gpuStats} gpuLoading={gpuLoading} gpuError={gpuError} onRefreshGpuStats={onRefreshGpuStats} destinationDir={destinationDir} isInstalled={isInstalled} onDownload={onDownload} onCancel={onCancel} onPause={onPause} />
             </section>
           )}
         </div>
@@ -809,7 +911,7 @@ function HubModelDialog({
   );
 }
 
-export function ModelBrowser({ models, onRefresh }: Props) {
+export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
   const [section, setSection] = useState<"search" | "local">("search");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<HubModel[]>([]);
@@ -818,9 +920,12 @@ export function ModelBrowser({ models, onRefresh }: Props) {
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [capabilityFilter, setCapabilityFilter] = useState("all");
-  const [formatFilter, setFormatFilter] = useState("gguf");
-  const [sortMode, setSortMode] = useState<HubSortMode>("lastModified");
+  const [smallOnly, setSmallOnly] = useState(false);
+  const [sortMode, setSortMode] = useState<HubSortMode>("recommended");
   const [hubStatus, setHubStatus] = useState<HubAccessStatus | null>(null);
+  const [gpuStats, setGpuStats] = useState<GpuStats | null>(null);
+  const [gpuLoading, setGpuLoading] = useState(false);
+  const [gpuError, setGpuError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -847,7 +952,8 @@ export function ModelBrowser({ models, onRefresh }: Props) {
     const filtered = uniqueHubModels(results).filter((model) => {
       const tagOk = !selectedTag || model.tags.includes(selectedTag);
       const capabilityOk = capabilityFilter === "all" || model.tags.some((tag) => tag.toLowerCase() === capabilityFilter) || (capabilityFilter === "vision" && model.supports_vision);
-      return tagOk && capabilityOk;
+      const sizeOk = !smallOnly || model.quants.some((quant) => isSmallQuant(quant));
+      return tagOk && capabilityOk && sizeOk;
     });
     if (sortMode === "smallest") {
       return [...filtered].sort((a, b) => modelMinSize(a) - modelMinSize(b));
@@ -861,8 +967,15 @@ export function ModelBrowser({ models, onRefresh }: Props) {
     if (sortMode === "likes") {
       return [...filtered].sort((a, b) => (b.likes ?? 0) - (a.likes ?? 0));
     }
+    if (sortMode === "recommended") {
+      return [...filtered].sort((a, b) =>
+        modelHubRecommendationScore(b, gpuStats?.dedicated_mb) - modelHubRecommendationScore(a, gpuStats?.dedicated_mb)
+          || (b.downloads ?? 0) - (a.downloads ?? 0)
+          || a.name.localeCompare(b.name)
+      );
+    }
     return filtered;
-  }, [capabilityFilter, results, selectedTag, sortMode]);
+  }, [capabilityFilter, gpuStats?.dedicated_mb, results, selectedTag, smallOnly, sortMode]);
   const summary = query.trim()
     ? selectedTag
       ? `Results for "${query.trim()}" tagged ${selectedTag}`
@@ -876,8 +989,7 @@ export function ModelBrowser({ models, onRefresh }: Props) {
   const completedDownloadCount = downloadEntries.filter(isClearableDownload).length;
   const selectedHubModel = visibleResults.find((model) => model.id === selectedModelId) ?? visibleResults[0] ?? null;
   const totalLocalGb = useMemo(() => models.reduce((sum, model) => sum + (model.size_gb || 0), 0), [models]);
-  const cacheGb = useMemo(() => downloadEntries.reduce((sum, entry) => sum + (entry.total_bytes || entry.downloaded_bytes || 0) / 1_073_741_824, 0), [downloadEntries]);
-  const resultTitle = sortMode === "lastModified" ? "Latest Models" : sortMode === "largest" ? "Largest Models" : sortMode === "smallest" ? "Smallest Models" : sortMode === "likes" ? "Most Liked Models" : "Popular Models";
+  const resultTitle = sortMode === "recommended" ? "Recommended Models" : sortMode === "lastModified" ? "Latest Models" : sortMode === "largest" ? "Largest Models" : sortMode === "smallest" ? "Smallest Models" : sortMode === "likes" ? "Most Liked Models" : "Popular Models";
 
   const isInstalled = useCallback((quant: HubQuant) => installedFilenames.has(basename(quant.filename)), [installedFilenames]);
   const anyInstalled = useCallback((model: HubModel) => model.quants.some(isInstalled), [isInstalled]);
@@ -953,9 +1065,27 @@ export function ModelBrowser({ models, onRefresh }: Props) {
     }
   }, [selectedTag, sortMode]);
 
-  useEffect(() => {
-    api.getHubAccessStatus().then(setHubStatus).catch(() => setHubStatus({ configured: false, reachable: false, user: null, error: "Hub status unavailable" }));
+  const refreshGpuStats = useCallback(async () => {
+    setGpuLoading(true);
+    setGpuError(null);
+    try {
+      setGpuStats(await api.getGpuStats());
+    } catch (nextError) {
+      setGpuStats(null);
+      setGpuError(String(nextError));
+    } finally {
+      setGpuLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    api.getHubAccessStatus().then(setHubStatus).catch(() => setHubStatus({ configured: false, reachable: false, user: null, error: "Hub status unavailable", destination_dir: null }));
+    void refreshGpuStats();
+  }, [refreshGpuStats]);
+
+  useEffect(() => {
+    if (detailsOpen) void refreshGpuStats();
+  }, [detailsOpen, refreshGpuStats]);
 
   useEffect(() => {
     let disposed = false;
@@ -1155,42 +1285,40 @@ export function ModelBrowser({ models, onRefresh }: Props) {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="border-b px-5 py-3" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-xl font-semibold" style={{ color: "var(--text-0)" }}>Model Hub</h2>
-            <p className="mt-0.5 text-xs" style={{ color: "var(--text-2)" }}>Search Hugging Face GGUF models, download resumably, and manage local files.</p>
+      <div className="relative border-b px-4 py-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
+        <div className="mb-2 flex min-h-9 flex-wrap items-center justify-between gap-2 pr-[168px]">
+          <div className="flex min-w-0 items-baseline gap-3">
+            <h2 className="shrink-0 text-lg font-semibold" style={{ color: "var(--text-0)" }}>Model Hub</h2>
+            <p className="hidden truncate text-[11px] 2xl:block" style={{ color: "var(--text-2)" }}>Search Hugging Face GGUF models, download resumably, and manage local files.</p>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <HubStat label="HTTP" value={hubStatus?.configured ? "Auth" : "Public"} />
-            <HubStat label="Cache" value={`${cacheGb.toFixed(1)} GB`} />
-            <HubStat label="Local" value={String(models.length)} />
-            <HubStat label="Disk" value={`${totalLocalGb.toFixed(1)} GB`} />
+          <div className="flex min-w-0 flex-wrap gap-1.5">
+            <HubStat label="HF" value={hubStatus?.configured ? hubStatus.user ?? "Signed in" : "Public"} />
+            <HubStat label="Downloads" value={activeDownloadCount > 0 ? `${activeDownloadCount} active` : completedDownloadCount > 0 ? `${completedDownloadCount} done` : "Idle"} />
+            <HubStat label="Local" value={`${models.length} files`} />
+            <HubStat label="Models" value={`${totalLocalGb.toFixed(1)} GB`} />
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex overflow-hidden rounded-lg p-1" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-            <button onClick={() => setSection("search")} className="rounded-md px-5 py-1.5 text-sm font-medium transition" style={{ background: section === "search" ? "rgba(255,255,255,0.10)" : "transparent", color: section === "search" ? "var(--text-0)" : "var(--text-1)", border: "none", cursor: "pointer" }}>Discover</button>
-            <button onClick={() => setSection("local")} className="rounded-md px-5 py-1.5 text-sm font-medium transition" style={{ background: section === "local" ? "rgba(255,255,255,0.10)" : "transparent", color: section === "local" ? "var(--text-0)" : "var(--text-1)", border: "none", cursor: "pointer" }}>On Device</button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex shrink-0 overflow-hidden rounded-lg p-0.5" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+            <button onClick={() => setSection("search")} className="rounded-md px-3 py-1.5 text-xs font-medium transition" style={{ background: section === "search" ? "rgba(255,255,255,0.10)" : "transparent", color: section === "search" ? "var(--text-0)" : "var(--text-1)", border: "none", cursor: "pointer" }}>Discover</button>
+            <button onClick={() => setSection("local")} className="rounded-md px-3 py-1.5 text-xs font-medium transition" style={{ background: section === "local" ? "rgba(255,255,255,0.10)" : "transparent", color: section === "local" ? "var(--text-0)" : "var(--text-1)", border: "none", cursor: "pointer" }}>On Device</button>
           </div>
 
           {section === "search" && (
             <>
-              <form className="relative min-w-[280px] flex-1" onSubmit={(event) => { event.preventDefault(); void runSearch(query, 0, false); }}>
+              <form className="relative min-w-[200px] flex-1" onSubmit={(event) => { event.preventDefault(); void runSearch(query, 0, false); }}>
                 <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-3)]" />
-                <input type="text" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search Hugging Face" className="ib-field w-full pl-9" autoFocus />
+                <input type="text" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search models or Hugging Face repos" className="ib-field h-9 w-full pl-9 text-xs" autoFocus />
               </form>
-              <select value={formatFilter} onChange={(event) => setFormatFilter(event.target.value)} className="ib-field">
-                <option value="gguf">GGUF</option>
-              </select>
-              <select value={capabilityFilter} onChange={(event) => setCapabilityFilter(event.target.value)} className="ib-field">
+              <select value={capabilityFilter} onChange={(event) => setCapabilityFilter(event.target.value)} className="ib-field h-9 text-xs">
                 <option value="all">All capabilities</option>
                 <option value="vision">Vision</option>
                 <option value="reasoning">Reasoning</option>
                 <option value="tools">Tools</option>
               </select>
-              <select value={sortMode} onChange={(event) => setSortMode(event.target.value as HubSortMode)} className="ib-field">
+              <select value={sortMode} onChange={(event) => setSortMode(event.target.value as HubSortMode)} className="ib-field h-9 text-xs">
+                <option value="recommended">Recommended</option>
                 <option value="lastModified">Latest</option>
                 <option value="downloads">Popular</option>
                 <option value="likes">Most liked</option>
@@ -1198,28 +1326,41 @@ export function ModelBrowser({ models, onRefresh }: Props) {
                 <option value="smallest">Smallest</option>
                 <option value="name">Name</option>
               </select>
-              <button onClick={() => void runSearch(query, 0, false)} disabled={loading} className="ib-button ib-button-secondary h-9 px-3 text-sm"><RefreshCw size={14} className={loading ? "animate-spin" : ""} />Refresh</button>
+              <button
+                type="button"
+                aria-pressed={smallOnly}
+                onClick={() => setSmallOnly((value) => !value)}
+                className="ib-button h-9 shrink-0 px-2.5 text-xs"
+                style={{ background: smallOnly ? "rgba(52,211,153,.14)" : "var(--surface-2)", border: `1px solid ${smallOnly ? "rgba(52,211,153,.32)" : "var(--border)"}`, color: smallOnly ? "#6ee7b7" : "var(--text-1)" }}
+                title="Show repositories with at least one known GGUF file no larger than 4 GB"
+              >
+                <HardDrive size={13} />≤ 4 GB
+              </button>
+              <button onClick={() => void runSearch(query, 0, false)} disabled={loading} className="ib-button ib-button-secondary h-9 w-9 shrink-0 px-0" title="Refresh Hugging Face results" aria-label="Refresh Hugging Face results"><RefreshCw size={14} className={loading ? "animate-spin" : ""} /></button>
             </>
           )}
         </div>
 
         {section === "search" && (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <span className="text-xs" style={{ color: "var(--text-2)" }}>{summary}</span>
-            <span className="text-xs" style={{ color: hubStatus?.configured ? (hubStatus.reachable ? "#34d399" : "#f87171") : "var(--text-2)" }}>
+          <div className="mt-2 flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:thin]">
+            <span className="shrink-0 text-[11px]" style={{ color: "var(--text-2)" }}>{summary}</span>
+            <span className="shrink-0 text-[11px]" style={{ color: hubStatus?.configured ? (hubStatus.reachable ? "#34d399" : "#f87171") : "var(--text-2)" }}>
               {hubStatus?.configured ? hubStatus.reachable ? `HF ${hubStatus.user ?? "token ready"}` : `HF error: ${hubStatus.error}` : "HF public mode"}
             </span>
-            <button onClick={() => setSelectedTag(null)} className="rounded-lg px-2.5 py-1 text-xs font-medium transition" style={{ background: selectedTag === null ? "rgba(255,255,255,0.10)" : "transparent", border: selectedTag === null ? "1px solid var(--border-mid)" : "1px solid transparent", color: selectedTag === null ? "var(--text-0)" : "var(--text-1)", cursor: "pointer" }}>all</button>
+            <button onClick={() => setSelectedTag(null)} className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition" style={{ background: selectedTag === null ? "rgba(255,255,255,0.10)" : "transparent", border: selectedTag === null ? "1px solid var(--border-mid)" : "1px solid transparent", color: selectedTag === null ? "var(--text-0)" : "var(--text-1)", cursor: "pointer" }}>all</button>
             {tags.slice(0, 10).map((tag) => (
-              <button key={tag} onClick={() => setSelectedTag(selectedTag === tag ? null : tag)} className="rounded-lg px-2.5 py-1 text-xs font-medium transition" style={{ background: selectedTag === tag ? "rgba(255,255,255,0.10)" : "transparent", border: selectedTag === tag ? "1px solid var(--border-mid)" : "1px solid transparent", color: selectedTag === tag ? "var(--text-0)" : "var(--text-1)", cursor: "pointer" }}>
+              <button key={tag} onClick={() => setSelectedTag(selectedTag === tag ? null : tag)} className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition" style={{ background: selectedTag === tag ? "rgba(255,255,255,0.10)" : "transparent", border: selectedTag === tag ? "1px solid var(--border-mid)" : "1px solid transparent", color: selectedTag === tag ? "var(--text-0)" : "var(--text-1)", cursor: "pointer" }}>
                 {tag}
               </button>
             ))}
+            <span className="ml-auto shrink-0 truncate text-[10px]" style={{ color: "var(--text-2)" }} title={hubStatus?.destination_dir ?? undefined}>
+              Saves to <span className="font-mono" style={{ color: "var(--text-1)" }}>{hubStatus?.destination_dir ?? "set a model folder in Settings"}</span>
+            </span>
           </div>
         )}
 
-        <div className="relative ml-auto" ref={downloadsMenuRef}>
-          <button onClick={() => setDownloadsOpen((open) => !open)} className="ib-button ib-button-secondary h-8 px-3 text-xs">
+        <div className="absolute right-4 top-2.5 z-30" ref={downloadsMenuRef}>
+          <button onClick={() => setDownloadsOpen((open) => !open)} className="ib-button ib-button-secondary h-8 px-2.5 text-[11px]">
             <Download size={14} />
             <span>Download Manager</span>
             {(activeDownloadCount > 0 || cleanupPendingCount > 0 || completedDownloadCount > 0) && <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-0)]">{activeDownloadCount > 0 ? activeDownloadCount : cleanupPendingCount > 0 ? cleanupPendingCount : completedDownloadCount}</span>}
@@ -1281,7 +1422,10 @@ export function ModelBrowser({ models, onRefresh }: Props) {
                             <button onClick={() => void handleCancelDownload(entry.id)} className="rounded px-2.5 py-1 text-[11px] font-medium transition" style={{ background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.24)", color: "#f87171", cursor: "pointer" }}>Discard</button>
                           </>
                         ) : entry.dest_path ? (
-                          <button onClick={() => void api.showInFolder(entry.dest_path as string)} className="rounded px-2.5 py-1 text-[11px] font-medium transition" style={{ background: "transparent", border: "1px solid var(--border)", color: "var(--text-1)", cursor: "pointer" }}>Open Folder</button>
+                          <>
+                            <button onClick={() => { setDownloadsOpen(false); onOpenModels(); }} className="ib-button ib-button-primary h-8 px-3 text-[11px]"><Play size={13} />Load model</button>
+                            <button onClick={() => void api.showInFolder(entry.dest_path as string)} className="rounded px-2.5 py-1 text-[11px] font-medium transition" style={{ background: "transparent", border: "1px solid var(--border)", color: "var(--text-1)", cursor: "pointer" }}>Open Folder</button>
+                          </>
                         ) : null}
                       </div>
                     </div>
@@ -1314,10 +1458,10 @@ export function ModelBrowser({ models, onRefresh }: Props) {
               ) : (
                 <div className={expandedId === "rows" ? "overflow-hidden rounded-md" : "grid gap-3 lg:grid-cols-2 2xl:grid-cols-3"} style={expandedId === "rows" ? { border: "1px solid var(--border)", background: "var(--surface-1)" } : undefined}>
                   {expandedId === "rows" && (
-                    <div className="grid grid-cols-[minmax(0,1.7fr)_92px_92px_120px_92px] gap-3 border-b px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.16em]" style={{ borderColor: "var(--border)", color: "var(--text-2)" }}>
+                    <div className="grid grid-cols-[minmax(0,1.7fr)_74px_138px_100px_92px] gap-3 border-b px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.16em]" style={{ borderColor: "var(--border)", color: "var(--text-2)" }}>
                       <span>Model</span>
-                      <span>Files</span>
-                      <span>Size</span>
+                      <span>Params</span>
+                      <span>Recommended</span>
                       <span>Updated</span>
                       <span>Status</span>
                     </div>
@@ -1327,6 +1471,7 @@ export function ModelBrowser({ models, onRefresh }: Props) {
                     const selected = selectedHubModel?.id === model.id;
                     const topTags = model.tags.slice(0, expandedId === "rows" ? 4 : 5);
                     const detailsLoading = detailLoadingIds.has(model.id);
+                    const recommendedQuant = chooseRecommendedQuant(model.quants);
                     return (
                       <button
                         key={model.id}
@@ -1336,7 +1481,7 @@ export function ModelBrowser({ models, onRefresh }: Props) {
                           detailsReturnFocusRef.current = event.currentTarget;
                           setDetailsOpen(true);
                         }}
-                        className={expandedId === "rows" ? "grid w-full grid-cols-[minmax(0,1.7fr)_92px_92px_120px_92px] items-center gap-3 border-b px-3 py-3 text-left transition last:border-b-0" : "flex min-h-[168px] flex-col rounded px-4 py-4 text-left transition"}
+                        className={expandedId === "rows" ? "grid w-full grid-cols-[minmax(0,1.7fr)_74px_138px_100px_92px] items-center gap-3 border-b px-3 py-3 text-left transition last:border-b-0" : "flex min-h-[168px] flex-col rounded px-4 py-4 text-left transition"}
                         style={{
                           ...(expandedId === "rows" ? { background: selected ? "rgba(255,255,255,0.065)" : installed ? "rgba(52,211,153,0.045)" : "transparent", borderColor: "var(--border)" } : panelStyle),
                           ...(expandedId === "rows" ? {} : { background: modelCardBackground(selected, installed), border: `1px solid ${selected ? "rgba(255,255,255,0.32)" : installed ? "rgba(52,211,153,0.28)" : "var(--border)"}` }),
@@ -1353,15 +1498,16 @@ export function ModelBrowser({ models, onRefresh }: Props) {
                                   <span className="truncate text-sm font-semibold" style={{ color: "var(--text-0)" }}>{model.name}</span>
                                   {selected && <span className="shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase" style={{ background: "rgba(255,255,255,0.10)", color: "var(--text-0)", border: "1px solid var(--border-mid)" }}>Selected</span>}
                                 </div>
-                                <div className="mt-1 truncate font-mono text-[11px]" style={{ color: "var(--text-2)" }}>{model.id}</div>
+                                 <div className="mt-1 truncate font-mono text-[11px]" style={{ color: "var(--text-2)" }}>{model.id}</div>
+                                 <div className="mt-1 truncate text-[10px]" style={{ color: "var(--text-2)" }}>{model.quants.length} file{model.quants.length === 1 ? "" : "s"}{model.gguf_architecture ? ` · ${model.gguf_architecture}` : ""}</div>
                                 <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
                                   {hubCapabilities(model).map((capability) => <HubCapabilityBadge key={capability} capability={capability} compact />)}
                                   {topTags.filter((tag) => tag.toLowerCase() !== "gguf").slice(0, 2).map((tag) => <TagBadge key={tag.toLowerCase()} tag={tag} />)}
                                 </div>
                               </div>
                             </div>
-                            <span className="text-xs" style={{ color: "var(--text-1)" }}>{model.quants.length}</span>
-                            <span className="truncate text-xs" style={{ color: detailsLoading ? "#8ab4f8" : "var(--text-1)" }}>{formatModelSizeRange(model.quants, detailsLoading)}</span>
+                            <span className="text-xs" style={{ color: "var(--text-1)" }}>{model.params || "-"}</span>
+                            <span className="truncate text-xs" style={{ color: detailsLoading ? "#8ab4f8" : "var(--text-1)" }} title={recommendedQuant?.filename ?? undefined}>{recommendedQuant ? `${recommendedQuant.quant} · ${formatQuantSize(recommendedQuant, detailsLoading)}` : "none"}</span>
                             <span className="text-xs" style={{ color: "var(--text-1)" }}>{timeAgo(model.last_modified ?? null).replace("updated ", "")}</span>
                             <span className="justify-self-start rounded px-2 py-1 text-[10px] font-bold uppercase" style={{ background: installed ? "rgba(52,211,153,0.10)" : "var(--surface-2)", color: installed ? "#34d399" : "var(--text-2)", border: `1px solid ${installed ? "rgba(52,211,153,0.22)" : "var(--border)"}` }}>{installed ? "On device" : `${abbrevCount(model.downloads ?? 0)} dl`}</span>
                           </>
@@ -1468,6 +1614,7 @@ export function ModelBrowser({ models, onRefresh }: Props) {
                       <div style={{ color: "#fbbf24" }}>{model.quant ?? ""}</div>
                       <div style={{ color: "var(--text-2)" }}>{model.family}</div>
                     </div>
+                    <button onClick={onOpenModels} className="ib-button ib-button-secondary h-8 shrink-0 px-3 text-xs"><Play size={13} />Load</button>
                     {deleteConfirm === model.path ? (
                       <div className="flex shrink-0 items-center gap-1">
                         <span className="text-xs" style={{ color: "#f87171" }}>Delete file?</span>
@@ -1493,6 +1640,11 @@ export function ModelBrowser({ models, onRefresh }: Props) {
         downloads={downloads}
         detailLoadingIds={detailLoadingIds}
         detailErrors={detailErrors}
+        gpuStats={gpuStats}
+        gpuLoading={gpuLoading}
+        gpuError={gpuError}
+        onRefreshGpuStats={() => void refreshGpuStats()}
+        destinationDir={hubStatus?.destination_dir}
         isInstalled={isInstalled}
         onSelectModel={setSelectedModelId}
         onClose={() => setDetailsOpen(false)}

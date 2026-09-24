@@ -288,15 +288,7 @@ pub async fn consume_sse_stream_with_timeouts(
 
         if cancel.is_cancelled() {
             let _ = tx
-                .send(StreamEvent::Done {
-                    full_text: full_text.clone(),
-                    tokens_predicted,
-                    tokens_evaluated,
-                    decode_tokens_per_second,
-                    prompt_tokens_per_second,
-                    stopped_limit: None,
-                    stop_type: None,
-                })
+                .send(StreamEvent::Error("Inference cancelled".to_string()))
                 .await;
             return Ok(full_text);
         }
@@ -307,7 +299,17 @@ pub async fn consume_sse_stream_with_timeouts(
             first_token_timeout
         };
 
-        let chunk = match tokio::time::timeout(timeout, stream.next()).await {
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = tx
+                    .send(StreamEvent::Error("Inference cancelled".to_string()))
+                    .await;
+                return Ok(full_text);
+            }
+            next = tokio::time::timeout(timeout, stream.next()) => next,
+        };
+
+        let chunk = match next_chunk {
             Ok(Some(Ok(chunk))) => chunk,
             Ok(Some(Err(error))) => {
                 let _ = tx.send(StreamEvent::Error(error.to_string())).await;
@@ -667,10 +669,16 @@ pub async fn consume_chat_sse_stream(
             cancel.cancel();
             return Ok(native_chat_full_text(&accumulator));
         }
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Some(chunk) = stream.next().await else {
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = tx
+                    .send(StreamEvent::Error("Inference cancelled".to_string()))
+                    .await;
+                return Ok(native_chat_full_text(&accumulator));
+            }
+            next = stream.next() => next,
+        };
+        let Some(chunk) = next_chunk else {
             break;
         };
         let chunk = match chunk {
@@ -681,7 +689,6 @@ pub async fn consume_chat_sse_stream(
             }
         };
         let raw = String::from_utf8_lossy(&chunk);
-        let _ = tx.send(StreamEvent::RawDelta(raw.to_string())).await;
         buffer.push_str(&raw);
 
         while let Some(line_end) = buffer.find('\n') {
@@ -695,6 +702,14 @@ pub async fn consume_chat_sse_stream(
             }
             if data == "[DONE]" {
                 let full_text = native_chat_full_text(&accumulator);
+                if full_text.is_empty() {
+                    let _ = tx
+                        .send(StreamEvent::Error(
+                            "llama-server returned empty response".to_string(),
+                        ))
+                        .await;
+                    return Ok(full_text);
+                }
                 let decode_tokens_per_second =
                     native_decode_rate(&accumulator, first_output_at.as_ref(), &stream_started);
                 let _ = tx
@@ -720,9 +735,11 @@ pub async fn consume_chat_sse_stream(
                         first_output_at = Some(std::time::Instant::now());
                     }
                     if let Some(content) = content {
+                        let _ = tx.send(StreamEvent::RawDelta(content.clone())).await;
                         let _ = tx.send(StreamEvent::Token(content)).await;
                     }
                     if let Some(reasoning) = reasoning {
+                        let _ = tx.send(StreamEvent::RawDelta(reasoning.clone())).await;
                         let _ = tx.send(StreamEvent::ReasoningDelta(reasoning)).await;
                     }
                     if let Some(tool_call_delta) = tool_call_delta {
@@ -737,6 +754,14 @@ pub async fn consume_chat_sse_stream(
     }
 
     let full_text = native_chat_full_text(&accumulator);
+    if full_text.is_empty() {
+        let _ = tx
+            .send(StreamEvent::Error(
+                "llama-server returned empty response".to_string(),
+            ))
+            .await;
+        return Ok(full_text);
+    }
     let decode_tokens_per_second =
         native_decode_rate(&accumulator, first_output_at.as_ref(), &stream_started);
     let _ = tx

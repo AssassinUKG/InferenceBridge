@@ -156,6 +156,72 @@ fn resolve_launch_context_size(
         .or_else(|| normalize_requested_context_size(server_default))
 }
 
+fn qwen38_default_kv_type(normalized_model_name: &str, context_size: Option<u32>) -> &'static str {
+    let identity = crate::models::identity::normalized_model_identity(normalized_model_name);
+    if crate::models::identity::is_qwen38(normalized_model_name)
+        && identity.contains("27b")
+        && identity.contains("iq4xs")
+        && context_size.is_some_and(|value| value >= 65_536)
+    {
+        "q8_0"
+    } else {
+        "f16"
+    }
+}
+
+fn qwen38_default_speculation(supports_mtp: bool) -> (&'static str, u32) {
+    if supports_mtp {
+        ("draft-mtp", 2)
+    } else {
+        ("disabled", 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthReadiness {
+    Ready,
+    Loading,
+    Waiting,
+}
+
+fn classify_health_response(status_code: u16, body: &str) -> HealthReadiness {
+    if status_code == 503 {
+        return HealthReadiness::Loading;
+    }
+    if !(200..300).contains(&status_code) {
+        return HealthReadiness::Waiting;
+    }
+
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => match value.get("status").and_then(serde_json::Value::as_str) {
+            Some(status) if status.eq_ignore_ascii_case("ok") => HealthReadiness::Ready,
+            Some(status) if status.eq_ignore_ascii_case("loading") => HealthReadiness::Loading,
+            _ => HealthReadiness::Waiting,
+        },
+        Err(_) => {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("ok") {
+                HealthReadiness::Ready
+            } else if lower.contains("loading") {
+                HealthReadiness::Loading
+            } else {
+                HealthReadiness::Waiting
+            }
+        }
+    }
+}
+
+fn stderr_reports_port_collision(stderr: &[String]) -> bool {
+    stderr.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("address already in use")
+            || lower.contains("only one usage of each socket address")
+            || lower.contains("eaddrinuse")
+            || lower.contains("os error 10048")
+            || (lower.contains("bind") && lower.contains("port") && lower.contains("failed"))
+    })
+}
+
 fn with_agent_stability_sampling(args: &[String]) -> Vec<String> {
     const FLAGS: &[&str] = &[
         "--temp",
@@ -616,10 +682,12 @@ fn recovery_target_matches(
 #[cfg(test)]
 mod tests {
     use super::{
-        api_port_owner_info, classify_api_port_owner, disable_fit_for_explicit_context,
-        effective_api_endpoint, loaded_context_satisfies_request, recovery_target_matches,
-        resolve_launch_context_size, stderr_reports_unsupported_bf16_cache,
-        with_agent_stability_sampling,
+        api_port_owner_info, classify_api_port_owner, classify_health_response,
+        detect_backend_from_path, disable_fit_for_explicit_context, effective_api_endpoint,
+        loaded_context_satisfies_request, qwen38_default_kv_type, qwen38_default_speculation,
+        recovery_target_matches, resolve_launch_context_size, stderr_reports_port_collision,
+        stderr_reports_unsupported_bf16_cache, with_agent_stability_sampling, HealthReadiness,
+        RuntimeLoadOverrides,
     };
 
     #[test]
@@ -628,6 +696,26 @@ mod tests {
             resolve_launch_context_size(Some(32768), Some(16384), Some(8192)),
             Some(32768)
         );
+    }
+
+    #[test]
+    fn remembered_launch_settings_only_fill_unspecified_request_values() {
+        let mut requested = RuntimeLoadOverrides {
+            gpu_layers: Some(18),
+            ..RuntimeLoadOverrides::default()
+        };
+        let remembered = RuntimeLoadOverrides {
+            gpu_layers: Some(99),
+            parallel_slots: Some(1),
+            kv_cache_precision: Some("q8_0".to_string()),
+            ..RuntimeLoadOverrides::default()
+        };
+
+        requested.inherit_missing(remembered);
+
+        assert_eq!(requested.gpu_layers, Some(18));
+        assert_eq!(requested.parallel_slots, Some(1));
+        assert_eq!(requested.kv_cache_precision.as_deref(), Some("q8_0"));
     }
 
     #[test]
@@ -656,6 +744,91 @@ mod tests {
             resolve_launch_context_size(None, Some(32768), Some(16384)),
             Some(32768)
         );
+    }
+
+    #[test]
+    fn qwen38_long_context_iq4_uses_q8_kv_without_changing_other_tiers() {
+        assert_eq!(
+            qwen38_default_kv_type("qwen3.8-27b-uncensored-iq4-xs.gguf", Some(65_536)),
+            "q8_0"
+        );
+        assert_eq!(
+            qwen38_default_kv_type("qwen3.8-27b-uncensored-iq4-xs.gguf", Some(35_000)),
+            "f16"
+        );
+        assert_eq!(
+            qwen38_default_kv_type("qwen3.8-27b-uncensored-q5-k-m.gguf", Some(16_384)),
+            "f16"
+        );
+        assert_eq!(
+            qwen38_default_kv_type("qwen3-8-27b-uncensored-iq4-xs.gguf", Some(65_536)),
+            "q8_0"
+        );
+        assert_eq!(
+            qwen38_default_kv_type("qwen3.6-27b-uncensored-iq4-xs.gguf", Some(65_536)),
+            "f16"
+        );
+    }
+
+    #[test]
+    fn qwen38_enables_two_token_self_mtp_only_for_verified_prediction_heads() {
+        assert_eq!(qwen38_default_speculation(true), ("draft-mtp", 2));
+        assert_eq!(qwen38_default_speculation(false), ("disabled", 0));
+    }
+
+    #[test]
+    fn health_readiness_requires_an_explicit_ok_status() {
+        assert_eq!(
+            classify_health_response(200, r#"{"status":"ok"}"#),
+            HealthReadiness::Ready
+        );
+        assert_eq!(
+            classify_health_response(200, r#"{"status":"loading"}"#),
+            HealthReadiness::Loading
+        );
+        assert_eq!(
+            classify_health_response(200, r#"{"status":"not_ready"}"#),
+            HealthReadiness::Waiting
+        );
+        assert_eq!(
+            classify_health_response(200, r#"{"message":"ok-looking but not ready"}"#),
+            HealthReadiness::Waiting
+        );
+        assert_eq!(
+            classify_health_response(503, r#"{"status":"loading"}"#),
+            HealthReadiness::Loading
+        );
+    }
+
+    #[test]
+    fn recognizes_windows_and_posix_port_collisions() {
+        assert!(stderr_reports_port_collision(&[
+            "bind: Only one usage of each socket address is normally permitted. (os error 10048)"
+                .to_string()
+        ]));
+        assert!(stderr_reports_port_collision(&[
+            "listen failed: Address already in use".to_string()
+        ]));
+        assert!(!stderr_reports_port_collision(&[
+            "CUDA out of memory".to_string()
+        ]));
+    }
+
+    #[test]
+    fn backend_detection_does_not_label_plain_cpu_runtime_as_gpu() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-backend-detection-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create runtime directory");
+        let server = dir.join("llama-server.exe");
+        std::fs::write(&server, b"").expect("write server placeholder");
+
+        assert_eq!(detect_backend_from_path(Some(&server)), "CPU");
+        std::fs::write(dir.join("ggml-cuda.dll"), b"").expect("write CUDA marker");
+        assert_eq!(detect_backend_from_path(Some(&server)), "CUDA");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1194,6 +1367,59 @@ impl RuntimeLoadRequest {
     }
 }
 
+impl RuntimeLoadOverrides {
+    fn inherit_missing(&mut self, defaults: RuntimeLoadOverrides) {
+        macro_rules! inherit {
+            ($($field:ident),+ $(,)?) => {
+                $(if self.$field.is_none() {
+                    self.$field = defaults.$field;
+                })+
+            };
+        }
+        inherit!(
+            gpu_layers,
+            threads,
+            threads_batch,
+            batch_size,
+            ubatch_size,
+            flash_attn,
+            use_mmap,
+            use_mlock,
+            cont_batching,
+            parallel_slots,
+            main_gpu,
+            defrag_thold,
+            rope_freq_scale,
+            kv_cache_precision,
+            cache_type_k,
+            cache_type_v,
+            kv_unified,
+            no_warmup,
+            ctx_shift,
+            hf_repo,
+            hf_file,
+            fit_mode,
+            cache_ram_mb,
+            ctxcp,
+            use_jinja,
+            reasoning_mode,
+            reasoning_preserve,
+            template_mode,
+            template_name,
+            custom_template_path,
+            chat_template_kwargs_json,
+            draft_model_path,
+            spec_type,
+            spec_draft_n_max,
+            draft_max_tokens,
+            draft_min_tokens,
+            draft_p_min,
+            extra_args,
+            attach_mmproj,
+        );
+    }
+}
+
 /// Core backend model loading logic, used by both the REST API and headless mode.
 ///
 /// Emits `model-load-progress` Tauri events when an `app_handle` is stored in
@@ -1226,8 +1452,8 @@ pub async fn backend_restore_model_snapshot(
 async fn backend_load_model_with_overrides_internal(
     state: SharedState,
     model_name: String,
-    context_size: Option<u32>,
-    overrides: RuntimeLoadOverrides,
+    mut context_size: Option<u32>,
+    mut overrides: RuntimeLoadOverrides,
     image_restore: bool,
 ) -> Result<String, String> {
     let load_mutex = {
@@ -1331,6 +1557,32 @@ async fn backend_load_model_with_overrides_internal(
                 })?
         };
 
+        if !image_restore {
+            if let Some(stored) = model_launch_preferences(&model.filename).remembered_config {
+                // Version 4 stores a backend-ready runtime request alongside the
+                // richer UI form state. Older entries only have `config`, so keep
+                // that as a migration fallback.
+                let stored_config = stored
+                    .get("runtime")
+                    .or_else(|| stored.get("config"))
+                    .cloned()
+                    .unwrap_or(stored);
+                match serde_json::from_value::<RuntimeLoadRequest>(stored_config) {
+                    Ok(saved) => {
+                        if context_size.is_none() {
+                            context_size = saved.normalized_context_size();
+                        }
+                        overrides.inherit_missing(saved.into_overrides());
+                    }
+                    Err(error) => tracing::warn!(
+                        model = %model.filename,
+                        %error,
+                        "Ignoring invalid remembered model launch settings"
+                    ),
+                }
+            }
+        }
+
         let mut s = state.write().await;
         let hf_metadata = model.hf_metadata.clone();
         let hf_api_key = s.config.hub.hf_api_key.clone();
@@ -1349,7 +1601,7 @@ async fn backend_load_model_with_overrides_internal(
         );
         let mut process_config = s.config.process.clone();
         let normalized_model_name = model.filename.to_ascii_lowercase().replace('_', "-");
-        let uses_agentic_qwen_defaults = normalized_model_name.contains("qwen3.8");
+        let uses_agentic_qwen_defaults = crate::models::identity::is_qwen38(&model.filename);
         if uses_agentic_qwen_defaults {
             // Capability-aware defaults for headless/API loads. Explicit REST,
             // CLI or remembered UI values below always win.
@@ -1360,9 +1612,10 @@ async fn backend_load_model_with_overrides_internal(
                 && overrides.cache_type_k.is_none()
                 && overrides.cache_type_v.is_none()
             {
-                process_config.kv_cache_precision = "f16".to_string();
-                process_config.cache_type_k = "f16".to_string();
-                process_config.cache_type_v = "f16".to_string();
+                let kv_type = qwen38_default_kv_type(&normalized_model_name, ctx);
+                process_config.kv_cache_precision = kv_type.to_string();
+                process_config.cache_type_k = kv_type.to_string();
+                process_config.cache_type_v = kv_type.to_string();
             }
             if overrides.kv_unified.is_none() {
                 process_config.kv_unified = true;
@@ -1383,8 +1636,9 @@ async fn backend_load_model_with_overrides_internal(
                 && overrides.spec_draft_n_max.is_none()
             {
                 process_config.draft_model_path.clear();
-                process_config.spec_type = "draft-mtp".to_string();
-                process_config.spec_draft_n_max = 2;
+                let (spec_type, draft_n) = qwen38_default_speculation(model.supports_mtp);
+                process_config.spec_type = spec_type.to_string();
+                process_config.spec_draft_n_max = draft_n;
             }
         }
         if let Some(gpu_layers) = overrides.gpu_layers {
@@ -1571,8 +1825,12 @@ async fn backend_load_model_with_overrides_internal(
             // HF metadata is still used for templates/model cards, but passing
             // it through here makes llama-server resolve the whole repo again
             // and can accidentally hit sidecar files such as mmproj GGUFs.
-            hf_repo: overrides.hf_repo.clone(),
-            hf_file: overrides.hf_file.clone(),
+            // This also applies to explicit API identity hints: once IB has
+            // resolved a registry entry, the local path is the sole runtime
+            // source. Passing both identities through `-hf` breaks recent
+            // llama.cpp fit/load planning with "exactly one ... must be defined".
+            hf_repo: None,
+            hf_file: None,
             context_size: ctx,
             gpu_layers: process_config.gpu_layers,
             threads: process_config.threads,
@@ -1825,6 +2083,7 @@ async fn backend_load_model_with_overrides_internal(
         None,
     )
     .await;
+    let retry_launch_config = config.clone();
     {
         let mut s = state.write().await;
         s.process.launch(config).await.map_err(|e| {
@@ -1841,7 +2100,7 @@ async fn backend_load_model_with_overrides_internal(
     } // write lock released
 
     // Read the actual port assigned by the OS (resolved from 0 during launch).
-    let backend_port = {
+    let mut backend_port = {
         let s = state.read().await;
         s.process.port()
     };
@@ -1879,10 +2138,11 @@ async fn backend_load_model_with_overrides_internal(
             reqwest::Client::new()
         }
     };
-    let health_url = format!("http://127.0.0.1:{}/health", backend_port);
+    let mut health_url = format!("http://127.0.0.1:{}/health", backend_port);
     let start = std::time::Instant::now();
     let timeout = std::time::Duration::from_secs(load_timeout_secs);
     let mut attempt = 0u32;
+    let mut port_collision_retries = 0u8;
 
     // Shared handle to the real load-progress fraction parsed from llama-server
     // stderr. Captured once so we don't take the state lock every poll.
@@ -1911,12 +2171,11 @@ async fn backend_load_model_with_overrides_internal(
             return Err(msg);
         }
 
-        // Check if process crashed — every ~13 iterations (~2 seconds).
-        let process_exited = if attempt % 13 == 0 {
+        // `poll_exited` is non-blocking; check every iteration so an immediate
+        // startup crash is reported within one health-poll interval.
+        let process_exited = {
             let mut s = state.write().await;
             s.process.poll_exited() || !s.process.has_child()
-        } else {
-            false
         };
         if process_exited {
             // Give the background stderr-reader task a moment to drain — outside the lock.
@@ -1924,6 +2183,41 @@ async fn backend_load_model_with_overrides_internal(
             let mut s = state.write().await;
             let stderr = s.process.last_stderr().await;
             let exit_status = s.process.last_exit_status();
+            if retry_launch_config.port == 0
+                && port_collision_retries < 1
+                && stderr_reports_port_collision(&stderr)
+            {
+                port_collision_retries += 1;
+                tracing::warn!(
+                    previous_port = backend_port,
+                    retry = port_collision_retries,
+                    "llama-server port was claimed before bind; retrying once on a fresh port"
+                );
+                match s.process.launch(retry_launch_config.clone()).await {
+                    Ok(()) => {
+                        backend_port = s.process.port();
+                        health_url = format!("http://127.0.0.1:{backend_port}/health");
+                        if let Some(preview) = s.last_launch_preview.as_mut() {
+                            preview.port = backend_port;
+                        }
+                        drop(s);
+                        emit_load_progress(
+                            &app_handle,
+                            "launching",
+                            &format!(
+                                "Port collision recovered; retrying llama-server on {backend_port}..."
+                            ),
+                            0.06,
+                            false,
+                            None,
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Fresh-port llama-server retry failed");
+                    }
+                }
+            }
             let preview = s.last_launch_preview.clone();
             let report_path = write_llama_crash_report(
                 "model-load-startup",
@@ -1971,12 +2265,12 @@ async fn backend_load_model_with_overrides_internal(
                 let status_code = resp.status();
                 let body = resp.text().await.unwrap_or_default();
 
-                if status_code.is_success() {
-                    if body.contains("ok") || body.contains("\"status\":\"ok\"") {
+                match classify_health_response(status_code.as_u16(), &body) {
+                    HealthReadiness::Ready => {
                         tracing::info!("llama-server healthy after {}s", start.elapsed().as_secs());
                         break;
                     }
-                    if body.contains("loading") {
+                    HealthReadiness::Loading => {
                         let elapsed = start.elapsed().as_secs();
                         let estimate = (0.1 + (elapsed as f32 * 0.01)).min(0.9);
                         // Prefer the real fraction parsed from stderr; fall back
@@ -1992,36 +2286,21 @@ async fn backend_load_model_with_overrides_internal(
                             false,
                             None,
                         );
-                    } else {
-                        break; // 200 with unknown body — assume ready
                     }
-                } else if status_code.as_u16() == 503 {
-                    let elapsed = start.elapsed().as_secs();
-                    let estimate = (0.1 + (elapsed as f32 * 0.01)).min(0.9);
-                    let progress = (*load_progress_handle.lock().await)
-                        .map(|p| p.max(estimate))
-                        .unwrap_or(estimate);
-                    emit_load_progress(
-                        &app_handle,
-                        "loading",
-                        &format!("Loading model weights... ({}s)", elapsed),
-                        progress,
-                        false,
-                        None,
-                    );
-                } else {
-                    let elapsed = start.elapsed().as_secs();
-                    emit_load_progress(
-                        &app_handle,
-                        "starting",
-                        &format!(
-                            "Waiting for llama-server (HTTP {})... ({}s)",
-                            status_code, elapsed
-                        ),
-                        0.08,
-                        false,
-                        None,
-                    );
+                    HealthReadiness::Waiting => {
+                        let elapsed = start.elapsed().as_secs();
+                        emit_load_progress(
+                            &app_handle,
+                            "starting",
+                            &format!(
+                                "Waiting for llama-server (HTTP {})... ({}s)",
+                                status_code, elapsed
+                            ),
+                            0.08,
+                            false,
+                            None,
+                        );
+                    }
                 }
             }
             Err(_) => {
@@ -2258,7 +2537,9 @@ pub async fn backend_load_model(
 use crate::config::ProcessConfig;
 use crate::engine::download;
 use crate::engine::process::{LaunchConfig, LaunchPreview, LlamaProcess};
-use crate::models::overrides::{effective_override, HfModelMetadata};
+use crate::models::overrides::{
+    effective_override, model_launch_preferences, HfModelMetadata, ModelLaunchPreferences,
+};
 use crate::models::scanner;
 use crate::state::{
     EffectiveProfileInfo, GenerationRequest, LoadProgress, RuntimePerformanceMetrics, SharedState,
@@ -2303,26 +2584,22 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                 })
                 .flatten();
             let mmproj_candidate_path = active_mmproj_path.or_else(|| {
-                crate::engine::process::find_mmproj_for_model(&m.path)
+                m.mmproj_candidate
+                    .as_ref()
                     .map(|path| path.to_string_lossy().to_string())
             });
             let mmproj_available = mmproj_candidate_path.is_some();
-            let mtp_companion_candidate_path =
-                crate::models::scanner::find_mtp_companion_for_model(&m.path)
-                    .map(|path| path.to_string_lossy().to_string());
+            let mtp_companion_candidate_path = m
+                .mtp_companion_candidate
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string());
             let mtp_companion_available = mtp_companion_candidate_path.is_some();
             let vision_runtime_ready = is_loaded
                 && last_launch_preview
                     .as_ref()
                     .and_then(|preview| preview.mmproj_path.as_ref())
                     .is_some();
-            let managed_template = m.hf_metadata.as_ref().and_then(|metadata| {
-                let repo_id = metadata.repo_id.as_deref()?;
-                crate::models::sidecars::effective_template_cache(
-                    repo_id,
-                    metadata.template_path.as_deref(),
-                )
-            });
+            let managed_template = m.template_candidate.as_ref();
             ModelInfo {
                 filename: m.filename.clone(),
                 path: m.path.to_string_lossy().to_string(),
@@ -2384,8 +2661,8 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                     last_launch_preview
                         .as_ref()
                         .and_then(|preview| preview.template_source.clone())
-                } else if let Some((_, source_repo, source)) = managed_template.as_ref() {
-                    Some(format!("hf:{source_repo}/{source}"))
+                } else if let Some(candidate) = managed_template {
+                    Some(format!("hf:{}/{}", candidate.source_repo, candidate.source))
                 } else if m
                     .gguf_meta
                     .as_ref()
@@ -2426,6 +2703,53 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
             }
         })
         .collect())
+}
+
+#[tauri::command]
+pub async fn get_model_launch_preferences(
+    state: tauri::State<'_, SharedState>,
+    model_name: String,
+) -> Result<ModelLaunchPreferences, String> {
+    let canonical = {
+        let s = state.read().await;
+        s.model_registry
+            .find_by_name(&model_name)
+            .map(|model| model.filename.clone())
+            .unwrap_or(model_name)
+    };
+    Ok(model_launch_preferences(&canonical))
+}
+
+#[tauri::command]
+pub async fn set_model_remembered_launch_config(
+    state: tauri::State<'_, SharedState>,
+    model_name: String,
+    config: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let canonical = {
+        let s = state.read().await;
+        s.model_registry
+            .find_by_name(&model_name)
+            .map(|model| model.filename.clone())
+            .unwrap_or(model_name)
+    };
+    crate::models::overrides::set_remembered_launch_config(&canonical, config)
+}
+
+#[tauri::command]
+pub async fn set_model_saved_launch_configs(
+    state: tauri::State<'_, SharedState>,
+    model_name: String,
+    configs: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    let canonical = {
+        let s = state.read().await;
+        s.model_registry
+            .find_by_name(&model_name)
+            .map(|model| model.filename.clone())
+            .unwrap_or(model_name)
+    };
+    crate::models::overrides::set_saved_launch_configs(&canonical, configs)
 }
 
 #[derive(serde::Deserialize)]
@@ -2526,10 +2850,15 @@ async fn list_active_external_provider_models(state: SharedState) -> Option<Vec<
 
 #[tauri::command]
 pub async fn scan_models(state: tauri::State<'_, SharedState>) -> Result<usize, String> {
-    let mut s = state.write().await;
-    let models = scanner::scan_all(&s.config.models.scan_dirs);
+    let scan_dirs = {
+        let s = state.read().await;
+        s.config.models.scan_dirs.clone()
+    };
+    let models = tokio::task::spawn_blocking(move || scanner::scan_all(&scan_dirs))
+        .await
+        .map_err(|error| format!("Model scan task failed: {error}"))?;
     let count = models.len();
-    s.model_registry.update(models);
+    state.write().await.model_registry.update(models);
     Ok(count)
 }
 
@@ -2899,12 +3228,18 @@ pub async fn collect_process_status(state: SharedState) -> Result<ProcessStatusI
     };
 
     // Try managed binary version file first, then query live server /props
-    let server_version = download::current_version();
+    let server_version = tokio::task::spawn_blocking(download::current_version)
+        .await
+        .ok()
+        .flatten();
 
     let api_port_owner = if (!api_reachable && !transition_active)
         || (api_reachable && api_port != configured_api_port)
     {
-        detect_api_port_owner(configured_api_port)
+        tokio::task::spawn_blocking(move || detect_api_port_owner(configured_api_port))
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -3021,6 +3356,9 @@ fn detect_backend_from_path(path: Option<&std::path::Path>) -> String {
         "cublas64_12.dll",
         "cublasLt64_12.dll",
         "cudart64_12.dll",
+        "cublas64_13.dll",
+        "cublasLt64_13.dll",
+        "cudart64_13.dll",
     ];
     for dll in &cuda_indicators {
         if dir.join(dll).exists() {
@@ -3040,7 +3378,7 @@ fn detect_backend_from_path(path: Option<&std::path::Path>) -> String {
     } else if ps.contains("vulkan") {
         "Vulkan".to_string()
     } else {
-        "GPU".to_string()
+        "CPU".to_string()
     }
 }
 
@@ -3504,9 +3842,14 @@ pub async fn set_model_vision_override(
     crate::models::overrides::set_model_supports_vision_override(&model_name, supports_vision)?;
 
     // Re-scan so the in-memory registry reflects the new override immediately.
-    let mut s = state.write().await;
-    let models = crate::models::scanner::scan_all(&s.config.models.scan_dirs);
-    s.model_registry.update(models);
+    let scan_dirs = {
+        let s = state.read().await;
+        s.config.models.scan_dirs.clone()
+    };
+    let models = tokio::task::spawn_blocking(move || crate::models::scanner::scan_all(&scan_dirs))
+        .await
+        .map_err(|error| format!("Model scan task failed: {error}"))?;
+    state.write().await.model_registry.update(models);
     Ok(())
 }
 
@@ -3554,48 +3897,42 @@ pub async fn update_llama_server(
     app: tauri::AppHandle,
     state: tauri::State<'_, SharedState>,
 ) -> Result<String, String> {
-    match download::check_for_update().await {
-        Ok(Some((tag, url, size))) => {
-            let load_mutex = {
-                let s = state.read().await;
-                s.model_load_mutex.clone()
-            };
-            let _load_guard = load_mutex.lock().await;
-
-            let stopped_model = stop_model_for_binary_update(state.inner().clone()).await?;
-            if let Some(model) = stopped_model {
-                emit_load_progress_payload(
-                    &Some(app.clone()),
-                    &crate::state::LoadProgress {
-                        stage: "downloading".to_string(),
-                        message: format!("Stopped {model} before updating llama-server"),
-                        progress: 0.02,
-                        done: false,
-                        error: None,
-                    },
-                );
-            }
-
-            match download::download_llama_server(&app, &url, &tag, size).await {
-                Ok(path) => {
-                    emit_load_progress_payload(
-                        &Some(app.clone()),
-                        &crate::state::LoadProgress {
-                            stage: "ready".to_string(),
-                            message: format!("Updated llama-server to {tag}"),
-                            progress: 1.0,
-                            done: true,
-                            error: None,
-                        },
-                    );
-                    Ok(format!("Updated to {} at {}", tag, path.display()))
-                }
-                Err(e) => Err(format!("Download failed: {e}")),
-            }
+    let desired_backend = {
+        let s = state.read().await;
+        match s
+            .config
+            .process
+            .backend_preference
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "cpu" | "avx2" => "cpu",
+            _ => "cuda",
         }
-        Ok(None) => Ok("Already up-to-date".to_string()),
-        Err(e) => Err(format!("Update check failed: {e}")),
+        .to_string()
+    };
+    let installed = download::ensure_current_install_metadata();
+    let installed_backend_matches = installed.as_ref().is_some_and(|metadata| {
+        let flavor = metadata.backend_flavor.to_ascii_lowercase();
+        if desired_backend == "cuda" {
+            flavor.starts_with("cuda")
+        } else {
+            flavor == "cpu" || flavor.starts_with("avx")
+        }
+    });
+    let pattern = download::asset_pattern_for(&desired_backend);
+    let (tag, _, _) = download::find_release_asset(&pattern)
+        .await
+        .map_err(|error| format!("Update check failed: {error}"))?;
+    let version = download::current_version();
+
+    if installed_backend_matches && !download::release_is_newer(version.as_deref(), &tag) {
+        return Ok(format!("Already up-to-date ({desired_backend} {tag})"));
     }
+
+    // Use the backend-specific installer so CUDA updates always include their
+    // matching runtime sidecar and never fall through to a CPU-only archive.
+    crate::commands::settings::download_llama_build(app, state, desired_backend).await
 }
 
 /// Swap to a different model. If no model_name is given, swaps back to the

@@ -68,8 +68,10 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
   mathematics, diagrams, image paste, and per-request generation controls.
 - Choose **Off**, **Read-only**, **Developer**, or **Custom** tools directly in
   the composer. Tools stay unavailable until an approved project folder is set.
-- Read, list, search, and inspect local files; inspect Git status/diffs; fetch a
-  bounded public URL; write files; or run a command under the selected policy.
+- Read, list, search, and inspect local files; validate JSON/OpenAPI and local
+  schemas; inspect Git status, staged/unstaged diffs, history, and commits;
+  fetch a bounded public URL; write files; or run a command under the selected
+  policy.
 - Keep filesystem access inside approved folders by default, block known secret
   and credential paths, and require approval for network, write, and terminal
   calls. A clearly warned full-access override is available for trusted local
@@ -79,6 +81,9 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
   serial and bounded for reliable Qwen-family agent use.
 - Pick the current project folder with the Windows folder browser and see the
   active path in the chat composer.
+- Keep the app-wide policy or switch one chat to its own independent boundary,
+  then search every recorded call, result, status, chat, and request ID in the
+  Tool Audit workspace.
 
 ### Runtime insight, images, and APIs
 
@@ -125,7 +130,11 @@ offload, Flash Attention, unified FP16 K/V cache, and native self-MTP x2 when
 the GGUF advertises verified prediction heads. The matching BF16 vision
 projector is attached when available.
 
-These are model-aware defaults, not fixed limits. Open **Reload options** to
+On a 24 GB card, optional Q5_K_M/Q5_K_P Qwen3.8 27B files use a 16K quality
+lane with F16 K/V, while IQ4_XS files use a 65K long-context lane with Q8 K/V.
+The aligned UD-Q4_K_M model remains the normal 35K/F16 default; unrestricted
+variants are explicit alternatives. These are model-aware defaults, not fixed
+limits. Open **Reload options** to
 change context, KV precision, reasoning depth, vision, or MTP, and use
 **Official settings** in the Context workspace to return to the tested profile.
 Explicit API values and remembered per-model settings take precedence.
@@ -223,7 +232,7 @@ curl "http://127.0.0.1:8800/v1/models"
 ```bash
 curl -X POST "http://127.0.0.1:8800/v1/models/load" \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"Qwen3-14B-Q4_K_M.gguf\"}"
+  -d "{\"model\":\"Qwen3.8-27B-UD-Q4_K_M.gguf\"}"
 ```
 
 ### Example: Poll Model Status
@@ -231,7 +240,7 @@ curl -X POST "http://127.0.0.1:8800/v1/models/load" \
 ```bash
 curl -X POST "http://127.0.0.1:8800/v1/models/stats" \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"Qwen3-14B-Q4_K_M.gguf\"}"
+  -d "{\"model\":\"Qwen3.8-27B-UD-Q4_K_M.gguf\"}"
 ```
 
 ### Example: Chat Completion
@@ -241,7 +250,7 @@ curl "http://127.0.0.1:8800/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer your-key-here" \
   -d '{
-    "model": "Qwen3-14B-Q4_K_M.gguf",
+    "model": "Qwen3.8-27B-UD-Q4_K_M.gguf",
     "messages": [{"role": "user", "content": "Hello"}],
     "stream": false
   }'
@@ -422,6 +431,7 @@ That will run the `Release` workflow and create a draft release with platform in
 - [docs/23-image-generation-api-queue-plan.md](docs/23-image-generation-api-queue-plan.md)
 - [docs/24-qwen38-default-validation.md](docs/24-qwen38-default-validation.md) — validated Qwen3.8 27B defaults, MTP and RTX 3090 measurements
 - [docs/25-permission-controlled-tool-layer-plan.md](docs/25-permission-controlled-tool-layer-plan.md) — shipped desktop tools, safety contract and MCP roadmap
+- [docs/28-tool-runtime-certification.md](docs/28-tool-runtime-certification.md) — adversarial context, lifecycle, Flash-Next fit, web-search and MCP certification evidence
 
 Superseded plans remain in `docs/` as clearly labelled historical context; they
 are not active implementation checklists.

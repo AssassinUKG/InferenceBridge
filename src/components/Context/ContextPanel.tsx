@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Square } from "lucide-react";
 import type {
   ContextStatus,
   GenerationRequest,
@@ -20,6 +21,7 @@ interface Props {
   model: ModelInfo | null;
   onConfigureModel?: (trigger: HTMLElement | null) => void;
   onOpenBenchmarks?: () => void;
+  onStopGeneration?: () => Promise<void> | void;
 }
 
 function formatNumber(value: number | null | undefined, digits = 0) {
@@ -255,8 +257,12 @@ export function ContextPanel({
   model,
   onConfigureModel,
   onOpenBenchmarks,
+  onStopGeneration,
 }: Props) {
   const [now, setNow] = useState(() => Date.now());
+  const [stoppingRequestId, setStoppingRequestId] = useState<string | null>(null);
+  const [stopInFlight, setStopInFlight] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 500);
@@ -283,6 +289,28 @@ export function ContextPanel({
     const started = new Date(activeGeneration.started_at).getTime();
     return Number.isNaN(started) ? null : now - started;
   }, [activeGeneration?.started_at, now]);
+  const stopRequested = !!activeGeneration && stoppingRequestId === activeGeneration.id;
+
+  useEffect(() => {
+    setStoppingRequestId(null);
+    setStopInFlight(false);
+    setStopError(null);
+  }, [activeGeneration?.id]);
+
+  const handleStopGeneration = async () => {
+    if (!activeGeneration || !onStopGeneration || stopRequested) return;
+    setStoppingRequestId(activeGeneration.id);
+    setStopInFlight(true);
+    setStopError(null);
+    try {
+      await onStopGeneration();
+    } catch (error) {
+      setStoppingRequestId(null);
+      setStopError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStopInFlight(false);
+    }
+  };
   const requestPressure =
     processStatus?.scheduler_limit && processStatus.scheduler_limit > 0
       ? Math.round(((processStatus.active_requests ?? 0) / processStatus.scheduler_limit) * 100)
@@ -355,6 +383,29 @@ export function ContextPanel({
                 Benchmark now
               </button>
             )}
+            {onStopGeneration && (
+              <button
+                type="button"
+                onClick={() => { void handleStopGeneration(); }}
+                disabled={!activeGeneration || stopRequested}
+                aria-label="Stop active generation"
+                data-testid="context-stop-generation"
+                title={activeGeneration
+                  ? `Cancel the active ${activeGeneration.source} request without unloading the model`
+                  : "No active generation to stop"}
+                className="inline-flex items-center gap-2 rounded px-3 py-1 text-xs font-bold transition"
+                style={{
+                  background: activeGeneration ? "#dc2626" : "var(--surface-2)",
+                  border: activeGeneration ? "1px solid #ef4444" : "1px solid var(--border)",
+                  color: activeGeneration ? "#ffffff" : "var(--text-2)",
+                  cursor: activeGeneration && !stopRequested ? "pointer" : "not-allowed",
+                  opacity: activeGeneration ? 1 : 0.58,
+                }}
+              >
+                <Square size={10} fill="currentColor" />
+                {stopInFlight ? "Stopping..." : stopRequested ? "Stop requested" : "STOP generation"}
+              </button>
+            )}
             <span
               className="rounded px-2 py-1 text-xs"
               style={{
@@ -395,6 +446,11 @@ export function ContextPanel({
             )}
           </div>
         </div>
+        {stopError && (
+          <div className="mt-2 text-right text-xs" role="alert" style={{ color: "#f87171" }}>
+            Stop failed: {stopError}
+          </div>
+        )}
       </section>
 
       <section

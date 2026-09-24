@@ -18,6 +18,8 @@ pub struct AppSettings {
     pub backend_preference: String,
     pub server_host: String,
     pub server_port: u16,
+    pub permissive_cors: bool,
+    pub allowed_origins: Vec<String>,
     pub api_model_autoload_enabled: bool,
     /// Directories scanned for .gguf model files (absolute paths as strings).
     pub scan_dirs: Vec<String>,
@@ -123,6 +125,8 @@ pub async fn get_settings(state: tauri::State<'_, SharedState>) -> Result<AppSet
         backend_preference: s.config.process.backend_preference.clone(),
         server_host: s.config.server.host.clone(),
         server_port: s.config.server.port,
+        permissive_cors: s.config.server.permissive_cors,
+        allowed_origins: s.config.server.allowed_origins.clone(),
         api_model_autoload_enabled: s.config.server.api_model_autoload_enabled,
         scan_dirs: s
             .config
@@ -316,6 +320,8 @@ pub async fn update_settings(
         previous_host,
         previous_port,
         previous_api_key,
+        previous_permissive_cors,
+        previous_allowed_origins,
         previous_lm_studio_api_key,
         previous_sglang_api_key,
         previous_openai_api_key,
@@ -325,6 +331,8 @@ pub async fn update_settings(
         let previous_host = s.config.server.host.clone();
         let previous_port = s.config.server.port;
         let previous_api_key = s.config.server.api_key.clone();
+        let previous_permissive_cors = s.config.server.permissive_cors;
+        let previous_allowed_origins = s.config.server.allowed_origins.clone();
         let previous_lm_studio_api_key = s.config.providers.lm_studio.api_key.clone();
         let previous_sglang_api_key = s.config.providers.sglang.api_key.clone();
         let previous_openai_api_key = s.config.providers.openai.api_key.clone();
@@ -341,6 +349,15 @@ pub async fn update_settings(
         s.config.process.backend_preference = settings.backend_preference;
         s.config.server.host = host.clone();
         s.config.server.port = settings.server_port;
+        s.config.server.permissive_cors = settings.permissive_cors;
+        s.config.server.allowed_origins = settings
+            .allowed_origins
+            .iter()
+            .map(|origin| origin.trim().trim_end_matches('/').to_string())
+            .filter(|origin| !origin.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         s.config.server.api_model_autoload_enabled = settings.api_model_autoload_enabled;
         // Update model scan directories (deduplicate, filter non-empty paths).
         s.config.models.scan_dirs = settings
@@ -448,7 +465,9 @@ pub async fn update_settings(
 
         let api_settings_changed = previous_host != host
             || previous_port != settings.server_port
-            || previous_api_key != normalized_api_key;
+            || previous_api_key != normalized_api_key
+            || previous_permissive_cors != settings.permissive_cors
+            || previous_allowed_origins != s.config.server.allowed_origins;
         let api_was_active = !matches!(previous_api_state, crate::state::ApiServerState::Idle);
         let should_restart_api = api_settings_changed && (api_was_active || previous_autostart);
         let should_start_api = settings.api_autostart || api_was_active;
@@ -459,6 +478,8 @@ pub async fn update_settings(
             previous_host,
             previous_port,
             previous_api_key,
+            previous_permissive_cors,
+            previous_allowed_origins,
             previous_lm_studio_api_key,
             previous_sglang_api_key,
             previous_openai_api_key,
@@ -493,6 +514,8 @@ pub async fn update_settings(
         previous_host = %previous_host,
         previous_port,
         api_key_changed = previous_api_key != normalized_api_key,
+        cors_policy_changed = previous_permissive_cors != settings.permissive_cors
+            || previous_allowed_origins != settings.allowed_origins,
         lm_studio_api_key_changed = previous_lm_studio_api_key != lm_studio_api_key,
         sglang_api_key_changed = previous_sglang_api_key != sglang_api_key,
         openai_api_key_changed = previous_openai_api_key != openai_api_key,
@@ -566,12 +589,37 @@ pub struct LlamaServerInfo {
     pub rollback_available: bool,
 }
 
+fn managed_backend_family(
+    metadata: Option<&download::ManagedRuntimeInstall>,
+) -> Option<&'static str> {
+    let flavor = metadata?.backend_flavor.to_ascii_lowercase();
+    if flavor.starts_with("cuda") {
+        Some("cuda")
+    } else if flavor == "cpu" || flavor.starts_with("avx") {
+        Some("cpu")
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn get_llama_info(
     state: tauri::State<'_, SharedState>,
 ) -> Result<LlamaServerInfo, String> {
-    let s = state.read().await;
-    let binary_path = s.process.find_server_binary();
+    let (binary_path, desired_backend) = {
+        let s = state.read().await;
+        let desired_backend = match s
+            .config
+            .process
+            .backend_preference
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "cpu" | "avx2" => "cpu",
+            _ => "cuda",
+        };
+        (s.process.find_server_binary(), desired_backend.to_string())
+    };
     let flag_support = detect_llama_flag_support(binary_path.as_deref());
     let managed_dir = LlamaProcess::managed_binary_dir();
     let has_managed = managed_dir.join("llama-server.exe").exists();
@@ -580,10 +628,17 @@ pub async fn get_llama_info(
     let previous_install = download::previous_install_metadata();
     let rollback_available = download::rollback_available();
 
-    // Try to check latest version (quick timeout).
-    let (latest_version, update_available) = match download::check_for_update().await {
-        Ok(Some((tag, _, _))) => (Some(tag), true),
-        Ok(None) => (version.clone(), false),
+    // Check the configured backend rather than a mixed CPU/CUDA asset list.
+    // A backend mismatch is an actionable repair even when the desired CUDA
+    // package briefly has a lower build number than a CPU-only release.
+    let pattern = download::asset_pattern_for(&desired_backend);
+    let installed_backend = managed_backend_family(install_metadata.as_ref());
+    let (latest_version, update_available) = match download::find_release_asset(&pattern).await {
+        Ok((tag, _, _)) => {
+            let update_available = installed_backend != Some(desired_backend.as_str())
+                || download::release_is_newer(version.as_deref(), &tag);
+            (Some(tag), update_available)
+        }
         Err(_) => (None, false),
     };
 
@@ -604,6 +659,8 @@ pub async fn get_llama_info(
 #[tauri::command]
 pub async fn list_runtime_packs() -> Result<Vec<RuntimePackInfo>, String> {
     let installed_version = download::current_version();
+    let install_metadata = download::ensure_current_install_metadata();
+    let installed_backend = managed_backend_family(install_metadata.as_ref());
     let mut packs = Vec::new();
 
     for (backend, name, description) in [
@@ -620,16 +677,19 @@ pub async fn list_runtime_packs() -> Result<Vec<RuntimePackInfo>, String> {
     ] {
         let pattern = download::asset_pattern_for(backend);
         let result = download::find_release_asset(&pattern).await;
+        let pack_installed_version = (installed_backend == Some(backend))
+            .then(|| installed_version.clone())
+            .flatten();
         match result {
             Ok((tag, _url, size)) => {
-                let update_available =
-                    download::release_is_newer(installed_version.as_deref(), &tag);
+                let update_available = pack_installed_version.is_some()
+                    && download::release_is_newer(pack_installed_version.as_deref(), &tag);
                 packs.push(RuntimePackInfo {
                     id: backend.to_string(),
                     name: name.to_string(),
                     description: description.to_string(),
                     backend: backend.to_string(),
-                    installed_version: installed_version.clone(),
+                    installed_version: pack_installed_version,
                     latest_version: Some(tag),
                     update_available,
                     size_bytes: Some(size),
@@ -642,7 +702,7 @@ pub async fn list_runtime_packs() -> Result<Vec<RuntimePackInfo>, String> {
                 name: name.to_string(),
                 description: description.to_string(),
                 backend: backend.to_string(),
-                installed_version: installed_version.clone(),
+                installed_version: pack_installed_version,
                 latest_version: None,
                 update_available: false,
                 size_bytes: None,

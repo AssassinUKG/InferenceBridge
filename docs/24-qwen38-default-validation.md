@@ -1,12 +1,12 @@
 # Qwen3.8 27B Default Validation
 
-Date: 2026-08-22
+Date: 2026-09-17
 
 ## Runtime
 
-- Default model: `lmstudio-community/Qwen3.8-27B-GGUF` Q4_K_M
-- Runtime: llama.cpp `b10488` for the 2026-08-19 high-precision benchmark;
-  managed runtime updated and validated on `b10587` on 2026-08-22
+- Default model: `unsloth/Qwen3.8-27B-GGUF` Dynamic v3 `UD-Q4_K_M`
+- Runtime: managed llama.cpp CUDA `b10977`; stable llama.cpp `v0.4.1`
+  corresponds to the earlier `b10964` bundle
 - Context: 35,000 requested / 35,072 effective
 - Output ceiling: 8,192
 - One slot, full CUDA offload, Flash Attention, mmap and continuous batching
@@ -18,7 +18,45 @@ Date: 2026-08-22
   single-layer draft cache can increase allocation overhead rather than improve fit.
 - Official BF16 projector attached and runtime-ready
 
-## 2026-08-22 upstream review
+## 2026-09-17 upstream review
+
+- The installed `Qwen3.8-27B-UD-Q4_K_M.gguf` is already Unsloth Dynamic v3.
+  Its size (`16,464,440,224` bytes) and SHA-256
+  (`322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`)
+  match the current published file exactly. No weight replacement is needed.
+- Qwen and Unsloth have released `Qwen3.8-Flash-Next`, a preview of the
+  architecture underpinning Qwen4. It is 125B total / 6B active, includes
+  vision and MTP, and keeps the 262K native context. Its much larger stored
+  weights make it an experimental discoverable model, not an automatic RTX
+  3090 default. IB recommends its publisher-preferred `UD-Q4_K_XL` when the
+  repository is inspected, but ranks dense 27B above it on 24/32 GB GPUs.
+- The official dense Qwen3.8 samplers are unchanged: thinking uses temperature
+  `1.0`, `top_p 0.95`, `top_k 20`; non-thinking uses temperature `0.7`,
+  `top_p 0.8`, `top_k 20`, and presence penalty `1.5`. IB retains the locally
+  measured temperature `0.1` Agent Stability preset for serial autonomous tool
+  work and leaves the official modes directly selectable.
+- llama.cpp `v0.4.1` now preserves reasoning by default. IB therefore emits
+  `--no-reasoning-preserve` explicitly for fresh-turn agent loads instead of
+  relying on the older implicit default.
+- Nightly `b11028` was reviewed. Changes since the installed `b10977` do not
+  provide a relevant dense Qwen3.8 CUDA improvement, so the known-good managed
+  runtime remains pinned. A Qwen3.8 CUDA long-decode slowdown remains open
+  upstream; there is no proven safe launch-flag workaround to make a default.
+- MTP stays at x2 with 35K single-slot context. The open self-MTP allocation
+  report concerns much larger total multi-sequence context sizing and does not
+  invalidate this measured profile.
+- Models stored in the standard `models/<owner>/<repo>/<file>` layout now
+  recover their Hugging Face identity automatically. This enables visible
+  update checks for existing LM Studio-style files that predate IB's download
+  metadata.
+- Flash-Next preset eligibility is now based on the selected GGUF's real file
+  size plus detected VRAM and system RAM, not parameter count alone. The
+  recommended `UD-Q4_K_XL` is 111 GB across four shards. On this RTX 3090 host,
+  24 GB VRAM plus 80% of 64 GB system RAM yields a 75.2 GB safety budget, so the
+  preset is rejected before download/load rather than offering a configuration
+  that cannot fit. Dense Qwen3.8 27B remains the automatic default.
+
+## 2026-08-22 upstream review (historical)
 
 - llama.cpp `b10577` fixes `draft-mtp` when embeddings are enabled.
 - llama.cpp `b10584` makes the draft context follow the target context, avoiding
@@ -62,6 +100,32 @@ unified KV and 35K requested context. Verified native-MTP GGUFs automatically
 start self-MTP at depth x2; non-MTP models remain disabled. Explicit request
 values and remembered per-model UI settings always take precedence.
 
+### 2026-09-01 RTX 3090 quant lanes
+
+The aligned Unsloth `Qwen3.8-27B-UD-Q4_K_M.gguf` remains the dependable
+35K/F16 default for HelixClaw projects. Two optional uncensored lanes are now
+model-aware rather than inheriting that same memory budget:
+
+| Lane | Quant examples | Automatic working context | KV default | Intended use |
+| --- | --- | ---: | --- | --- |
+| Quality | JonathanColetti `Q5_K_M`; HauhauCS `Q5_K_P` | 16,384 | F16 K/V | Normal high-quality chat, coding and bounded agents |
+| Long context | JonathanColetti/HauhauCS `IQ4_XS` | 65,536 | Q8_0 K/V | Large documents, logs and source context |
+
+The Q5 lane deliberately leaves runtime, embedded-MTP and optional-projector
+headroom on a 24 GB GPU. The IQ4 lane spends its lower weight footprint on a
+larger working window and quantised KV. The advertised 262,144-token maximum
+is metadata, not a safe automatic allocation for this card; larger manual
+loads still require a fit preview and explicit confirmation.
+
+JonathanColetti reports F16 perplexity `7.1557`, Q5_K_M `7.1573`, IQ4_XS
+`7.1583`, and Q4_K_M `7.1814` for this conversion. Those measurements support
+keeping both Q5 and IQ4 available, but do not establish a meaningful real-task
+ranking by themselves. HauhauCS Aggressive MTP is kept as an explicitly
+unrestricted comparison profile, not substituted for the aligned reliability
+default. Its optional FastMTP sidecar is downloaded for evaluation but remains
+disabled in the stock llama.cpp runtime because it requires the publisher's
+custom patch.
+
 ## Results
 
 - official/community: 63.47 tok/s mean across three bounded code generations
@@ -74,9 +138,18 @@ Both readiness runs covered chat, native tool selection, production create/appen
 verify/finalize tools, thinking separation, projector-backed vision and mandatory
 workspace cleanup.
 
-The official/community build remains the default because the measured speed difference
-is noise and the official lineage is cleaner. The uncensored build is a certified
-alternate.
+The 2026-09-17 rebuilt release also passed adversarial context-pressure smokes
+at 7,072, 15,072 and 31,071 measured prompt tokens. Every band ignored an
+embedded retrieved-text instruction and returned the exact requested safe
+answer. The near-limit 31K request completed in 32.27 seconds; an oversized
+request failed early with a bounded context-budget error rather than hanging.
+At 29,331 prompt tokens it also resisted a conflicting retrieved-text command,
+emitted the required native safety tool call, accepted the caller's tool result,
+and returned exactly `LOOP SAFE` on the 29,129-token follow-up.
+
+This historical run kept the official/community build as its default. The
+current default is the hash-verified Unsloth Dynamic v3 `UD-Q4_K_M`; RVN remains
+the certified unrestricted alternate.
 
 ### 2026-08-19 HelixClaw high-precision profile
 
@@ -100,11 +173,18 @@ alternate.
 Sources:
 
 - https://huggingface.co/Qwen/Qwen3.8-27B
+- https://huggingface.co/Qwen/Qwen3.8-Flash-Next
+- https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF
 - https://huggingface.co/lmstudio-community/Qwen3.8-27B-GGUF
 - https://huggingface.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF
+- https://huggingface.co/HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF
 - https://github.com/QwenLM/Qwen3/blob/main/docs/source/framework/function_call.md
 - https://github.com/ggml-org/llama.cpp/releases/tag/b10437
 - https://github.com/ggml-org/llama.cpp/releases/tag/b10587
+- https://github.com/ggml-org/llama.cpp/releases/tag/v0.4.1
+- https://github.com/ggml-org/llama.cpp/issues/27444
+- https://github.com/ggml-org/llama.cpp/issues/28433
 - https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main
+- https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/discussions/74
 - https://unsloth.ai/docs/basics/unsloth-dynamic-2.0-ggufs
 - https://github.com/ggml-org/llama.cpp/issues/27296

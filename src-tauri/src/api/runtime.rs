@@ -125,7 +125,10 @@ pub async fn stop_managed(state: SharedState) -> bool {
         }
     }
 
-    wait_for_api_port_release(&endpoint.0, endpoint.1).await;
+    let released = wait_for_api_port_release(&endpoint.0, endpoint.1, Duration::from_secs(5)).await;
+    if !released {
+        tracing::warn!(host = %endpoint.0, port = endpoint.1, "Managed API port is still occupied after stop");
+    }
 
     let mut app_state = state.write().await;
     app_state.api_server_state = ApiServerState::Idle;
@@ -133,13 +136,13 @@ pub async fn stop_managed(state: SharedState) -> bool {
     true
 }
 
-async fn wait_for_api_port_release(host: &str, port: u16) {
+async fn wait_for_api_port_release(host: &str, port: u16, timeout: Duration) -> bool {
     let addr = crate::api::server::socket_bind_address(host, port);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if std::net::TcpListener::bind(&addr).is_ok() {
             tracing::debug!(%addr, "Managed API port released after stop");
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -147,4 +150,20 @@ async fn wait_for_api_port_release(host: &str, port: u16) {
         %addr,
         "Managed API port was still busy after waiting for shutdown; restart may need bind retry"
     );
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_api_port_release;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn api_port_release_wait_distinguishes_busy_and_released() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind API test port");
+        let port = listener.local_addr().expect("local addr").port();
+        assert!(!wait_for_api_port_release("127.0.0.1", port, Duration::from_millis(160)).await);
+        drop(listener);
+        assert!(wait_for_api_port_release("127.0.0.1", port, Duration::from_secs(1)).await);
+    }
 }

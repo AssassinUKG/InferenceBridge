@@ -343,18 +343,6 @@ fn effective_profile_for_model_path(path: &Path) -> ModelProfile {
 const DEFAULT_SELF_MTP_SPEC_TYPE: &str = "draft-mtp";
 const DEFAULT_SELF_MTP_DRAFT_N_MAX: u32 = 2;
 
-fn normalized_model_identity(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn is_qwen38_model_name(value: &str) -> bool {
-    normalized_model_identity(value).contains("qwen38")
-}
-
 fn parameter_scale(value: &str) -> Option<String> {
     let captures = regex::Regex::new(r"(?i)(?:^|[^\d.])(\d+(?:\.\d+)?)b(?:[^a-z]|$)")
         .ok()?
@@ -387,7 +375,7 @@ fn validate_mtp_companion_pair(target_path: &Path, draft_path: &Path) -> anyhow:
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    if !is_qwen38_model_name(&target_name) {
+    if !crate::models::identity::is_qwen38(&target_name) {
         return Ok(());
     }
 
@@ -395,7 +383,7 @@ fn validate_mtp_companion_pair(target_path: &Path, draft_path: &Path) -> anyhow:
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    if !is_qwen38_model_name(&draft_name) {
+    if !crate::models::identity::is_qwen38(&draft_name) {
         anyhow::bail!(
             "Qwen3.8 requires an exact Qwen3.8 MTP companion from the same model release"
         );
@@ -603,11 +591,16 @@ fn collect_mmproj_candidates(dir: &Path, recursive: bool, candidates: &mut Vec<P
 
 fn model_scan_root(model_path: &Path) -> Option<PathBuf> {
     // LM Studio-style layout: <scan-root>/<publisher>/<repo>/<file.gguf>.
-    model_path
-        .parent()
-        .and_then(|repo| repo.parent())
-        .and_then(|publisher| publisher.parent())
-        .map(Path::to_path_buf)
+    let repo = model_path.parent()?;
+    let publisher = repo.parent()?;
+    // A directly-colocated model in the OS temp directory is not an LM
+    // Studio-style cache. Walking three parents from that shape reaches a very
+    // broad system directory (for example AppData\Local) and can stall loads
+    // and tests while searching unrelated files.
+    if publisher == std::env::temp_dir() {
+        return None;
+    }
+    publisher.parent().map(Path::to_path_buf)
 }
 
 fn best_mmproj_candidate(model_path: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
@@ -619,9 +612,10 @@ fn best_mmproj_candidate(model_path: &Path, candidates: &[PathBuf]) -> Option<Pa
         .file_name()
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let min_score = if model_family == Some("tess") {
+    let is_rvn_qwen38 = model_name.starts_with("rvn-");
+    let cross_repository_min_score = if model_family == Some("tess") {
         2
-    } else if model_name.contains("qwen3.8") {
+    } else if crate::models::identity::is_qwen38(&model_name) {
         // The canonical uncensored sidecar shares qwen3, 27b, and
         // uncensored with its main model. Requiring all three prevents a
         // projector from an adjacent Qwen3.8 repository being borrowed.
@@ -632,11 +626,33 @@ fn best_mmproj_candidate(model_path: &Path, candidates: &[PathBuf]) -> Option<Pa
     let mut scored = candidates
         .iter()
         .filter_map(|candidate| {
-            let score = shared_token_score(model_path, &candidate);
+            // RVN's main artifacts omit the Qwen family name while its
+            // published projector is `mmproj-Qwen3.8-27B-Q8_0.gguf`. Pair it
+            // only when colocated so an unrelated repository is never used.
+            let candidate_name = candidate
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if is_rvn_qwen38
+                && candidate.parent() == model_path.parent()
+                && candidate_name.starts_with("mmproj-qwen3.8-27b-")
+            {
+                return Some((usize::MAX, candidate.clone()));
+            }
+            let score = shared_token_score(model_path, candidate);
+            // A named projector beside its model only needs a stable family
+            // and size match (for example Gemma 4 12B). Candidates found by
+            // the wider model-cache walk keep the stricter threshold so a
+            // neighbouring repository cannot donate the wrong projector.
+            let min_score = if candidate.parent() == model_path.parent() && model_family.is_some() {
+                2
+            } else {
+                cross_repository_min_score
+            };
             if score < min_score {
                 return None;
             }
-            let family_matches = model_family.map_or(true, |family| {
+            let family_matches = model_family.is_none_or(|family| {
                 candidate
                     .file_name()
                     .map(|name| name.to_string_lossy().to_lowercase().contains(family))
@@ -672,7 +688,16 @@ fn is_generic_mmproj_candidate(path: &Path) -> bool {
     // here because generic projectors are only selected when colocated with
     // one unambiguous main model.
     let format = suffix.strip_prefix("model-").unwrap_or(suffix);
-    matches!(format, "bf16" | "f16" | "f32") || format.starts_with('q') || format.starts_with("iq")
+    let is_q_quant = format
+        .strip_prefix('q')
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|digit| digit.is_ascii_digit());
+    let is_iq_quant = format
+        .strip_prefix("iq")
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|digit| digit.is_ascii_digit());
+
+    matches!(format, "bf16" | "f16" | "f32") || is_q_quant || is_iq_quant
 }
 
 fn colocated_generic_mmproj_is_unambiguous(model_path: &Path) -> bool {
@@ -1047,6 +1072,23 @@ mod tests {
         let mmproj = dir.join("Qwen3.8-27B-Uncensored-vision-f16.gguf");
         std::fs::write(&model, b"").expect("write Qwen3.8 uncensored model placeholder");
         std::fs::write(&mmproj, b"").expect("write Qwen3.8 uncensored projector placeholder");
+
+        assert_eq!(find_mmproj_for_model(&model), Some(mmproj));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_rvn_qwen3_8_colocated_projector() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-rvn-qwen38-mmproj-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create RVN model dir");
+        let model = dir.join("RVN-Q4_K_M-multilingual-mtp.gguf");
+        let mmproj = dir.join("mmproj-Qwen3.8-27B-Q8_0.gguf");
+        std::fs::write(&model, b"").expect("write RVN model placeholder");
+        std::fs::write(&mmproj, b"").expect("write RVN projector placeholder");
 
         assert_eq!(find_mmproj_for_model(&model), Some(mmproj));
 
@@ -1744,6 +1786,40 @@ mod tests {
     }
 
     #[test]
+    fn fresh_reasoning_emits_negative_preserve_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-no-reasoning-preserve-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let model = dir.join("Qwen3.8-27B-Q4_K_M.gguf");
+        std::fs::write(&model, b"").expect("write model placeholder");
+        let server = dir.join("llama-server.exe");
+        std::fs::write(&server, b"").expect("write server placeholder");
+
+        let mut process = LlamaProcess::new();
+        process.set_server_path(server);
+
+        let mut config = test_launch_config(model);
+        config.reasoning_preserve = false;
+
+        let preview = process
+            .build_args_preview(&config)
+            .expect("build fresh-reasoning preview");
+
+        assert!(
+            preview
+                .args
+                .contains(&"--no-reasoning-preserve".to_string()),
+            "expected --no-reasoning-preserve, got {:?}",
+            preview.args
+        );
+        assert!(!preview.reasoning_preserve);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dflash_emits_spec_type_with_draft_model() {
         let dir = std::env::temp_dir().join(format!(
             "inference-bridge-dflash-test-{}",
@@ -1968,13 +2044,10 @@ impl PendingShutdown {
         let shutdown_url = format!("http://127.0.0.1:{}/shutdown", self.port);
         let _ = client.post(&shutdown_url).send().await;
 
-        let exit = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        if exit.is_err() {
-            tracing::warn!("llama-server did not exit gracefully, killing");
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
-        } else {
+        if terminate_child_after_grace(&mut self.child, Duration::from_secs(2)).await {
             tracing::info!("llama-server exited gracefully");
+        } else {
+            tracing::warn!("llama-server did not exit gracefully and was force-killed");
         }
 
         if let Some(pid) = self.pid {
@@ -1989,7 +2062,76 @@ impl PendingShutdown {
             handle.abort();
         }
 
-        LlamaProcess::wait_for_port_release(self.port, Duration::from_millis(1500)).await;
+        if !LlamaProcess::wait_for_port_release(self.port, Duration::from_millis(1500)).await {
+            tracing::warn!(
+                port = self.port,
+                "llama-server port remained occupied after shutdown"
+            );
+        }
+    }
+}
+
+/// Return true for a graceful exit and false when the child exceeded the grace
+/// period and had to be killed. Always reaps the child before returning.
+async fn terminate_child_after_grace(child: &mut Child, grace: Duration) -> bool {
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(_) => true,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_regression_tests {
+    use super::{terminate_child_after_grace, LlamaProcess};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn delayed_port_release_is_observed_before_deadline() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test port");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(listener);
+        });
+        assert!(LlamaProcess::wait_for_port_release(port, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn occupied_port_reports_failure_instead_of_silent_success() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test port");
+        let port = listener.local_addr().expect("local addr").port();
+        assert!(!LlamaProcess::wait_for_port_release(port, Duration::from_millis(180)).await);
+        drop(listener);
+        assert!(LlamaProcess::wait_for_port_release(port, Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn slow_child_is_force_killed_and_reaped_without_a_ghost() {
+        #[cfg(windows)]
+        let mut child = {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+            command.creation_flags(0x08000000);
+            command.spawn().expect("spawn slow child")
+        };
+        #[cfg(not(windows))]
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn slow child");
+
+        assert!(!terminate_child_after_grace(&mut child, Duration::from_millis(100)).await);
+        assert!(child.try_wait().expect("child state").is_some());
     }
 }
 
@@ -2091,14 +2233,15 @@ fn extract_trailing_percent(s: &str) -> Option<f32> {
 }
 
 impl LlamaProcess {
-    async fn wait_for_port_release(port: u16, timeout: Duration) {
+    async fn wait_for_port_release(port: u16, timeout: Duration) -> bool {
         let started = std::time::Instant::now();
         while started.elapsed() < timeout {
             if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                return;
+                return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        false
     }
 
     pub fn validate_launch_config(config: &LaunchConfig) -> anyhow::Result<()> {
@@ -2283,9 +2426,15 @@ impl LlamaProcess {
             args.push("--reasoning".to_string());
             args.push(reasoning_mode.clone());
         }
-        if config.reasoning_preserve {
-            args.push("--reasoning-preserve".to_string());
-        }
+        // llama.cpp v0.4.1 enables reasoning preservation by default. Always
+        // emit the selected polarity so IB's "Fresh each turn" setting remains
+        // truthful on new runtimes while older compatible builds keep the same
+        // explicit behavior.
+        args.push(if config.reasoning_preserve {
+            "--reasoning-preserve".to_string()
+        } else {
+            "--no-reasoning-preserve".to_string()
+        });
         if let Some(template_name) = config
             .template_name
             .as_ref()
@@ -2554,6 +2703,9 @@ impl LlamaProcess {
             "cublas64_12.dll",
             "cublasLt64_12.dll",
             "cudart64_12.dll",
+            "cublas64_13.dll",
+            "cublasLt64_13.dll",
+            "cudart64_13.dll",
         ];
         cuda_indicators.iter().any(|dll| dir.join(dll).exists())
     }
@@ -3201,14 +3353,10 @@ impl LlamaProcess {
             }
 
             // Give graceful shutdown a short head start, then force-kill to keep swaps snappy.
-            let exit = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-
-            if exit.is_err() {
-                tracing::warn!("llama-server did not exit gracefully, killing");
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            } else {
+            if terminate_child_after_grace(&mut child, Duration::from_secs(2)).await {
                 tracing::info!("llama-server exited gracefully");
+            } else {
+                tracing::warn!("llama-server did not exit gracefully and was force-killed");
             }
 
             if let Some(pid) = self.current_pid {
@@ -3228,7 +3376,12 @@ impl LlamaProcess {
                 handle.abort();
             }
 
-            Self::wait_for_port_release(released_port, Duration::from_millis(1500)).await;
+            if !Self::wait_for_port_release(released_port, Duration::from_millis(1500)).await {
+                tracing::warn!(
+                    port = released_port,
+                    "llama-server port remained occupied after shutdown"
+                );
+            }
             self.current_port = 0;
             self.set_state(ProcessState::Idle);
         }

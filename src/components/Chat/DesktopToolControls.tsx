@@ -7,6 +7,9 @@ import {
   ChevronDown,
   FolderOpen,
   FolderPlus,
+  Globe2,
+  Plus,
+  Server,
   ShieldCheck,
   Trash2,
   Wrench,
@@ -15,12 +18,17 @@ import {
 import type {
   DesktopToolMode,
   DesktopToolSettings,
+  McpToolDescriptor,
   ToolApprovalRequest,
 } from "../../lib/types";
 import {
   getDesktopToolSettings,
+  getSessionDesktopToolSettings,
+  inspectMcpServerTools,
   respondDesktopToolApproval,
+  showInFolder,
   updateDesktopToolSettings,
+  updateSessionDesktopToolSettings,
 } from "../../lib/tauri";
 import {
   desktopToolActiveCount,
@@ -46,6 +54,7 @@ const CUSTOM_TOOLS: Array<{ key: keyof DesktopToolSettings; label: string; risk?
   { key: "inspect_json", label: "Inspect JSON/OpenAPI" },
   { key: "git_tools", label: "Git status and diff" },
   { key: "fetch_url", label: "Fetch public URLs", risk: true },
+  { key: "web_search", label: "Web search with citations", risk: true },
   { key: "write_file", label: "Write with preview", risk: true },
   { key: "terminal", label: "Terminal with approval", risk: true },
 ];
@@ -74,18 +83,31 @@ export function DesktopToolControls({
   const rootRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [settings, setSettings] = useState<DesktopToolSettings | null>(null);
+  const [globalSettings, setGlobalSettings] = useState<DesktopToolSettings | null>(null);
+  const [usesSessionSettings, setUsesSessionSettings] = useState(false);
   const [draft, setDraft] = useState<DesktopToolSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [approval, setApproval] = useState<ToolApprovalRequest | null>(null);
+  const [selectedHunks, setSelectedHunks] = useState<number[]>([]);
+  const [inspectingServer, setInspectingServer] = useState<number | null>(null);
+  const [discoveredTools, setDiscoveredTools] = useState<Record<number, McpToolDescriptor[]>>({});
 
   useEffect(() => {
     let active = true;
-    void getDesktopToolSettings().then(
-      (value) => {
+    void Promise.all([
+      getDesktopToolSettings(),
+      sessionId ? getSessionDesktopToolSettings(sessionId) : Promise.resolve(null),
+    ]).then(
+      ([globalValue, sessionValue]) => {
         if (!active) return;
-        const displayValue = desktopToolDisplaySettings(value);
+        const displayGlobal = desktopToolDisplaySettings(globalValue);
+        const displayValue = sessionValue
+          ? desktopToolDisplaySettings(sessionValue)
+          : displayGlobal;
+        setGlobalSettings(displayGlobal);
+        setUsesSessionSettings(!!sessionValue);
         setSettings(displayValue);
         setDraft(displayValue);
       },
@@ -94,7 +116,7 @@ export function DesktopToolControls({
     return () => {
       active = false;
     };
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -111,6 +133,7 @@ export function DesktopToolControls({
     void listen<ToolApprovalRequest>("tool-approval-requested", (event) => {
       if (!mounted || !sessionId || event.payload.session_id !== sessionId) return;
       setApproval(event.payload);
+      setSelectedHunks(event.payload.diff_hunks?.map((hunk) => hunk.index) ?? []);
     }).then((cleanup) => {
       if (mounted) unlisten = cleanup;
       else cleanup();
@@ -130,10 +153,42 @@ export function DesktopToolControls({
     setSaving(true);
     setError(null);
     try {
-      const saved = await updateDesktopToolSettings(next);
+      const saved = usesSessionSettings && sessionId
+        ? await updateSessionDesktopToolSettings(sessionId, next)
+        : await updateDesktopToolSettings(next);
+      if (!saved) throw new Error("The chat tool override was not saved");
       const displayValue = desktopToolDisplaySettings(saved);
+      if (!usesSessionSettings) setGlobalSettings(displayValue);
       setSettings(displayValue);
       setDraft(displayValue);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const choosePolicyScope = async (sessionOnly: boolean) => {
+    if (!sessionId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      if (sessionOnly) {
+        const source = draft ?? globalSettings;
+        if (!source) return;
+        const saved = await updateSessionDesktopToolSettings(sessionId, source);
+        if (!saved) throw new Error("The chat tool override was not created");
+        const displayValue = desktopToolDisplaySettings(saved);
+        setUsesSessionSettings(true);
+        setSettings(displayValue);
+        setDraft(displayValue);
+      } else {
+        await updateSessionDesktopToolSettings(sessionId, null);
+        const displayValue = globalSettings ?? desktopToolDisplaySettings(await getDesktopToolSettings());
+        setUsesSessionSettings(false);
+        setSettings(displayValue);
+        setDraft(displayValue);
+      }
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -153,14 +208,18 @@ export function DesktopToolControls({
     const pending = approval;
     setApproval(null);
     try {
-      await respondDesktopToolApproval(pending.request_id, approved);
+      await respondDesktopToolApproval(
+        pending.request_id,
+        approved,
+        approved && pending.diff_hunks ? selectedHunks : undefined,
+      );
     } catch (reason) {
       setError(String(reason));
     }
   };
 
   const chooseApprovedFolder = async (replaceIndex?: number) => {
-    if (!draft || draft.full_access_override || pickingFolder) return;
+    if (!draft || pickingFolder) return;
     setPickingFolder(true);
     setError(null);
     try {
@@ -182,11 +241,27 @@ export function DesktopToolControls({
       } else {
         roots[replaceIndex] = selected;
       }
-      setDraft({ ...draft, allowed_roots: roots });
+      const next = { ...draft, allowed_roots: roots };
+      setDraft(next);
+      await save(next);
     } catch (reason) {
       setError(`Folder picker failed: ${String(reason)}`);
     } finally {
       setPickingFolder(false);
+    }
+  };
+
+  const inspectServer = async (index: number) => {
+    if (!draft || inspectingServer != null) return;
+    setInspectingServer(index);
+    setError(null);
+    try {
+      const tools = await inspectMcpServerTools(draft.mcp_servers[index], draft.timeout_seconds);
+      setDiscoveredTools((current) => ({ ...current, [index]: tools }));
+    } catch (reason) {
+      setError(`MCP inspection failed: ${String(reason)}`);
+    } finally {
+      setInspectingServer(null);
     }
   };
 
@@ -210,6 +285,7 @@ export function DesktopToolControls({
         >
           <Wrench size={15} />
           <span className="hidden sm:inline">{settings ? settings.full_access_override ? "Full access" : modeLabel(settings.mode) : "Tools"}</span>
+          {usesSessionSettings && <span className="rounded bg-cyan-300/10 px-1 text-[9px] text-cyan-200">Chat</span>}
           {(settings?.mode !== "off" || settings?.full_access_override) && <span className="rounded bg-white/5 px-1 text-[9px]">{activeCount}</span>}
           <ChevronDown size={11} />
         </button>
@@ -255,6 +331,35 @@ export function DesktopToolControls({
                 </div>
               )}
 
+              <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-black/10 px-3 py-2.5">
+                <div>
+                  <div className="text-[11px] font-semibold text-[var(--text-0)]">Permission scope</div>
+                  <div className="mt-0.5 text-[10px] text-[var(--text-2)]">
+                    {usesSessionSettings
+                      ? "This chat has an independent tool policy."
+                      : "This chat follows the app-wide tool policy."}
+                  </div>
+                </div>
+                <div className="flex rounded-lg border border-white/10 bg-black/20 p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    disabled={saving || !sessionId}
+                    onClick={() => void choosePolicyScope(false)}
+                    className={`rounded-md px-2 py-1.5 ${!usesSessionSettings ? "bg-white text-black" : "text-[var(--text-2)] hover:bg-white/5"}`}
+                  >
+                    App default
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || !sessionId}
+                    onClick={() => void choosePolicyScope(true)}
+                    className={`rounded-md px-2 py-1.5 ${usesSessionSettings ? "bg-emerald-200 text-black" : "text-[var(--text-2)] hover:bg-white/5"}`}
+                  >
+                    This chat
+                  </button>
+                </div>
+              </div>
+
               <div className="grid gap-2 sm:grid-cols-2">
                 {MODE_OPTIONS.map((option) => (
                   <button
@@ -292,17 +397,21 @@ export function DesktopToolControls({
                 />
               </label>
 
-              <div className={`mt-4 rounded-xl border border-white/[0.07] bg-black/10 p-3 ${draft.full_access_override ? "opacity-55" : ""}`}>
+              <div className="mt-4 rounded-xl border border-white/[0.07] bg-black/10 p-3">
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-semibold text-[var(--text-0)]">Approved folders</div>
-                    <div className="mt-0.5 text-[10px] text-[var(--text-2)]">Filesystem, Git and terminal tools stay inside these roots.</div>
+                    <div className="mt-0.5 text-[10px] text-[var(--text-2)]">
+                      {draft.full_access_override
+                        ? "Your project folders remain editable and become the default working locations."
+                        : "Filesystem, Git and terminal tools stay inside these roots."}
+                    </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => void chooseApprovedFolder()}
-                    disabled={draft.full_access_override || pickingFolder}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 px-2 py-1 text-[10px] text-[var(--text-1)] hover:bg-white/5"
+                    disabled={pickingFolder || saving}
+                    className="flex items-center gap-1 rounded-lg border border-white/10 px-2 py-1 text-[10px] text-[var(--text-1)] hover:bg-white/5 disabled:opacity-40"
                   >
                     <FolderPlus size={12} /> {pickingFolder ? "Opening…" : "Browse"}
                   </button>
@@ -317,7 +426,6 @@ export function DesktopToolControls({
                     <div key={index} className="flex gap-2">
                       <input
                         value={path}
-                        disabled={draft.full_access_override}
                         onChange={(event) => {
                           const roots = [...draft.allowed_roots];
                           roots[index] = event.target.value;
@@ -328,17 +436,29 @@ export function DesktopToolControls({
                       />
                       <button
                         type="button"
-                        disabled={draft.full_access_override || pickingFolder}
+                        disabled={pickingFolder || saving}
                         onClick={() => void chooseApprovedFolder(index)}
                         className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 text-[var(--text-1)] hover:bg-white/5 disabled:opacity-40"
                         aria-label={`Browse to replace approved folder ${path || index + 1}`}
-                        title="Choose folder in Windows Explorer"
+                        title="Choose a replacement folder"
+                      >
+                        <FolderPlus size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!path.trim()}
+                        onClick={() => {
+                          setError(null);
+                          void showInFolder(path).catch((reason) => setError(`Could not open folder: ${String(reason)}`));
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 text-[var(--text-1)] hover:bg-white/5 disabled:opacity-40"
+                        aria-label={`Open approved folder ${path || index + 1} in Explorer`}
+                        title="Open folder in Windows Explorer"
                       >
                         <FolderOpen size={13} />
                       </button>
                       <button
                         type="button"
-                        disabled={draft.full_access_override}
                         onClick={() => setDraft({ ...draft, allowed_roots: draft.allowed_roots.filter((_, item) => item !== index) })}
                         className="flex h-8 w-8 items-center justify-center rounded-lg border border-red-400/15 text-red-300 hover:bg-red-400/5"
                         aria-label="Remove approved folder"
@@ -357,7 +477,6 @@ export function DesktopToolControls({
                   <input
                     type="checkbox"
                     checked={draft.allow_outside_roots}
-                    disabled={draft.full_access_override}
                     onChange={(event) => setDraft({ ...draft, allow_outside_roots: event.target.checked })}
                     className="mt-1 accent-amber-300"
                   />
@@ -383,6 +502,72 @@ export function DesktopToolControls({
                 </div>
               )}
 
+              <div className="mt-4 rounded-xl border border-white/[0.07] bg-black/10 p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-0)]"><Globe2 size={13} className="text-sky-300" />Web search</div>
+                    <div className="mt-0.5 text-[10px] leading-4 text-[var(--text-2)]">Brave results include source URLs for cited answers. Search queries require the normal network approval.</div>
+                  </div>
+                  <input type="checkbox" checked={draft.web_search} onChange={(event) => setDraft({ ...draft, web_search: event.target.checked })} className="mt-1 accent-emerald-300" />
+                </div>
+                {draft.web_search && (
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    <label className="text-[10px] text-[var(--text-2)]">Brave API key
+                      <input type="password" autoComplete="off" value={draft.web_search_api_key ?? ""} onChange={(event) => setDraft({ ...draft, web_search_api_key: event.target.value || null })} placeholder="Stored locally in IB config" className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
+                    </label>
+                    <label className="text-[10px] text-[var(--text-2)]">Allowed domains
+                      <input value={draft.web_search_allowed_domains.join(", ")} onChange={(event) => setDraft({ ...draft, web_search_allowed_domains: event.target.value.split(",").map((value) => value.trim()).filter(Boolean) })} placeholder="Optional: docs.rs, github.com" className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
+                    </label>
+                    <label className="text-[10px] text-[var(--text-2)] sm:col-span-2">Blocked domains
+                      <input value={draft.web_search_blocked_domains.join(", ")} onChange={(event) => setDraft({ ...draft, web_search_blocked_domains: event.target.value.split(",").map((value) => value.trim()).filter(Boolean) })} placeholder="Optional denylist" className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4 rounded-xl border border-white/[0.07] bg-black/10 p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-0)]"><Server size={13} className="text-violet-300" />MCP servers</div>
+                    <div className="mt-0.5 text-[10px] leading-4 text-[var(--text-2)]">Local stdio servers start only for Inspect or an approved call. Discovered tools are denied until you grant them.</div>
+                  </div>
+                  <input type="checkbox" checked={draft.mcp_enabled} onChange={(event) => setDraft({ ...draft, mcp_enabled: event.target.checked })} className="mt-1 accent-emerald-300" />
+                </div>
+                {draft.mcp_enabled && (
+                  <div className="mt-3 space-y-3">
+                    {draft.mcp_servers.map((server, index) => {
+                      const discovered = discoveredTools[index] ?? [];
+                      return (
+                        <div key={`${server.name}-${index}`} className="rounded-lg border border-white/[0.07] bg-black/10 p-2.5">
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <input value={server.name} onChange={(event) => { const servers = [...draft.mcp_servers]; servers[index] = { ...server, name: event.target.value }; setDraft({ ...draft, mcp_servers: servers }); }} placeholder="Server name" className="ib-field h-8 px-2 text-[11px]" />
+                            <input value={server.command} onChange={(event) => { const servers = [...draft.mcp_servers]; servers[index] = { ...server, command: event.target.value }; setDraft({ ...draft, mcp_servers: servers }); }} placeholder="Absolute executable or command" className="ib-field h-8 px-2 text-[11px]" />
+                            <input value={server.args.join(" ")} onChange={(event) => { const servers = [...draft.mcp_servers]; servers[index] = { ...server, args: event.target.value.split(/\s+/).filter(Boolean) }; setDraft({ ...draft, mcp_servers: servers }); }} placeholder="Arguments (space separated)" className="ib-field h-8 px-2 text-[11px] sm:col-span-2" />
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-[var(--text-2)]">
+                            <label className="flex items-center gap-1.5"><input type="checkbox" checked={server.enabled} onChange={(event) => { const servers = [...draft.mcp_servers]; servers[index] = { ...server, enabled: event.target.checked }; setDraft({ ...draft, mcp_servers: servers }); }} className="accent-emerald-300" />Enabled</label>
+                            <label className="flex items-center gap-1.5"><input type="checkbox" checked={server.require_approval} onChange={(event) => { const servers = [...draft.mcp_servers]; servers[index] = { ...server, require_approval: event.target.checked }; setDraft({ ...draft, mcp_servers: servers }); }} className="accent-amber-300" />Approve every call</label>
+                            <button type="button" disabled={inspectingServer != null || !server.command.trim()} onClick={() => void inspectServer(index)} className="rounded border border-white/10 px-2 py-1 text-[10px] hover:bg-white/5 disabled:opacity-40">{inspectingServer === index ? "Inspecting…" : "Inspect tools"}</button>
+                            <button type="button" onClick={() => { setDraft({ ...draft, mcp_servers: draft.mcp_servers.filter((_, item) => item !== index) }); setDiscoveredTools((current) => { const next = { ...current }; delete next[index]; return next; }); }} className="ml-auto text-red-300"><Trash2 size={12} /></button>
+                          </div>
+                          {discovered.length > 0 && (
+                            <div className="mt-2 grid gap-1 sm:grid-cols-2">
+                              {discovered.map((tool) => (
+                                <label key={tool.name} title={tool.description ?? undefined} className="flex items-center justify-between gap-2 rounded border border-white/[0.06] px-2 py-1.5 text-[10px] text-[var(--text-1)]">
+                                  <span className="truncate font-mono">{tool.name}</span>
+                                  <input type="checkbox" checked={server.allowed_tools.includes(tool.name)} onChange={(event) => { const allowed = event.target.checked ? [...server.allowed_tools, tool.name] : server.allowed_tools.filter((name) => name !== tool.name); const servers = [...draft.mcp_servers]; servers[index] = { ...server, allowed_tools: allowed }; setDraft({ ...draft, mcp_servers: servers }); }} className="accent-emerald-300" />
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    <button type="button" onClick={() => setDraft({ ...draft, mcp_servers: [...draft.mcp_servers, { name: `server-${draft.mcp_servers.length + 1}`, command: "", args: [], enabled: true, allowed_tools: [], require_approval: true }] })} className="flex items-center gap-1 rounded-lg border border-white/10 px-2 py-1.5 text-[10px] text-[var(--text-1)] hover:bg-white/5"><Plus size={11} />Add MCP server</button>
+                  </div>
+                )}
+              </div>
+
               <div className="mt-4 grid gap-2 sm:grid-cols-3">
                 <label className="text-[10px] text-[var(--text-2)]">Maximum calls
                   <input type="number" min={1} max={16} value={draft.max_tool_calls} onChange={(event) => setDraft({ ...draft, max_tool_calls: Number(event.target.value) })} className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
@@ -393,10 +578,6 @@ export function DesktopToolControls({
                 <label className="text-[10px] text-[var(--text-2)]">File limit (MB)
                   <input type="number" min={0.01} max={8} step={0.25} value={(draft.max_file_bytes / 1048576).toFixed(2)} onChange={(event) => setDraft({ ...draft, max_file_bytes: Math.max(4096, Math.round(Number(event.target.value) * 1048576)) })} className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
                 </label>
-              </div>
-
-              <div className="mt-4 rounded-lg border border-white/[0.07] px-3 py-2 text-[10px] leading-4 text-[var(--text-2)]">
-                MCP server connections are reserved in this policy and will use the same folder, approval, audit, and timeout rules. No MCP server is started merely by enabling chat tools.
               </div>
 
               {error && <div className="mt-3 rounded-lg border border-red-400/20 bg-red-400/[0.06] px-3 py-2 text-[11px] text-red-200">{error}</div>}
@@ -411,7 +592,7 @@ export function DesktopToolControls({
                   onClick={() => void save(draft)}
                   className="rounded-lg bg-white px-3 py-1.5 text-[11px] font-semibold text-black disabled:opacity-40"
                 >
-                  {saving ? "Saving…" : "Save tool settings"}
+                  {saving ? "Saving…" : usesSessionSettings ? "Save chat policy" : "Save app policy"}
                 </button>
               </footer>
             </div>
@@ -430,13 +611,49 @@ export function DesktopToolControls({
               </div>
             </header>
             <div className="max-h-[60vh] overflow-y-auto p-4">
-              {approval.preview && <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-white/[0.07] bg-black/20 p-3 text-[11px] leading-5 text-[var(--text-1)]">{approval.preview}</pre>}
+              {approval.diff_hunks && approval.diff_hunks.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[10px] text-[var(--text-2)]">
+                    <span>Select only the hunks IB should apply. The file is rechecked before an atomic save.</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedHunks(
+                        selectedHunks.length === approval.diff_hunks!.length
+                          ? []
+                          : approval.diff_hunks!.map((hunk) => hunk.index),
+                      )}
+                      className="rounded border border-white/10 px-2 py-1 hover:bg-white/5"
+                    >
+                      {selectedHunks.length === approval.diff_hunks.length ? "Clear all" : "Select all"}
+                    </button>
+                  </div>
+                  {approval.diff_hunks.map((hunk) => (
+                    <label key={hunk.index} className="block overflow-hidden rounded-xl border border-white/[0.08] bg-black/20">
+                      <span className="flex items-center gap-2 border-b border-white/[0.07] px-3 py-2 font-mono text-[10px] text-cyan-200">
+                        <input
+                          type="checkbox"
+                          checked={selectedHunks.includes(hunk.index)}
+                          onChange={(event) => setSelectedHunks((current) => event.target.checked
+                            ? [...current, hunk.index].sort((a, b) => a - b)
+                            : current.filter((index) => index !== hunk.index))}
+                          className="accent-cyan-300"
+                        />
+                        {hunk.header}
+                      </span>
+                      <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words p-3 text-[11px] leading-5 text-[var(--text-1)]">{hunk.lines.join("")}</pre>
+                    </label>
+                  ))}
+                  {approval.base_sha256 && (
+                    <div className="truncate font-mono text-[9px] text-[var(--text-3)]">Base SHA-256 {approval.base_sha256}</div>
+                  )}
+                </div>
+              ) : approval.preview ? <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-white/[0.07] bg-black/20 p-3 text-[11px] leading-5 text-[var(--text-1)]">{approval.preview}</pre> : null}
               {!approval.preview && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-white/[0.07] bg-black/20 p-3 text-[11px] leading-5 text-[var(--text-1)]">{JSON.stringify(approval.arguments, null, 2)}</pre>}
               <p className="mt-3 text-[10px] text-amber-100/70">Approval applies to this call only.</p>
             </div>
             <footer className="flex justify-end gap-2 border-t border-white/[0.07] px-4 py-3">
               <button type="button" onClick={() => void answerApproval(false)} className="rounded-lg border border-white/10 px-4 py-2 text-xs text-[var(--text-1)] hover:bg-white/5">Deny</button>
-              <button type="button" onClick={() => void answerApproval(true)} className="rounded-lg bg-amber-200 px-4 py-2 text-xs font-semibold text-black hover:bg-amber-100">Approve once</button>
+              <button type="button" disabled={!!approval.diff_hunks?.length && selectedHunks.length === 0} onClick={() => void answerApproval(true)} className="rounded-lg bg-amber-200 px-4 py-2 text-xs font-semibold text-black hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-40">{approval.diff_hunks?.length ? `Apply ${selectedHunks.length} hunk${selectedHunks.length === 1 ? "" : "s"}` : "Approve once"}</button>
             </footer>
           </section>
         </div>

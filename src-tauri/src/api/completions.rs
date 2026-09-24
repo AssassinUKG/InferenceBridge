@@ -64,6 +64,15 @@ fn apply_compaction_headers(response: &mut Response, compaction: Option<&Compact
     headers.insert("x-inference-bridge-compaction", compaction.summary_header());
 }
 
+fn apply_request_trace_headers(response: &mut Response, request_id: &str, correlation_id: &str) {
+    if let Ok(value) = HeaderValue::from_str(request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(correlation_id) {
+        response.headers_mut().insert("x-correlation-id", value);
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: Option<String>,
@@ -1000,17 +1009,18 @@ pub(crate) async fn complete_with_live_capture(
     cancel: tokio_util::sync::CancellationToken,
     buffer_tool_content: bool,
 ) -> anyhow::Result<CompletionResponse> {
+    // Own cleanup before the first upstream await, including a dropped handler
+    // while llama-server is still preparing response headers.
+    let guard = GenerationDropGuard::new(state.clone(), request_id.to_string(), cancel.clone());
     let mut streamed_request = request.clone();
     streamed_request.stream = true;
 
     let response = client.complete_stream(&streamed_request).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let stream_cancel = cancel.clone();
     tokio::spawn(async move {
         let _ = streaming::consume_sse_stream(response, tx, cancel).await;
     });
 
-    let guard = GenerationDropGuard::new(state.clone(), request_id.to_string(), stream_cancel);
     let mut first_token_at: Option<std::time::Instant> = None;
     let mut observed_tokens: u32 = 0;
 
@@ -1106,6 +1116,7 @@ pub(crate) async fn complete_native_chat_with_live_capture(
     cancel: tokio_util::sync::CancellationToken,
     buffer_tool_content: bool,
 ) -> anyhow::Result<CompletionResponse> {
+    let guard = GenerationDropGuard::new(state.clone(), request_id.to_string(), cancel.clone());
     let mut streamed_body = body.clone();
     if let Some(object) = streamed_body.as_object_mut() {
         object.insert("stream".to_string(), serde_json::Value::Bool(true));
@@ -1122,12 +1133,10 @@ pub(crate) async fn complete_native_chat_with_live_capture(
         anyhow::bail!("llama-server returned {status}: {response_body}");
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let stream_cancel = cancel.clone();
     tokio::spawn(async move {
         let _ = streaming::consume_chat_sse_stream(response, tx, cancel).await;
     });
 
-    let guard = GenerationDropGuard::new(state.clone(), request_id.to_string(), stream_cancel);
     let mut first_token_at: Option<std::time::Instant> = None;
     let mut observed_tokens: u32 = 0;
 
@@ -3301,7 +3310,6 @@ async fn finalize_native_proxy_generation(
     original_request_body: serde_json::Value,
     replay_completion_request: &CompletionRequest,
 ) {
-    guard.mark_completed();
     finish_api_generation_for_request(
         state,
         request_id,
@@ -3312,6 +3320,7 @@ async fn finalize_native_proxy_generation(
         },
     )
     .await;
+    guard.mark_completed();
 
     let mut trace = record_native_multimodal_trace(
         state,
@@ -3364,7 +3373,13 @@ async fn proxy_native_multimodal_chat_completion(
     llama_port: u16,
     context_limit: Option<u32>,
 ) -> Result<Response, ApiErrorResponse> {
+    // Construct outside the lazy body stream: cancellation while awaiting
+    // headers, or dropping an unpolled response body, must release this request.
+    let guard = GenerationDropGuard::new(state.clone(), request_id.clone(), cancel.clone());
     let replay_completion_request = native_replay_request(&body);
+    let correlation_id = client_request_id
+        .clone()
+        .unwrap_or_else(|| request_id.clone());
     let streaming = body
         .get("stream")
         .and_then(serde_json::Value::as_bool)
@@ -3395,21 +3410,33 @@ async fn proxy_native_multimodal_chat_completion(
         }
     }
 
-    let upstream = match tokio::time::timeout(
+    let upstream_wait = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         client.chat_completion_response(&body),
-    )
-    .await
-    {
+    );
+    let upstream_result = tokio::select! {
+        _ = cancel.cancelled() => {
+            finish_api_generation_for_request(&state, &request_id, "cancelled").await;
+            guard.mark_completed();
+            return Err(ApiErrorResponse::service_unavailable(
+                "Inference was cancelled before llama-server returned response headers.",
+            ));
+        }
+        result = upstream_wait => result,
+    };
+
+    let upstream = match upstream_result {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             finish_api_generation_for_request(&state, &request_id, "error").await;
+            guard.mark_completed();
             return Err(ApiErrorResponse::inference_failed(&format!(
                 "Native chat completion failed: {error}"
             )));
         }
         Err(_) => {
             finish_api_generation_for_request(&state, &request_id, "error").await;
+            guard.mark_completed();
             return Err(ApiErrorResponse::inference_failed(
                 "Native chat completion timed out before llama-server returned response headers.",
             ));
@@ -3432,11 +3459,7 @@ async fn proxy_native_multimodal_chat_completion(
     let stream = async_stream::stream! {
         const TRACE_CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
         let _permit = permit;
-        let guard = GenerationDropGuard::new(
-            state_for_stream.clone(),
-            request_id_for_stream.clone(),
-            cancel_for_stream.clone(),
-        );
+        let guard = guard;
         let mut captured = Vec::new();
         let mut live_sse_buffer = String::new();
         let mut live_trace = NativeMultimodalTrace::default();
@@ -3448,12 +3471,12 @@ async fn proxy_native_multimodal_chat_completion(
         loop {
             let next = tokio::select! {
                 _ = cancel_for_stream.cancelled() => {
-                    guard.mark_completed();
                     finish_api_generation_for_request(
                         &state_for_stream,
                         &request_id_for_stream,
                         "cancelled",
                     ).await;
+                    guard.mark_completed();
                     return;
                 }
                 next = upstream_stream.next() => next,
@@ -3465,12 +3488,6 @@ async fn proxy_native_multimodal_chat_completion(
                         let remaining = TRACE_CAPTURE_LIMIT - captured.len();
                         captured.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
                     }
-                    append_live_stream_delta_for_request(
-                        &state_for_stream,
-                        &request_id_for_stream,
-                        "raw",
-                        &String::from_utf8_lossy(&bytes),
-                    ).await;
                     if streaming {
                         live_sse_buffer.push_str(&String::from_utf8_lossy(&bytes));
                         let (content_delta, reasoning_delta, tool_call_delta, saw_done) =
@@ -3506,6 +3523,12 @@ async fn proxy_native_multimodal_chat_completion(
                             ).await;
                         }
                         if !observed_delta.is_empty() {
+                            append_live_stream_delta_for_request(
+                                &state_for_stream,
+                                &request_id_for_stream,
+                                "raw",
+                                &observed_delta,
+                            ).await;
                             first_token_at.get_or_insert_with(std::time::Instant::now);
                             observed_tokens = observed_tokens.saturating_add(
                                 crate::normalize::think_strip::estimate_token_count(&observed_delta),
@@ -3541,6 +3564,13 @@ async fn proxy_native_multimodal_chat_completion(
                             ).await;
                             terminal_recorded = true;
                         }
+                    } else {
+                        append_live_stream_delta_for_request(
+                            &state_for_stream,
+                            &request_id_for_stream,
+                            "raw",
+                            &String::from_utf8_lossy(&bytes),
+                        ).await;
                     }
                     if streaming && !client_requested_stream_usage {
                         forward_buffer.push_str(&String::from_utf8_lossy(&bytes));
@@ -3574,12 +3604,12 @@ async fn proxy_native_multimodal_chat_completion(
                         "error",
                         &error.to_string(),
                     ).await;
-                    guard.mark_completed();
                     finish_api_generation_for_request(
                         &state_for_stream,
                         &request_id_for_stream,
                         "error",
                     ).await;
+                    guard.mark_completed();
                     yield Err::<Bytes, std::io::Error>(std::io::Error::new(
                         std::io::ErrorKind::Other,
                         error.to_string(),
@@ -3622,9 +3652,11 @@ async fn proxy_native_multimodal_chat_completion(
     if let Some(content_type) = content_type {
         response = response.header(header::CONTENT_TYPE, content_type);
     }
-    response
+    let mut response = response
         .body(Body::from_stream(stream))
-        .map_err(|error| ApiErrorResponse::service_unavailable(error.to_string()))
+        .map_err(|error| ApiErrorResponse::service_unavailable(error.to_string()))?;
+    apply_request_trace_headers(&mut response, &request_id, &correlation_id);
+    Ok(response)
 }
 
 pub async fn chat_completions(
@@ -3943,7 +3975,7 @@ pub async fn chat_completions(
     let canonical = crate::replay::build_canonical_response(
         &profile,
         &request_id,
-        client_request_id,
+        client_request_id.clone(),
         "chat-completions-api",
         &model_name,
         &response.content,
@@ -3987,6 +4019,11 @@ pub async fn chat_completions(
         ),
     })
     .into_response();
+    apply_request_trace_headers(
+        &mut response,
+        &request_id,
+        client_request_id.as_deref().unwrap_or(&request_id),
+    );
     apply_compaction_headers(&mut response, compaction.as_ref());
     Ok(response)
 }
@@ -4011,23 +4048,28 @@ async fn stream_chat_completion(
     compaction: Option<CompactionInfo>,
     tool_argument_repair_enabled: bool,
 ) -> Result<Response, ApiErrorResponse> {
+    let guard = GenerationDropGuard::new(state.clone(), request_id.clone(), cancel.clone());
     let response = match client.complete_stream(&request).await {
         Ok(response) => response,
         Err(e) => {
             let diagnostics = completion_failure_diagnostics(&state, &model_name, &e).await;
             finish_api_generation_for_request(&state, &request_id, "error").await;
+            guard.mark_completed();
             tracing::error!(error = %e, diagnostics = %diagnostics, "Stream completion failed");
             return Err(ApiErrorResponse::inference_failed(&diagnostics));
         }
     };
 
-    let stream_cancel = cancel.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         let _ = streaming::consume_sse_stream(response, tx, cancel).await;
     });
 
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let response_request_id = request_id.clone();
+    let correlation_id = client_request_id
+        .clone()
+        .unwrap_or_else(|| request_id.clone());
     let created = now_unix_secs();
     let state_for_stream = state.clone();
     let buffer_tool_content = requested_tools
@@ -4037,11 +4079,7 @@ async fn stream_chat_completion(
 
     let stream = async_stream::stream! {
         let _permit = permit;
-        let guard = GenerationDropGuard::new(
-            state_for_stream.clone(),
-            request_id.clone(),
-            stream_cancel,
-        );
+        let guard = guard;
         let mut raw_full_text = String::new();
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut visible_tokens: u32 = 0;
@@ -4347,6 +4385,7 @@ async fn stream_chat_completion(
     let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response();
+    apply_request_trace_headers(&mut response, &response_request_id, &correlation_id);
     apply_compaction_headers(&mut response, compaction.as_ref());
     Ok(response)
 }
@@ -4628,11 +4667,15 @@ pub async fn text_completions(
 }
 
 #[cfg(test)]
+#[path = "completion_cancellation_tests.rs"]
+mod cancellation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        api_overrides_match_preview, api_tool_call_value, build_native_chat_body,
-        build_native_replay_canonical, build_tool_argument_repair_request, compact_messages_to_fit,
-        compact_native_messages_to_fit, complete_with_live_capture,
+        api_overrides_match_preview, api_tool_call_value, apply_request_trace_headers,
+        build_native_chat_body, build_native_replay_canonical, build_tool_argument_repair_request,
+        compact_messages_to_fit, compact_native_messages_to_fit, complete_with_live_capture,
         context_request_matches_preview, context_size_for_reload, drain_native_sse_trace,
         extract_runtime_load_overrides, loaded_model_matches_request, native_fixed_prompt_tokens,
         native_message_text, normalize_api_messages, parse_native_multimodal_trace,
@@ -4648,6 +4691,14 @@ mod tests {
     use crate::templates::engine::ChatMessage;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    #[test]
+    fn response_headers_expose_internal_and_client_correlation_ids() {
+        let mut response = axum::response::Response::new(axum::body::Body::empty());
+        apply_request_trace_headers(&mut response, "internal-123", "client-456");
+        assert_eq!(response.headers()["x-request-id"], "internal-123");
+        assert_eq!(response.headers()["x-correlation-id"], "client-456");
+    }
 
     #[tokio::test]
     async fn non_stream_completion_is_captured_before_buffered_response_finishes() {
@@ -4849,12 +4900,19 @@ mod tests {
             &launch,
         );
 
-        assert_eq!(body["temperature"], 0.2);
-        assert_eq!(body["top_p"], 0.7);
+        let assert_float = |field: &str, expected: f64| {
+            assert!(
+                (body[field].as_f64().unwrap() - expected).abs() < 1e-6,
+                "{field} should be {expected}, got {}",
+                body[field]
+            );
+        };
+        assert_float("temperature", 0.2);
+        assert_float("top_p", 0.7);
         assert_eq!(body["top_k"], 33);
-        assert_eq!(body["min_p"], 0.02);
-        assert_eq!(body["presence_penalty"], 1.5);
-        assert_eq!(body["repeat_penalty"], 1.1);
+        assert_float("min_p", 0.02);
+        assert_float("presence_penalty", 1.5);
+        assert_float("repeat_penalty", 1.1);
         assert_eq!(body["max_tokens"], 100);
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "call_1");
@@ -4907,7 +4965,7 @@ mod tests {
             refusal: None,
         };
         let messages = vec![
-            message("user", "x".repeat(420)),
+            message("user", "x".repeat(2_100)),
             message(
                 "assistant",
                 "old reply that must not be orphaned".to_string(),
@@ -4916,7 +4974,7 @@ mod tests {
         ];
 
         let (compacted, info) =
-            match compact_native_messages_to_fit(&messages, Some(100), Some(0), 0) {
+            match compact_native_messages_to_fit(&messages, Some(512), Some(0), 0) {
                 Ok(result) => result,
                 Err(_) => panic!("compaction should fit the newest turn"),
             };
@@ -5123,7 +5181,22 @@ mod tests {
         buffer.push_str("NE]\n\n");
         let (_, _, _, saw_done) = drain_native_sse_trace(&mut buffer, &mut trace);
         assert!(saw_done);
-        assert_eq!(buffer, "\n");
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn native_sse_keepalive_is_not_treated_as_model_output() {
+        let mut trace = NativeMultimodalTrace::default();
+        let mut buffer = ":\n\n".to_string();
+        let (content, reasoning, tool_calls, saw_done) =
+            drain_native_sse_trace(&mut buffer, &mut trace);
+
+        assert!(content.is_empty());
+        assert!(reasoning.is_empty());
+        assert!(tool_calls.is_none());
+        assert!(!saw_done);
+        assert!(trace.content.is_empty());
+        assert!(trace.reasoning.is_empty());
     }
 
     #[test]

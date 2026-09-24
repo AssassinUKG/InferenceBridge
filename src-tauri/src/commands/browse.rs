@@ -795,6 +795,7 @@ pub struct HubAccessStatus {
     pub reachable: bool,
     pub user: Option<String>,
     pub error: Option<String>,
+    pub destination_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1584,26 +1585,42 @@ async fn emit_download_progress(
 pub async fn show_in_folder(path: String) -> Result<(), String> {
     let p = std::path::Path::new(&path);
 
+    if !p.exists() {
+        return Err(format!("Path does not exist: {}", p.display()));
+    }
+
     #[cfg(target_os = "windows")]
     {
-        // /select highlights the specific file inside Explorer
-        std::process::Command::new("explorer")
-            .arg("/select,")
-            .arg(p)
+        let mut command = std::process::Command::new("explorer");
+        if p.is_dir() {
+            command.arg(p);
+        } else {
+            // /select highlights the specific file inside Explorer.
+            command.arg("/select,").arg(p);
+        }
+        command
             .spawn()
             .map_err(|e| format!("Failed to open Explorer: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(p)
+        let mut command = std::process::Command::new("open");
+        if p.is_dir() {
+            command.arg(p);
+        } else {
+            command.arg("-R").arg(p);
+        }
+        command
             .spawn()
             .map_err(|e| format!("Failed to open Finder: {e}"))?;
     }
     #[cfg(target_os = "linux")]
     {
-        let dir = p.parent().unwrap_or(p);
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
         std::process::Command::new("xdg-open")
             .arg(dir)
             .spawn()
@@ -1813,9 +1830,16 @@ fn retain_download_after_clear(progress: &DownloadProgress) -> bool {
 pub async fn get_hub_access_status(
     state: tauri::State<'_, SharedState>,
 ) -> Result<HubAccessStatus, String> {
-    let hf_api_key = {
+    let (hf_api_key, destination_dir) = {
         let s = state.read().await;
-        s.config.hub.hf_api_key.clone()
+        (
+            s.config.hub.hf_api_key.clone(),
+            s.config
+                .models
+                .scan_dirs
+                .first()
+                .map(|path| path.display().to_string()),
+        )
     };
     let Some(key) = hf_api_key
         .as_deref()
@@ -1828,6 +1852,7 @@ pub async fn get_hub_access_status(
             reachable: true,
             user: None,
             error: None,
+            destination_dir,
         });
     };
 
@@ -1848,6 +1873,7 @@ pub async fn get_hub_access_status(
             reachable: false,
             user: None,
             error: Some(format!("Hugging Face returned HTTP {}", resp.status())),
+            destination_dir,
         });
     }
     let value: serde_json::Value = resp
@@ -1864,6 +1890,7 @@ pub async fn get_hub_access_status(
         reachable: true,
         user,
         error: None,
+        destination_dir,
     })
 }
 

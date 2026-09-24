@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowUp,
+  BookMarked,
   Box,
   ChevronDown,
   Image as ImageIcon,
@@ -10,6 +11,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
@@ -22,6 +24,7 @@ import type {
   MessageInfo,
   ModelInfo,
   ProcessStatusInfo,
+  SavedPromptInfo,
 } from "../../lib/types";
 import {
   cancelImageJob,
@@ -29,6 +32,10 @@ import {
   generateImage,
   getImageGenerationStatus,
   getImageJobs,
+  deleteSavedPrompt,
+  listSavedPrompts,
+  savePrompt,
+  setSessionSystemPrompt,
   type SamplingParams,
 } from "../../lib/tauri";
 import { readSamplingSettings, recommendedLoadPresets } from "../../lib/modelLoadProfiles";
@@ -70,6 +77,18 @@ interface Props {
     showThinking?: boolean | null
   ) => void;
   onStop: () => void;
+  onRetryMessage: (
+    messageId: number,
+    sampling?: SamplingParams,
+    showThinking?: boolean | null,
+  ) => void;
+  onEditAndResend: (
+    messageId: number,
+    content: string,
+    sampling?: SamplingParams,
+    showThinking?: boolean | null,
+  ) => void;
+  onDeleteMessage: (messageId: number) => void;
   canCreateSession: boolean;
   creatingSession: boolean;
   onCreateSession: () => void;
@@ -103,6 +122,9 @@ export function ChatPanel({
   loadedModelVisionStatusText = null,
   onSend,
   onStop,
+  onRetryMessage,
+  onEditAndResend,
+  onDeleteMessage,
   canCreateSession,
   creatingSession,
   onCreateSession,
@@ -128,6 +150,7 @@ export function ChatPanel({
   const [imageCapability, setImageCapability] = useState<ImageGenerationCapabilityStatus | null>(null);
   const [imageControlsOpen, setImageControlsOpen] = useState(false);
   const [imageSubmitting, setImageSubmitting] = useState(false);
+  const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
   const [imageProgressReceivedAt, setImageProgressReceivedAt] = useState(Date.now());
   const [, setImageClock] = useState(Date.now());
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -654,7 +677,28 @@ export function ChatPanel({
         ) : (
           <div className="mx-auto w-full max-w-[var(--content-max)] px-4 pb-8 pt-5 sm:px-8">
             {messages.map((message) => (
-              <MessageBubble key={message.id} message={message} onOpenHtml={openCanvas} />
+              <MessageBubble
+                key={message.id}
+                message={message}
+                onOpenHtml={openCanvas}
+                actionsDisabled={isStreaming}
+                onRetry={() => onRetryMessage(
+                  message.id,
+                  hasCustomSampling ? sampling : undefined,
+                  showThinking,
+                )}
+                onEditAndResend={(content) => onEditAndResend(
+                  message.id,
+                  content,
+                  hasCustomSampling ? sampling : undefined,
+                  showThinking,
+                )}
+                onDelete={() => {
+                  if (window.confirm("Delete this message? This cannot be undone.")) {
+                    onDeleteMessage(message.id);
+                  }
+                }}
+              />
             ))}
             {imageProgress && (
               <ImageGenerationProgressCard
@@ -885,6 +929,25 @@ export function ChatPanel({
                     busy={isStreaming}
                   />
 
+                  <div className="relative">
+                    <IconButton
+                      label="System prompt library"
+                      size="md"
+                      selected={promptLibraryOpen || messages.some((message) => message.role === "system")}
+                      onClick={() => setPromptLibraryOpen((value) => !value)}
+                      disabled={!sessionId || isStreaming}
+                    >
+                      <BookMarked size={17} />
+                    </IconButton>
+                    {promptLibraryOpen && sessionId && (
+                      <SystemPromptLibrary
+                        sessionId={sessionId}
+                        activePrompt={messages.find((message) => message.role === "system")?.content ?? ""}
+                        onClose={() => setPromptLibraryOpen(false)}
+                      />
+                    )}
+                  </div>
+
                   {(activePreset || hasCustomSampling || showThinking) && (
                     <span className="ml-1 hidden max-w-[240px] truncate text-[11px] text-[var(--text-2)] sm:inline">
                       {activePresetConfig?.label ?? "Custom"}
@@ -939,6 +1002,86 @@ export function ChatPanel({
           onClose={() => setCanvasOpen(false)}
         />
       )}
+    </div>
+  );
+}
+
+function SystemPromptLibrary({
+  sessionId,
+  activePrompt,
+  onClose,
+}: {
+  sessionId: string;
+  activePrompt: string;
+  onClose: () => void;
+}) {
+  const [prompts, setPrompts] = useState<SavedPromptInfo[]>([]);
+  const [name, setName] = useState("");
+  const [content, setContent] = useState(activePrompt);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setPrompts(await listSavedPrompts());
+      setError(null);
+    } catch (loadError) {
+      setError(String(loadError));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const apply = async (prompt: string) => {
+    setBusy(true);
+    try {
+      await setSessionSystemPrompt(sessionId, prompt.trim() || null);
+      setError(null);
+      onClose();
+    } catch (applyError) {
+      setError(String(applyError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="absolute bottom-11 left-0 z-40 w-[min(520px,calc(100vw-3rem))] rounded-2xl border border-[var(--border)] bg-[var(--surface-1)] p-3 shadow-2xl">
+      <div className="mb-2 flex items-center justify-between">
+        <div>
+          <div className="text-sm font-semibold text-[var(--text-0)]">System prompts</div>
+          <div className="text-[11px] text-[var(--text-2)]">Save once, reuse in any conversation.</div>
+        </div>
+        <IconButton label="Close prompt library" size="sm" onClick={onClose}><X size={14} /></IconButton>
+      </div>
+      <div className="max-h-36 space-y-1 overflow-y-auto">
+        {prompts.map((prompt) => (
+          <div key={prompt.id} className="flex items-center gap-2 rounded-lg border border-white/7 px-2 py-1.5">
+            <button
+              type="button"
+              className="min-w-0 flex-1 text-left"
+              disabled={busy}
+              onClick={() => { setName(prompt.name); setContent(prompt.content); }}
+            >
+              <div className="truncate text-xs font-medium text-[var(--text-0)]">{prompt.name}</div>
+              <div className="truncate text-[10px] text-[var(--text-3)]">{prompt.content}</div>
+            </button>
+            <button type="button" className="rounded p-1 text-[var(--text-3)] hover:text-rose-300" title="Delete saved prompt" onClick={() => { void deleteSavedPrompt(prompt.id).then(refresh); }}>
+              <Trash2 size={13} />
+            </button>
+          </div>
+        ))}
+      </div>
+      <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Prompt name" className="ib-field mt-2 w-full" />
+      <textarea value={content} onChange={(event) => setContent(event.target.value)} placeholder="You are a helpful coding assistant…" rows={5} className="ib-field mt-2 w-full resize-y text-xs" />
+      {error && <div className="mt-2 text-[11px] text-rose-300">{error}</div>}
+      <div className="mt-2 flex flex-wrap justify-end gap-2">
+        <Button size="sm" onClick={() => { void apply(""); }} disabled={busy || !activePrompt}>Clear active</Button>
+        <Button size="sm" onClick={() => { void savePrompt(null, name, content).then(async () => { await refresh(); setName(""); }); }} disabled={busy || !name.trim() || !content.trim()}>Save to library</Button>
+        <Button size="sm" variant="primary" onClick={() => { void apply(content); }} disabled={busy || !content.trim()}>Apply to chat</Button>
+      </div>
     </div>
   );
 }

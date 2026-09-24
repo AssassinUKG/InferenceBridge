@@ -24,13 +24,17 @@ import type {
   LogEntry,
   MessageInfo,
   ModelInfo,
+  ModelLaunchPreferences,
   ProcessStatusInfo,
   RuntimePackInfo,
   DesktopToolSettings,
+  McpToolDescriptor,
+  ToolAuditEntry,
   ToolApprovalRequest,
   RuntimeDoctorReport,
   ServerInfo,
   SessionInfo,
+  SavedPromptInfo,
   TemplateDryRunReport,
 } from "./types";
 
@@ -89,6 +93,15 @@ export const scanModels = () => invoke<number>("scan_models");
 
 export const setModelVisionOverride = (modelName: string, supportsVision: boolean) =>
   invoke<void>("set_model_vision_override", { modelName, supportsVision });
+
+export const getModelLaunchPreferences = (modelName: string) =>
+  invoke<ModelLaunchPreferences>("get_model_launch_preferences", { modelName });
+
+export const setModelRememberedLaunchConfig = (modelName: string, config: unknown | null) =>
+  invoke<void>("set_model_remembered_launch_config", { modelName, config });
+
+export const setModelSavedLaunchConfigs = (modelName: string, configs: unknown[]) =>
+  invoke<void>("set_model_saved_launch_configs", { modelName, configs });
 
 export interface LoadModelOptions {
   contextSize?: number;
@@ -316,12 +329,31 @@ export const getDesktopToolSettings = () =>
 export const updateDesktopToolSettings = (settings: DesktopToolSettings) =>
   invoke<DesktopToolSettings>("update_desktop_tool_settings", { settings });
 
+export const getSessionDesktopToolSettings = (sessionId: string) =>
+  invoke<DesktopToolSettings | null>("get_session_desktop_tool_settings", { sessionId });
+
+export const updateSessionDesktopToolSettings = (
+  sessionId: string,
+  settings: DesktopToolSettings | null,
+) => invoke<DesktopToolSettings | null>("update_session_desktop_tool_settings", {
+  sessionId,
+  settings,
+});
+
+export const listDesktopToolAudit = (query?: string, limit = 200) =>
+  invoke<ToolAuditEntry[]>("list_desktop_tool_audit", {
+    query: query?.trim() || null,
+    limit,
+  });
+
 export const respondDesktopToolApproval = (
   requestId: string,
   approved: boolean,
+  selectedHunks?: number[],
 ) => invoke<void>("respond_desktop_tool_approval", {
   requestId,
   approved,
+  selectedHunks,
 });
 
 export type { ToolApprovalRequest };
@@ -333,17 +365,38 @@ export const createSession = (name: string) =>
 
 export const listSessions = () => invoke<SessionInfo[]>("list_sessions");
 
+export const searchSessions = (query: string) =>
+  invoke<SessionInfo[]>("search_sessions", { query });
+
 export const deleteSession = (sessionId: string) =>
   invoke<void>("delete_session", { sessionId });
 
 export const renameSession = (sessionId: string, name: string) =>
   invoke<void>("rename_session", { sessionId, name });
 
+export const deleteMessage = (sessionId: string, messageId: number) =>
+  invoke<void>("delete_message", { sessionId, messageId });
+
+export const truncateMessagesFrom = (sessionId: string, messageId: number) =>
+  invoke<void>("truncate_messages_from", { sessionId, messageId });
+
 export const setSessionPinned = (sessionId: string, pinned: boolean) =>
   invoke<void>("set_session_pinned", { sessionId, pinned });
 
 export const getSessionMessages = (sessionId: string) =>
   invoke<MessageInfo[]>("get_session_messages", { sessionId });
+
+export const setSessionSystemPrompt = (sessionId: string, content: string | null) =>
+  invoke<void>("set_session_system_prompt", { sessionId, content });
+
+export const listSavedPrompts = () =>
+  invoke<SavedPromptInfo[]>("list_saved_prompts");
+
+export const savePrompt = (id: string | null, name: string, content: string) =>
+  invoke<string>("save_prompt", { id, name, content });
+
+export const deleteSavedPrompt = (id: string) =>
+  invoke<void>("delete_saved_prompt", { id });
 
 // Context
 
@@ -537,6 +590,11 @@ export const checkHfSidecarUpdates = (modelNames?: string[]) =>
   invoke<HfSidecarSyncSummary>("check_hf_sidecar_updates", {
     modelNames: modelNames ?? null,
   });
+
+export const inspectMcpServerTools = (
+  server: import("./types").McpServerSettings,
+  timeoutSeconds: number,
+) => invoke<McpToolDescriptor[]>("inspect_mcp_server_tools", { server, timeoutSeconds });
 
 export const syncHfSidecarCache = (modelNames?: string[]) =>
   invoke<HfSidecarSyncSummary>("sync_hf_sidecar_cache", {

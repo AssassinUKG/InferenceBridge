@@ -12,6 +12,8 @@ use crate::state::{
 };
 use crate::templates::engine::{render_prompt_with_tools, ChatMessage};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 struct PreparedMessage {
@@ -236,13 +238,15 @@ async fn execute_desktop_image_tools_without_followup(
     session_id: &str,
     assistant_message_id: i64,
     calls: &[crate::normalize::tool_extract::ToolCall],
+    request_id: &str,
 ) -> Result<Option<String>, String> {
     let mut final_text = None;
     for call in calls
         .iter()
         .filter(|call| crate::normalize::capability_truth::is_image_generation_tool(&call.name))
     {
-        let row_id = add_pending_desktop_tool_call(&state, assistant_message_id, call).await?;
+        let row_id =
+            add_pending_desktop_tool_call(&state, assistant_message_id, call, request_id).await?;
         update_desktop_tool_call(
             &state,
             row_id,
@@ -276,41 +280,6 @@ fn openai_tool_call_value(call: &crate::normalize::tool_extract::ToolCall) -> Va
     })
 }
 
-fn openai_response_message(response: &Value) -> Option<&Value> {
-    response
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-}
-
-fn openai_message_text(message: &Value) -> String {
-    message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn openai_message_tool_calls(
-    message: &Value,
-    profile: &ModelProfile,
-) -> (Vec<crate::normalize::tool_extract::ToolCall>, String) {
-    let structured = message
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, value)| crate::desktop_tools::tool_call_from_openai(value, index))
-        .collect::<Vec<_>>();
-    let text = openai_message_text(message);
-    if !structured.is_empty() {
-        return (structured, text);
-    }
-    crate::normalize::tool_extract::extract_tool_calls_for_profile(&text, profile)
-}
-
 async fn emit_session_refresh(state: &SharedState, session_id: &str) {
     let app_handle = state.read().await.app_handle.clone();
     if let Some(app_handle) = app_handle {
@@ -322,18 +291,20 @@ async fn add_pending_desktop_tool_call(
     state: &SharedState,
     assistant_message_id: i64,
     call: &crate::normalize::tool_extract::ToolCall,
+    request_id: &str,
 ) -> Result<i64, String> {
     let app_state = state.read().await;
     let db = app_state
         .session_db
         .lock()
         .map_err(|error| error.to_string())?;
-    db.add_tool_call(
+    db.add_tool_call_for_request(
         assistant_message_id,
         &call.id,
         &call.name,
         &call.arguments.to_string(),
         Some(&json!({ "status": "requested" }).to_string()),
+        Some(request_id),
     )
     .map_err(|error| error.to_string())
 }
@@ -361,12 +332,133 @@ struct DesktopToolLoopRequest<'a> {
     config: &'a crate::config::DesktopToolsConfig,
     base_body: &'a Value,
     initial_calls: Vec<crate::normalize::tool_extract::ToolCall>,
+    generation_request_id: &'a str,
+    cancel: CancellationToken,
+    show_thinking: bool,
+}
+
+struct DesktopToolLoopResult {
+    display: String,
+    final_text_streamed: bool,
+}
+
+fn desktop_tool_call_key(call: &crate::normalize::tool_extract::ToolCall) -> String {
+    format!("{}:{}", call.name, call.arguments)
+}
+
+fn desktop_tool_budget_requires_final_answer(
+    completed_calls: u32,
+    pending_calls: usize,
+    maximum_calls: u32,
+) -> bool {
+    completed_calls.saturating_add(pending_calls as u32) > maximum_calls
+}
+
+async fn stream_desktop_tool_follow_up(
+    state: &SharedState,
+    app: &tauri::AppHandle,
+    client: &LlamaClient,
+    body: &Value,
+    request_id: &str,
+    cancel: CancellationToken,
+    timeout_seconds: u64,
+    show_thinking: bool,
+) -> Result<(String, bool), String> {
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_seconds.max(30)),
+        client.chat_completion_response(body),
+    )
+    .await
+    .map_err(|_| "Model follow-up timed out while connecting after tool execution".to_string())?
+    .map_err(|error| format!("Tool follow-up completion failed: {error}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let response_body = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "Tool follow-up completion returned {status}: {response_body}"
+        ));
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let stream_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let _ = streaming::consume_chat_sse_stream(response, tx, stream_cancel).await;
+    });
+
+    let mut full_text = String::new();
+    let mut emitted_visible = false;
+    let mut output_gate = crate::normalize::capability_truth::ToolOutputStreamGate::default();
+    let inter_event_timeout = std::time::Duration::from_secs(timeout_seconds.max(30));
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err("Generation cancelled".to_string());
+        }
+        let event = tokio::time::timeout(inter_event_timeout, rx.recv())
+            .await
+            .map_err(|_| "Model follow-up timed out after tool execution".to_string())?;
+        let Some(event) = event else {
+            break;
+        };
+        match event {
+            StreamEvent::RawDelta(raw) => {
+                append_live_stream_delta_for_request(state, request_id, "raw", &raw).await;
+            }
+            StreamEvent::Token(token) => {
+                if let Some(visible) = output_gate.push(&token) {
+                    emitted_visible = true;
+                    append_live_stream_delta_for_request(state, request_id, "content", &visible)
+                        .await;
+                    let _ = app.emit("stream-token", &visible);
+                } else {
+                    append_live_stream_delta_for_request(
+                        state,
+                        request_id,
+                        "content_buffered",
+                        &token,
+                    )
+                    .await;
+                }
+                tokio::task::yield_now().await;
+            }
+            StreamEvent::ReasoningDelta(reasoning) => {
+                append_live_stream_delta_for_request(state, request_id, "reasoning", &reasoning)
+                    .await;
+                if show_thinking {
+                    let _ = app.emit("stream-thinking", &reasoning);
+                }
+                tokio::task::yield_now().await;
+            }
+            StreamEvent::ToolCallDelta(tool_call) => {
+                append_live_stream_delta_for_request(state, request_id, "tool_call", &tool_call)
+                    .await;
+            }
+            StreamEvent::Done {
+                full_text: completed,
+                ..
+            } => {
+                full_text = completed;
+                break;
+            }
+            StreamEvent::Error(error) => return Err(error),
+        }
+    }
+
+    if let Some(visible) = output_gate.finish() {
+        emitted_visible = true;
+        append_live_stream_delta_for_request(state, request_id, "content", &visible).await;
+        let _ = app.emit("stream-token", &visible);
+    }
+    if full_text.is_empty() {
+        return Err("The model returned no follow-up after the tool result".to_string());
+    }
+    Ok((full_text, emitted_visible))
 }
 
 async fn execute_desktop_tool_loop(
     state: SharedState,
     request: DesktopToolLoopRequest<'_>,
-) -> Result<String, String> {
+) -> Result<DesktopToolLoopResult, String> {
     let mut body = request.base_body.clone();
     let mut messages = body
         .get("messages")
@@ -375,6 +467,7 @@ async fn execute_desktop_tool_loop(
         .ok_or_else(|| "Desktop tool loop is missing native chat messages".to_string())?;
     let mut calls = request.initial_calls;
     let mut total_calls = 0u32;
+    let mut completed_call_keys = HashSet::new();
     let port = state.read().await.process.port();
     let client = LlamaClient::new(port);
 
@@ -382,11 +475,82 @@ async fn execute_desktop_tool_loop(
         if calls.is_empty() {
             return Err("Desktop tool loop started without a tool call".to_string());
         }
-        if total_calls.saturating_add(calls.len() as u32) > request.config.max_tool_calls {
-            return Err(format!(
-                "Stopped after the configured limit of {} tool calls",
-                request.config.max_tool_calls
-            ));
+
+        let repeated_completed_call = calls
+            .iter()
+            .any(|call| completed_call_keys.contains(&desktop_tool_call_key(call)));
+        let budget_exhausted = desktop_tool_budget_requires_final_answer(
+            total_calls,
+            calls.len(),
+            request.config.max_tool_calls,
+        );
+        if repeated_completed_call || budget_exhausted {
+            let reason = if repeated_completed_call {
+                "You requested a tool call that has already completed with the same arguments."
+            } else {
+                "The configured tool-call budget has been reached."
+            };
+            let mut final_messages = messages.clone();
+            final_messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "Tool execution is complete after {total_calls} successful call(s). {reason} Do not request or describe any more tool calls. Use the tool results already in this conversation to answer the user's original request now. State concrete findings, distinguish confirmed issues from suggestions, and mention any important uncertainty."
+                ),
+            }));
+
+            {
+                let body_object = body
+                    .as_object_mut()
+                    .ok_or_else(|| "Desktop tool body must be an object".to_string())?;
+                body_object.insert("model".to_string(), json!(request.model_name));
+                body_object.insert("messages".to_string(), Value::Array(final_messages));
+                body_object.insert("stream".to_string(), Value::Bool(true));
+                body_object.insert(
+                    "stream_options".to_string(),
+                    json!({ "include_usage": true }),
+                );
+                body_object.remove("tools");
+                body_object.remove("tool_choice");
+                body_object.remove("parallel_tool_calls");
+            }
+
+            let (full_text, emitted_visible) = stream_desktop_tool_follow_up(
+                &state,
+                request.app,
+                &client,
+                &body,
+                request.generation_request_id,
+                request.cancel.child_token(),
+                request.config.timeout_seconds,
+                request.show_thinking,
+            )
+            .await?;
+            let (unexpected_calls, visible_text) =
+                crate::normalize::tool_extract::extract_tool_calls_for_profile(
+                    &full_text,
+                    request.profile,
+                );
+            let display = crate::normalize::think_strip::strip_think_tags_with_style(
+                &visible_text,
+                request.profile.think_tag_style,
+            );
+            let display = display.trim().to_string();
+            let display = if display.is_empty() {
+                let why = if unexpected_calls.is_empty() {
+                    "did not produce a final summary"
+                } else {
+                    "tried to request another tool instead of producing a final summary"
+                };
+                format!(
+                    "Completed {total_calls} tool call(s), but the model {why}. The successful tool results are preserved above."
+                )
+            } else {
+                display
+            };
+            return Ok(DesktopToolLoopResult {
+                display,
+                final_text_streamed: emitted_visible,
+            });
         }
 
         let assistant_calls = calls.iter().map(openai_tool_call_value).collect::<Vec<_>>();
@@ -398,8 +562,14 @@ async fn execute_desktop_tool_loop(
 
         for call in &calls {
             total_calls += 1;
-            let row_id =
-                add_pending_desktop_tool_call(&state, request.assistant_message_id, call).await?;
+            completed_call_keys.insert(desktop_tool_call_key(call));
+            let row_id = add_pending_desktop_tool_call(
+                &state,
+                request.assistant_message_id,
+                call,
+                request.generation_request_id,
+            )
+            .await?;
             emit_session_refresh(&state, request.session_id).await;
             let is_image_tool =
                 crate::normalize::capability_truth::is_image_generation_tool(&call.name);
@@ -423,6 +593,7 @@ async fn execute_desktop_tool_loop(
                     request.config,
                     request.session_id,
                     call,
+                    request.cancel.child_token(),
                 )
                 .await
             };
@@ -441,20 +612,30 @@ async fn execute_desktop_tool_loop(
             .ok_or_else(|| "Desktop tool body must be an object".to_string())?;
         body_object.insert("model".to_string(), json!(request.model_name));
         body_object.insert("messages".to_string(), Value::Array(messages.clone()));
-        body_object.insert("stream".to_string(), Value::Bool(false));
+        body_object.insert("stream".to_string(), Value::Bool(true));
+        body_object.insert(
+            "stream_options".to_string(),
+            json!({ "include_usage": true }),
+        );
         body_object.insert("parallel_tool_calls".to_string(), Value::Bool(false));
         body_object.insert("tool_choice".to_string(), json!("auto"));
 
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(request.config.timeout_seconds.max(30)),
-            client.chat_completion(&body),
+        let (full_text, emitted_visible) = stream_desktop_tool_follow_up(
+            &state,
+            request.app,
+            &client,
+            &body,
+            request.generation_request_id,
+            request.cancel.child_token(),
+            request.config.timeout_seconds,
+            request.show_thinking,
         )
-        .await
-        .map_err(|_| "Model follow-up timed out after tool execution".to_string())?
-        .map_err(|error| format!("Tool follow-up completion failed: {error}"))?;
-        let message = openai_response_message(&response)
-            .ok_or_else(|| "Tool follow-up returned no assistant message".to_string())?;
-        let (next_calls, visible_text) = openai_message_tool_calls(message, request.profile);
+        .await?;
+        let (next_calls, visible_text) =
+            crate::normalize::tool_extract::extract_tool_calls_for_profile(
+                &full_text,
+                request.profile,
+            );
         if next_calls.is_empty() {
             let display = crate::normalize::think_strip::strip_think_tags_with_style(
                 &visible_text,
@@ -464,7 +645,10 @@ async fn execute_desktop_tool_loop(
             if display.is_empty() {
                 return Err("The model returned no final answer after the tool result".to_string());
             }
-            return Ok(display);
+            return Ok(DesktopToolLoopResult {
+                display,
+                final_text_streamed: emitted_visible,
+            });
         }
 
         calls = next_calls;
@@ -586,8 +770,9 @@ fn openai_usage_tokens(value: &serde_json::Value, key: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_openai_content_parts, build_openai_messages, prepare_messages,
-        prepared_to_api_messages, strip_legacy_image_markers,
+        build_openai_content_parts, build_openai_messages,
+        desktop_tool_budget_requires_final_answer, prepare_messages, prepared_to_api_messages,
+        strip_legacy_image_markers,
     };
     use crate::models::profiles::ModelProfile;
     use crate::session::db::MessageInfo;
@@ -596,6 +781,7 @@ mod tests {
         MessageInfo {
             id,
             role: role.to_string(),
+            request_id: None,
             content: Some(content.to_string()),
             display_content: None,
             reasoning_content: None,
@@ -616,6 +802,14 @@ mod tests {
             strip_legacy_image_markers("[img-1]\nwhat is this?"),
             "what is this?"
         );
+    }
+
+    #[test]
+    fn tool_budget_switches_to_a_final_answer_before_overflowing() {
+        assert!(!desktop_tool_budget_requires_final_answer(7, 1, 8));
+        assert!(desktop_tool_budget_requires_final_answer(8, 1, 8));
+        assert!(desktop_tool_budget_requires_final_answer(7, 2, 8));
+        assert!(desktop_tool_budget_requires_final_answer(0, 1, 0));
     }
 
     #[test]
@@ -954,6 +1148,21 @@ pub async fn send_message(
         let image_status =
             crate::image_generation::capability_status(&s.config.image_generation, None);
         let image_tool_available = image_status.ready && image_status.automatic_model_swap_enabled;
+        let session_tool_override = s
+            .session_db
+            .lock()
+            .map_err(|error| error.to_string())?
+            .session_tool_policy_override(&session_id)
+            .map_err(|error| error.to_string())?
+            .map(|value| {
+                serde_json::from_str::<crate::config::DesktopToolsConfig>(&value)
+                    .map_err(|error| format!("Invalid saved chat tool policy: {error}"))
+            })
+            .transpose()?;
+        let desktop_tool_config = crate::desktop_tools::merge_session_settings(
+            &s.config.desktop_tools,
+            session_tool_override,
+        )?;
         (
             model_name,
             profile,
@@ -962,7 +1171,7 @@ pub async fn send_message(
             s.active_sampling_defaults(),
             context_limit,
             image_tool_available,
-            s.config.desktop_tools.clone(),
+            desktop_tool_config,
         )
     };
     let mut desktop_tool_schemas = if profile.family == ModelFamily::Qwen3_5 {
@@ -1000,6 +1209,7 @@ pub async fn send_message(
     db_messages.push(crate::session::db::MessageInfo {
         id: -1,
         role: "user".to_string(),
+        request_id: None,
         content: Some(content.clone()),
         display_content: None,
         reasoning_content: None,
@@ -1062,12 +1272,12 @@ pub async fn send_message(
 
     // Persist the accepted user turn before inference starts. This preserves it
     // across generation errors/cancellation and lets the UI reconcile safely.
-    {
+    let user_message_id = {
         let s = state.read().await;
         let db = s.session_db.lock().map_err(|e| e.to_string())?;
         db.add_message(&session_id, "user", &content, 0, image_base64.as_deref())
-            .map_err(|e| e.to_string())?;
-    }
+            .map_err(|e| e.to_string())?
+    };
 
     if let Some(capability_response) =
         crate::normalize::capability_truth::unavailable_request_response(
@@ -1075,11 +1285,25 @@ pub async fn send_message(
             &runtime_capabilities,
         )
     {
+        let request_id = format!("local-{}", uuid::Uuid::new_v4());
+        {
+            let s = state.read().await;
+            let db = s.session_db.lock().map_err(|e| e.to_string())?;
+            db.set_message_request_id(user_message_id, &request_id)
+                .map_err(|e| e.to_string())?;
+        }
         let assistant_message_id = {
             let s = state.read().await;
             let db = s.session_db.lock().map_err(|e| e.to_string())?;
-            db.add_message(&session_id, "assistant", &capability_response, 0, None)
-                .map_err(|e| e.to_string())?
+            db.add_message_for_request(
+                &session_id,
+                "assistant",
+                &capability_response,
+                0,
+                None,
+                Some(&request_id),
+            )
+            .map_err(|e| e.to_string())?
         };
         {
             let s = state.read().await;
@@ -1144,6 +1368,12 @@ pub async fn send_message(
             model_name.clone(),
         )
         .await;
+        {
+            let s = state.read().await;
+            let db = s.session_db.lock().map_err(|e| e.to_string())?;
+            db.set_message_request_id(user_message_id, &generation.request_id)
+                .map_err(|e| e.to_string())?;
+        }
         append_live_stream_delta_for_request(
             state.inner(),
             &generation.request_id,
@@ -1280,8 +1510,15 @@ pub async fn send_message(
         let assistant_message_id = {
             let s = state.read().await;
             let db = s.session_db.lock().map_err(|e| e.to_string())?;
-            db.add_message(&session_id, "assistant", &stored_content, 0, None)
-                .map_err(|e| e.to_string())?
+            db.add_message_for_request(
+                &session_id,
+                "assistant",
+                &stored_content,
+                0,
+                None,
+                Some(&generation.request_id),
+            )
+            .map_err(|e| e.to_string())?
         };
         {
             let s = state.read().await;
@@ -1294,12 +1531,13 @@ pub async fn send_message(
             .map_err(|e| e.to_string())?;
             for rejected in &capability_enforcement.rejected {
                 let result = rejected.result_json();
-                db.add_tool_call(
+                db.add_tool_call_for_request(
                     assistant_message_id,
                     &rejected.call.id,
                     &rejected.call.name,
                     &rejected.call.arguments.to_string(),
                     Some(&result),
+                    Some(&generation.request_id),
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1318,6 +1556,7 @@ pub async fn send_message(
             &session_id,
             assistant_message_id,
             &capability_enforcement.accepted,
+            &generation.request_id,
         )
         .await?;
         if let Some(image_completion) = image_completion {
@@ -1447,6 +1686,12 @@ pub async fn send_message(
         model_name.clone(),
     )
     .await;
+    {
+        let s = state.read().await;
+        let db = s.session_db.lock().map_err(|e| e.to_string())?;
+        db.set_message_request_id(user_message_id, &generation.request_id)
+            .map_err(|e| e.to_string())?;
+    }
     append_live_stream_delta_for_request(
         state.inner(),
         &generation.request_id,
@@ -1673,8 +1918,15 @@ pub async fn send_message(
     let assistant_message_id = {
         let s = state.read().await;
         let db = s.session_db.lock().map_err(|e| e.to_string())?;
-        db.add_message(&session_id, "assistant", &stored_content, 0, None)
-            .map_err(|e| e.to_string())?
+        db.add_message_for_request(
+            &session_id,
+            "assistant",
+            &stored_content,
+            0,
+            None,
+            Some(&generation.request_id),
+        )
+        .map_err(|e| e.to_string())?
     };
 
     {
@@ -1688,12 +1940,13 @@ pub async fn send_message(
         .map_err(|e| e.to_string())?;
         for rejected in &capability_enforcement.rejected {
             let result = rejected.result_json();
-            db.add_tool_call(
+            db.add_tool_call_for_request(
                 assistant_message_id,
                 &rejected.call.id,
                 &rejected.call.name,
                 &rejected.call.arguments.to_string(),
                 Some(&result),
+                Some(&generation.request_id),
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1721,7 +1974,7 @@ pub async fn send_message(
         let base_body = native_chat_body.as_ref().ok_or_else(|| {
             "Connected chat tools currently require a native Qwen chat template".to_string()
         })?;
-        final_display_content = execute_desktop_tool_loop(
+        let tool_loop_result = execute_desktop_tool_loop(
             state.inner().clone(),
             DesktopToolLoopRequest {
                 app: &app,
@@ -1732,9 +1985,13 @@ pub async fn send_message(
                 config: &desktop_tool_config,
                 base_body,
                 initial_calls: executable_calls,
+                generation_request_id: &generation.request_id,
+                cancel: generation.cancel.child_token(),
+                show_thinking: show_thinking == Some(true),
             },
         )
         .await?;
+        final_display_content = tool_loop_result.display;
         {
             let s = state.read().await;
             let db = s.session_db.lock().map_err(|e| e.to_string())?;
@@ -1747,7 +2004,9 @@ pub async fn send_message(
             .map_err(|e| e.to_string())?;
         }
         emit_session_refresh(state.inner(), &session_id).await;
-        let _ = app.emit("stream-token", &final_display_content);
+        if !tool_loop_result.final_text_streamed {
+            let _ = app.emit("stream-token", &final_display_content);
+        }
     }
     let _ = app.emit("stream-done", decode_tokens_per_second.unwrap_or_default());
 
@@ -1807,6 +2066,7 @@ mod image_confirmation_tests {
         MessageInfo {
             id: 1,
             role: "assistant".to_string(),
+            request_id: None,
             content: Some(content.to_string()),
             display_content: None,
             reasoning_content: None,

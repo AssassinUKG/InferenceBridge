@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  automaticModelGenerationPriority,
   defaultMtpSettings,
   defaultRecommendedLoadPreset,
   describePromptRendering,
+  isQwen38FlashNextModel,
+  isQwen38Model,
   isTessQwenModel,
   matchRecommendedLoadPreset,
+  modelPreference,
   mtpCompanionValidationError,
   mtpLoadMode,
   OFFICIAL_SETTING_OPTIONS,
@@ -64,6 +68,92 @@ test("fresh Qwen3.8 defaults to the approved serial Agent Stability profile at 3
     repeatPenalty: 1,
   });
   assert.equal(recommendedContextForModel(tess(), 262_144), 35_000);
+});
+
+test("Qwen3.8 27B quality and long-context quants receive VRAM-aware context defaults", () => {
+  const quality = tess({
+    filename: "Qwen3.8-27B-Uncensored-Q5_K_M.gguf",
+    hf_repo: "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
+  });
+  const qualityPerfect = tess({
+    filename: "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q5_K_P.gguf",
+    hf_repo: "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF",
+  });
+  const longContext = tess({
+    filename: "Qwen3.8-27B-Uncensored-IQ4_XS.gguf",
+    hf_repo: "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
+  });
+
+  assert.equal(recommendedContextForModel(quality, 262_144), 16_384);
+  assert.equal(defaultRecommendedLoadPreset(quality)?.contextSize, 16_384);
+  assert.equal(recommendedContextForModel(qualityPerfect, 262_144), 16_384);
+  assert.equal(defaultRecommendedLoadPreset(qualityPerfect)?.contextSize, 16_384);
+  assert.equal(recommendedContextForModel(longContext, 262_144), 65_536);
+  assert.equal(defaultRecommendedLoadPreset(longContext)?.contextSize, 65_536);
+});
+
+test("RVN unrestricted artifacts retain Qwen3.8 agent defaults despite their short filenames", () => {
+  const model = tess({
+    filename: "RVN-Q4_K_M-multilingual-mtp.gguf",
+    hf_repo: "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
+  });
+  assert.equal(isQwen38Model(model), true);
+  assert.equal(defaultRecommendedLoadPreset(model)?.id, "agent-stability");
+
+  const copiedWithoutMetadata = { ...model, hf_repo: null };
+  assert.equal(isQwen38Model(copiedWithoutMetadata), true);
+  assert.equal(defaultRecommendedLoadPreset(copiedWithoutMetadata)?.id, "agent-stability");
+});
+
+test("aligned Unsloth Qwen3.8 is the normal default and RVN stays the unrestricted alternative", () => {
+  const unsloth = tess({
+    filename: "Qwen3.8-27B-UD-Q4_K_M.gguf",
+    hf_repo: "unsloth/Qwen3.8-27B-GGUF",
+  });
+  const alignedFallback = tess({
+    filename: "Qwen3.8-27B-Q4_K_M.gguf",
+    hf_repo: "lmstudio-community/Qwen3.8-27B-GGUF",
+  });
+  const unrestricted = tess({
+    filename: "RVN-Q4_K_M-multilingual-mtp.gguf",
+    hf_repo: "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
+  });
+
+  assert.equal(modelPreference(unsloth).kind, "aligned-default");
+  assert.equal(modelPreference(unsloth).label, "Default");
+  assert.equal(modelPreference(alignedFallback).kind, "aligned-fallback");
+  assert.equal(modelPreference(unrestricted).kind, "unrestricted");
+  assert.ok(modelPreference(unsloth).scoreBoost > modelPreference(alignedFallback).scoreBoost);
+  assert.ok(modelPreference(alignedFallback).scoreBoost > modelPreference(unrestricted).scoreBoost);
+});
+
+test("automatic model selection always prefers Qwen3.8 over older Qwen generations", () => {
+  const qwen38 = tess({
+    filename: "Qwen3.8-27B-UD-Q4_K_M.gguf",
+    hf_repo: "unsloth/Qwen3.8-27B-GGUF",
+  });
+  const qwen37 = tess({ filename: "Qwen3.7-27B-Q8_0.gguf", hf_repo: null });
+  const qwen36 = tess({ filename: "Qwen3.6-27B-Q8_0.gguf", hf_repo: null });
+
+  assert.ok(automaticModelGenerationPriority(qwen38) > automaticModelGenerationPriority(qwen37));
+  assert.ok(automaticModelGenerationPriority(qwen38) > automaticModelGenerationPriority(qwen36));
+});
+
+test("Flash-Next remains discoverable but never replaces dense Qwen3.8 on a desktop default", () => {
+  const dense = tess({
+    filename: "Qwen3.8-27B-UD-Q4_K_M.gguf",
+    hf_repo: "unsloth/Qwen3.8-27B-GGUF",
+  });
+  const flashNext = tess({
+    filename: "Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf",
+    hf_repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
+  });
+
+  assert.equal(isQwen38FlashNextModel(flashNext), true);
+  assert.equal(isQwen38FlashNextModel(dense), false);
+  assert.equal(modelPreference(flashNext).kind, "experimental");
+  assert.ok(automaticModelGenerationPriority(dense) > automaticModelGenerationPriority(flashNext));
+  assert.ok(automaticModelGenerationPriority(flashNext) > automaticModelGenerationPriority(tess()));
 });
 
 test("older unified Qwen and Tess models retain the Direct default", () => {
@@ -173,7 +263,7 @@ test("easy MTP modes distinguish built-in prediction heads from companions", () 
   assert.equal(mtpLoadMode(true, "C:\\models\\mtp-Qwen3.8-27B-Q4_0.gguf"), "companion");
 });
 
-test("verified native MTP defaults to safe self-MTP depth two", () => {
+test("native MTP defaults on only when prediction heads are verified", () => {
   assert.deepEqual(defaultMtpSettings(true), {
     speculativeEnabled: true,
     draftModelPath: "",
