@@ -1003,6 +1003,8 @@ fn png_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+// Native backend switches remain explicit to make the generated command auditable.
+#[allow(clippy::too_many_arguments)]
 fn build_native_arguments(
     bundle: &ImageModelBundleConfig,
     profile: &ImageGenerationProfileConfig,
@@ -1157,8 +1159,8 @@ fn validate_profile(profile: &ImageGenerationProfileConfig) -> Result<(), String
     }
     if !(64..=MAX_IMAGE_DIMENSION).contains(&profile.width)
         || !(64..=MAX_IMAGE_DIMENSION).contains(&profile.height)
-        || profile.width % 32 != 0
-        || profile.height % 32 != 0
+        || !profile.width.is_multiple_of(32)
+        || !profile.height.is_multiple_of(32)
     {
         return Err(format!(
             "Image dimensions must be multiples of 32 between 64 and {MAX_IMAGE_DIMENSION}"

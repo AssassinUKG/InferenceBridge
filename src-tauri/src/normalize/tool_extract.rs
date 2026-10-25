@@ -318,10 +318,7 @@ fn extract_json_tool_objects(text: &mut String, calls: &mut Vec<ToolCall>) -> bo
 
 fn extract_json_tool_fences(text: &mut String, calls: &mut Vec<ToolCall>) -> bool {
     let mut found_any = false;
-    loop {
-        let Some(fence_start) = text.find("```") else {
-            break;
-        };
+    while let Some(fence_start) = text.find("```") {
         let body_start = fence_start + 3;
         let Some(rel_fence_end) = text[body_start..].find("```") else {
             break;
@@ -532,13 +529,10 @@ fn extract_qwen_function_calls(text: &mut String, calls: &mut Vec<ToolCall>) {
 
 fn extract_gemma4_native_calls(text: &mut String, calls: &mut Vec<ToolCall>) -> bool {
     let mut found_any = false;
-    loop {
-        let Some(start) = text
-            .find("<|tool_call>")
-            .or_else(|| text.find("<tool_call>"))
-        else {
-            break;
-        };
+    while let Some(start) = text
+        .find("<|tool_call>")
+        .or_else(|| text.find("<tool_call>"))
+    {
         let open_len = if text[start..].starts_with("<|tool_call>") {
             "<|tool_call>".len()
         } else {
@@ -1001,10 +995,7 @@ fn extract_parenthesis_tool_calls(text: &mut String, calls: &mut Vec<ToolCall>) 
 
 fn extract_bare_tool_call_json(text: &mut String, calls: &mut Vec<ToolCall>) -> bool {
     let mut found_any = false;
-    loop {
-        let Some(start) = text.find("<tool_call>") else {
-            break;
-        };
+    while let Some(start) = text.find("<tool_call>") {
         let after = start + "<tool_call>".len();
         let Some(rel_brace) = text[after..].find('{') else {
             break;
@@ -1153,7 +1144,7 @@ fn unwrap_meta_tool_call(
                 let looks_like_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
                     || (trimmed.starts_with('[') && trimmed.ends_with(']'));
                 if looks_like_json {
-                    serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::Value::String(raw))
+                    serde_json::from_str(trimmed).unwrap_or(serde_json::Value::String(raw))
                 } else {
                     serde_json::Value::String(raw)
                 }

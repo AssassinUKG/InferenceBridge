@@ -187,7 +187,7 @@ impl ChatCompletionRequest {
             .or_else(|| {
                 self.options
                     .as_ref()
-                    .and_then(|v| extract_context_size_from_value(v))
+                    .and_then(extract_context_size_from_value)
             })
             .or_else(|| extract_context_size_from_hash_map(&self.extra))
     }
@@ -427,7 +427,7 @@ fn parse_string_array(value: &serde_json::Value) -> Option<Vec<String>> {
         }
         serde_json::Value::String(text) => {
             let parsed = text
-                .split(|ch| ch == ',' || ch == '\n')
+                .split([',', '\n'])
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(ToOwned::to_owned)
@@ -848,7 +848,7 @@ fn requested_model_allows_api_jit_load(requested_model: &str) -> bool {
 }
 
 fn optional_override_matches<T: PartialEq>(requested: Option<T>, current: Option<T>) -> bool {
-    requested.map_or(true, |requested| current == Some(requested))
+    requested.is_none_or(|requested| current == Some(requested))
 }
 
 fn kv_precision_override_matches(requested: Option<&str>, preview: &LaunchPreview) -> bool {
@@ -916,7 +916,7 @@ fn api_overrides_match_preview(overrides: &RuntimeLoadOverrides, preview: &Launc
         && optional_override_matches(overrides.draft_max_tokens, Some(preview.draft_max_tokens))
         && optional_override_matches(overrides.draft_min_tokens, Some(preview.draft_min_tokens))
         && optional_override_matches(overrides.draft_p_min, Some(preview.draft_p_min))
-        && overrides.extra_args.as_ref().map_or(true, |requested| {
+        && overrides.extra_args.as_ref().is_none_or(|requested| {
             preview
                 .args
                 .iter()
@@ -935,10 +935,10 @@ fn context_request_matches_preview(
     requested_context_size: Option<u32>,
     preview: Option<&LaunchPreview>,
 ) -> bool {
-    requested_context_size.map_or(true, |requested| {
+    requested_context_size.is_none_or(|requested| {
         preview
             .and_then(|preview| preview.context_size)
-            .map_or(false, |current| current >= requested)
+            .is_some_and(|current| current >= requested)
     })
 }
 
@@ -952,6 +952,8 @@ fn context_size_for_reload(
         .or(loaded_context_size)
 }
 
+// Metric publication mirrors the independent runtime counters supplied by llama.cpp.
+#[allow(clippy::too_many_arguments)]
 async fn publish_live_generation_metrics(
     state: &SharedState,
     source: &str,
@@ -2082,7 +2084,7 @@ pub(crate) async fn build_chat_request(
     let thinking_disabled = req.requested_thinking_disabled();
     let json_schema = response_format_to_json_schema(req.response_format.as_ref());
     let (mut messages, image_data) = normalize_api_messages(&req.messages, profile).await?;
-    let has_tools = req.tools.as_ref().map_or(false, |t| !t.is_empty());
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     prepend_tool_schema_message(&mut messages, profile, req.tools.as_ref());
     prepend_reasoning_guidance_message(
         &mut messages,
@@ -2517,13 +2519,9 @@ fn native_message_text(message: &ApiMessage) -> String {
         Some(ApiMessageContent::Text(text)) => text.clone(),
         Some(ApiMessageContent::Parts(parts)) => parts
             .iter()
-            .filter_map(|part| match part {
-                ApiContentPart::Text { text } | ApiContentPart::InputText { text } => {
-                    Some(text.as_str())
-                }
-                ApiContentPart::ImageUrl { .. } | ApiContentPart::InputImage { .. } => {
-                    Some("[image]")
-                }
+            .map(|part| match part {
+                ApiContentPart::Text { text } | ApiContentPart::InputText { text } => text.as_str(),
+                ApiContentPart::ImageUrl { .. } | ApiContentPart::InputImage { .. } => "[image]",
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -2859,9 +2857,7 @@ async fn compact_messages_to_fit(
     n_predict: Option<i32>,
     compaction_client: Option<&LlamaClient>,
 ) -> Option<CompactionInfo> {
-    let Some(context_limit) = context_limit.filter(|value| *value > 0) else {
-        return None;
-    };
+    let context_limit = context_limit.filter(|value| *value > 0)?;
     if messages.len() <= 2 {
         return None;
     }
@@ -3142,9 +3138,9 @@ fn build_usage(
         prompt_tokens,
         completion_tokens,
         total_tokens: prompt_tokens + completion_tokens,
-        prompt_tokens_details: include_details.then(|| PromptTokensDetails { cached_tokens: 0 }),
+        prompt_tokens_details: include_details.then_some(PromptTokensDetails { cached_tokens: 0 }),
         completion_tokens_details: include_details
-            .then(|| CompletionTokensDetails { reasoning_tokens }),
+            .then_some(CompletionTokensDetails { reasoning_tokens }),
     }
 }
 
@@ -3378,6 +3374,8 @@ fn build_native_replay_canonical(
     canonical
 }
 
+// Trace fields remain explicit so persisted diagnostics keep their stable schema.
+#[allow(clippy::too_many_arguments)]
 async fn record_native_multimodal_trace(
     state: &SharedState,
     profile: &ModelProfile,
@@ -3429,7 +3427,7 @@ async fn record_native_multimodal_trace(
         .map(serde_json::Value::String)
         .unwrap_or(serde_json::Value::Null);
     state.last_parse_trace =
-        Some(serde_json::to_string_pretty(&parse_trace).unwrap_or_else(|_| base_parse_trace));
+        Some(serde_json::to_string_pretty(&parse_trace).unwrap_or(base_parse_trace));
     state.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
         source: "api-native-chat".to_string(),
         model: model_name.to_string(),
@@ -3770,8 +3768,7 @@ async fn proxy_native_multimodal_chat_completion(
                         "error",
                     ).await;
                     guard.mark_completed();
-                    yield Err::<Bytes, std::io::Error>(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other(
                         error.to_string(),
                     ));
                     return;
@@ -4208,6 +4205,8 @@ pub async fn chat_completions(
     Ok(response)
 }
 
+// Streaming coordinates independent HTTP, model, session, and tool-call state.
+#[allow(clippy::too_many_arguments)]
 async fn stream_chat_completion(
     state: SharedState,
     client: LlamaClient,
@@ -5988,7 +5987,7 @@ mod tests {
         );
 
         assert_eq!(request.temperature, Some(0.0));
-        assert_eq!(request.stream, false);
+        assert!(!request.stream);
         assert!(request
             .prompt
             .contains("Return exactly one valid JSON object"));

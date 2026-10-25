@@ -598,6 +598,8 @@ fn run_desktop(
 /// Run InferenceBridge in headless mode. Windows keeps a hidden tray-capable
 /// desktop host so the same live API/model instance can be opened later;
 /// other platforms retain the API-only service path.
+// Clap exposes these as independent compatibility flags in the public CLI.
+#[allow(clippy::too_many_arguments)]
 pub fn run_headless(
     port_override: Option<u16>,
     host_override: Option<String>,
@@ -676,7 +678,6 @@ pub fn run_headless(
         eprintln!();
 
         run_desktop(app_config, true, auto_model, ctx_size);
-        return;
     }
 
     #[cfg(not(windows))]
@@ -1085,7 +1086,7 @@ async fn legacy_headless_load_model(
                     }
                     if body.contains("loading") {
                         let elapsed = start.elapsed().as_secs();
-                        if elapsed % 5 == 0 {
+                        if elapsed.is_multiple_of(5) {
                             tracing::info!("Loading model... ({elapsed}s)");
                         }
                     }
@@ -1095,7 +1096,7 @@ async fn legacy_headless_load_model(
             }
             Ok(resp) if resp.status().as_u16() == 503 => {
                 let elapsed = start.elapsed().as_secs();
-                if elapsed % 5 == 0 {
+                if elapsed.is_multiple_of(5) {
                     tracing::info!("Loading model weights... ({elapsed}s)");
                 }
             }
@@ -1272,6 +1273,8 @@ pub fn run_list_models() {
 }
 
 /// `inference-bridge run` — one-shot inference: load model, run prompt, print output, exit.
+// Clap exposes these as independent compatibility flags in the public CLI.
+#[allow(clippy::too_many_arguments)]
 pub fn run_one_shot(
     model_name: String,
     prompt: String,
@@ -1607,6 +1610,8 @@ pub fn run_update() {
     });
 }
 
+// Clap exposes these as independent compatibility flags in the public CLI.
+#[allow(clippy::too_many_arguments)]
 pub fn run_model_test_cli(
     model: String,
     prompt: String,

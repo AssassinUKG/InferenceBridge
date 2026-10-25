@@ -84,6 +84,12 @@ impl ModelRegistry {
     }
 }
 
+impl Default for ModelRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,8 +98,10 @@ mod tests {
     #[test]
     fn registry_uses_qwen35_architecture_for_tess_aliases() {
         let filename = "Tess-4-27B-Q4_K_M.gguf";
-        let mut meta = GgufMeta::default();
-        meta.architecture = Some("qwen35".to_string());
+        let meta = GgufMeta {
+            architecture: Some("qwen35".to_string()),
+            ..Default::default()
+        };
         let mut registry = ModelRegistry::new();
         registry.update(vec![ScannedModel {
             path: std::path::PathBuf::from(filename),

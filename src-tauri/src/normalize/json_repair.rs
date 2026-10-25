@@ -75,7 +75,7 @@ fn close_unclosed_strings(s: &str) -> String {
     if in_string {
         // Find a good place to close — before any trailing brace/bracket
         let after_quote = &result[last_quote_pos + 1..];
-        if let Some(pos) = after_quote.rfind(|c: char| c == '}' || c == ']') {
+        if let Some(pos) = after_quote.rfind(['}', ']']) {
             result.insert(last_quote_pos + 1 + pos, '"');
         } else {
             result.push('"');
@@ -121,7 +121,7 @@ fn rebalance_braces(s: &str) -> String {
 
 fn extract_first_json(s: &str) -> Option<serde_json::Value> {
     // Try to find the first { or [ and extract a balanced JSON value
-    let start = s.find(|c: char| c == '{' || c == '[')?;
+    let start = s.find(['{', '['])?;
     let opener = s.as_bytes()[start];
     let closer = if opener == b'{' { b'}' } else { b']' };
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// InferenceBridge configuration loaded from `inference-bridge.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct AppConfig {
     pub server: ServerConfig,
     pub models: ModelsConfig,
@@ -146,6 +147,7 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct ModelsConfig {
     /// Directories to scan for .gguf model files.
     pub scan_dirs: Vec<PathBuf>,
@@ -226,6 +228,7 @@ pub struct ProvidersConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct ExternalProviderConfig {
     pub enabled: bool,
     /// OpenAI-compatible base URL, normally ending in /v1.
@@ -235,6 +238,7 @@ pub struct ExternalProviderConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct HubConfig {
     /// Optional Hugging Face access token used for search, gated metadata, and downloads.
     pub hf_api_key: Option<String>,
@@ -365,22 +369,6 @@ pub struct UiConfig {
     pub theme: String,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            models: ModelsConfig::default(),
-            process: ProcessConfig::default(),
-            knowledge: KnowledgeConfig::default(),
-            desktop_tools: DesktopToolsConfig::default(),
-            image_generation: ImageGenerationConfig::default(),
-            providers: ProvidersConfig::default(),
-            hub: HubConfig::default(),
-            ui: UiConfig::default(),
-        }
-    }
-}
-
 impl Default for KnowledgeConfig {
     fn default() -> Self {
         Self {
@@ -449,12 +437,6 @@ impl Default for ServerConfig {
             api_model_autoload_enabled: false,
             api_key: None,
         }
-    }
-}
-
-impl Default for ModelsConfig {
-    fn default() -> Self {
-        Self { scan_dirs: vec![] }
     }
 }
 
@@ -590,22 +572,6 @@ fn default_openai_provider() -> ExternalProviderConfig {
         enabled: false,
         base_url: "https://api.openai.com/v1".to_string(),
         api_key: None,
-    }
-}
-
-impl Default for HubConfig {
-    fn default() -> Self {
-        Self { hf_api_key: None }
-    }
-}
-
-impl Default for ExternalProviderConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: String::new(),
-            api_key: None,
-        }
     }
 }
 

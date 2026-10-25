@@ -137,9 +137,10 @@ async fn load_benchmark_model(
         // "inherit whatever speculative settings happen to be active globally".
         let (benchmark_spec_type, benchmark_spec_draft_n_max, expected_spec_type, expected_n) =
             benchmark_expected_runtime(spec_type, spec_draft_n_max, supports_self_mtp);
-        let model_matches = s.loaded_model.as_deref().map_or(false, |loaded| {
-            benchmark_model_names_match(loaded, model_name)
-        });
+        let model_matches = s
+            .loaded_model
+            .as_deref()
+            .is_some_and(|loaded| benchmark_model_names_match(loaded, model_name));
         let context_ok = benchmark_context_matches(
             context_size,
             s.last_launch_preview
@@ -147,7 +148,7 @@ async fn load_benchmark_model(
                 .and_then(|preview| preview.context_size),
             s.model_stats.as_ref().map(|stats| stats.context_size),
         );
-        let runtime_ok = s.last_launch_preview.as_ref().map_or(false, |preview| {
+        let runtime_ok = s.last_launch_preview.as_ref().is_some_and(|preview| {
             preview.spec_type == expected_spec_type && preview.spec_draft_n_max == expected_n
         });
         let possibly_reused = model_matches
@@ -229,6 +230,8 @@ fn benchmark_sampling(
 }
 
 #[tauri::command]
+// Tauri commands keep flat arguments as part of the frontend IPC contract.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_model_test(
     shared_state: State<'_, SharedState>,
     model_name: String,
@@ -301,6 +304,8 @@ pub async fn run_model_test(
 }
 
 #[tauri::command]
+// Tauri commands keep flat arguments as part of the frontend IPC contract.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_agent_tool_loop(
     shared_state: State<'_, SharedState>,
     model_name: String,

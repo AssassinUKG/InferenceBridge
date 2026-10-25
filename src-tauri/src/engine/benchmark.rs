@@ -70,6 +70,8 @@ pub struct ModelTestStats {
 }
 
 /// Test a model with the given prompt and settings, returning stats.
+// Benchmark parameters are an established engine contract shared with the UI and CLI.
+#[allow(clippy::too_many_arguments)]
 pub async fn test_model(
     shared_state: SharedState,
     model_name: &str,
@@ -191,7 +193,7 @@ pub async fn test_model(
                 "error"
             };
             finish_api_generation_for_request(&shared_state, &request_id, status).await;
-            return Err(error.into());
+            return Err(error);
         }
         Err(error) => {
             let status = if cancel.is_cancelled() {

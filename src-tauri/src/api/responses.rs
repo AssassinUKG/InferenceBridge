@@ -110,7 +110,7 @@ impl ResponsesRequest {
             .or_else(|| {
                 self.options
                     .as_ref()
-                    .and_then(|v| crate::api::completions::extract_context_size_from_value(v))
+                    .and_then(crate::api::completions::extract_context_size_from_value)
             })
             .or_else(|| extract_context_size_from_hash_map(&self.extra))
     }

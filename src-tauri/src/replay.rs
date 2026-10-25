@@ -130,6 +130,8 @@ pub fn contains_control_marker_leak(text: &str) -> bool {
     .any(|marker| text.contains(marker))
 }
 
+// Canonical replay output preserves a stable field-for-field response contract.
+#[allow(clippy::too_many_arguments)]
 pub fn build_canonical_response(
     profile: &ModelProfile,
     request_id: &str,

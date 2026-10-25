@@ -316,6 +316,31 @@ pub fn find_mtp_companion_for_model(model_path: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
+/// Scan all configured directories and return all found models.
+///
+/// Paths are collected across every directory and de-duplicated *before*
+/// parsing, so overlapping scan dirs never parse the same file twice and the
+/// whole batch is parsed in one parallel pass with a single cache flush.
+pub fn scan_all(dirs: &[PathBuf]) -> Vec<ScannedModel> {
+    let mut paths = Vec::new();
+    for dir in dirs {
+        if dir.is_dir() {
+            collect_gguf_paths(dir, &mut paths);
+        } else {
+            tracing::warn!(?dir, "Model scan directory does not exist");
+        }
+    }
+    paths.sort();
+    paths.dedup();
+
+    let mut all = parse_paths(&paths);
+    super::gguf::prune_gguf_cache(&paths);
+    super::gguf::flush_gguf_cache();
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    all.dedup_by(|a, b| a.path == b.path);
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -425,29 +450,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-/// Scan all configured directories and return all found models.
-///
-/// Paths are collected across every directory and de-duplicated *before*
-/// parsing, so overlapping scan dirs never parse the same file twice and the
-/// whole batch is parsed in one parallel pass with a single cache flush.
-pub fn scan_all(dirs: &[PathBuf]) -> Vec<ScannedModel> {
-    let mut paths = Vec::new();
-    for dir in dirs {
-        if dir.is_dir() {
-            collect_gguf_paths(dir, &mut paths);
-        } else {
-            tracing::warn!(?dir, "Model scan directory does not exist");
-        }
-    }
-    paths.sort();
-    paths.dedup();
-
-    let mut all = parse_paths(&paths);
-    super::gguf::prune_gguf_cache(&paths);
-    super::gguf::flush_gguf_cache();
-    all.sort_by(|a, b| a.path.cmp(&b.path));
-    all.dedup_by(|a, b| a.path == b.path);
-    all
 }

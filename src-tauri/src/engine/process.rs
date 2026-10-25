@@ -3332,7 +3332,7 @@ impl LlamaProcess {
                     // Track real load progress (monotonic) for the progress bar.
                     if let Some(p) = parse_llama_load_progress(&line) {
                         let mut guard = load_progress.lock().await;
-                        if guard.map_or(true, |current| p > current) {
+                        if guard.is_none_or(|current| p > current) {
                             *guard = Some(p);
                         }
                     }
@@ -3418,7 +3418,7 @@ impl LlamaProcess {
         self.current_model = None;
         self.current_port = 0;
         self.set_state(ProcessState::Stopping);
-        let io_tasks = self.io_tasks.drain(..).collect();
+        let io_tasks = std::mem::take(&mut self.io_tasks);
         let detected_backend = self.detected_backend.clone();
         let stderr_lines = self.stderr_lines.clone();
         let load_progress = self.load_progress.clone();
@@ -3676,5 +3676,11 @@ impl LlamaProcess {
     #[cfg(not(windows))]
     pub fn kill_all_managed_processes() -> anyhow::Result<u32> {
         Ok(0)
+    }
+}
+
+impl Default for LlamaProcess {
+    fn default() -> Self {
+        Self::new()
     }
 }

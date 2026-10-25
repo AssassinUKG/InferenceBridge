@@ -602,7 +602,7 @@ async fn bind_with_retry_for(
             Err(e) => {
                 let now = tokio::time::Instant::now();
                 let timed_out = now >= deadline;
-                if attempt == 1 || attempt % 20 == 0 || timed_out {
+                if attempt == 1 || attempt.is_multiple_of(20) || timed_out {
                     tracing::warn!(
                         %addr,
                         attempt,

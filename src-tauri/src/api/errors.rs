@@ -90,19 +90,23 @@ impl ApiError {
 /// A type alias for returning OpenAI-format errors from Axum handlers.
 pub type ApiResult<T> = Result<T, ApiErrorResponse>;
 
-/// Newtype wrapping `(StatusCode, Json<ApiError>)` so it implements `IntoResponse`.
+/// Newtype wrapping the OpenAI-compatible error payload and response headers.
+///
+/// The header map is boxed so `Result<T, ApiErrorResponse>` stays small on the
+/// success path. API handlers return this type pervasively, so keeping the
+/// error variant pointer-sized avoids inflating every handler future.
 #[derive(Debug)]
-pub struct ApiErrorResponse(pub StatusCode, pub Json<ApiError>, pub HeaderMap);
+pub struct ApiErrorResponse(pub StatusCode, pub Json<ApiError>, pub Box<HeaderMap>);
 
 impl IntoResponse for ApiErrorResponse {
     fn into_response(self) -> Response {
-        (self.0, self.2, self.1).into_response()
+        (self.0, *self.2, self.1).into_response()
     }
 }
 
 impl ApiErrorResponse {
     fn from_parts(parts: (StatusCode, Json<ApiError>)) -> Self {
-        Self(parts.0, parts.1, HeaderMap::new())
+        Self(parts.0, parts.1, Box::new(HeaderMap::new()))
     }
 
     pub fn no_model() -> Self {

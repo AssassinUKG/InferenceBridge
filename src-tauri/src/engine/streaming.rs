@@ -171,7 +171,7 @@ async fn emit_parsed_content(
 
             if let Some((close_idx, close_tag)) = next_close {
                 let open_idx = next_open.map(|(idx, _)| idx);
-                if open_idx.map_or(true, |idx| close_idx < idx) {
+                if open_idx.is_none_or(|idx| close_idx < idx) {
                     let reasoning = parser_buffer[..close_idx].to_string();
                     if !reasoning.is_empty() {
                         let _ = tx.send(StreamEvent::ReasoningDelta(reasoning)).await;
@@ -184,7 +184,7 @@ async fn emit_parsed_content(
 
             if let Some((open_idx, open_tag)) = next_open {
                 let tool_idx = next_tool_open.map(|(idx, _, _)| idx);
-                if tool_idx.map_or(false, |idx| idx < open_idx) {
+                if tool_idx.is_some_and(|idx| idx < open_idx) {
                     // Handled below so the earliest hidden marker wins.
                 } else {
                     if open_idx > 0 {

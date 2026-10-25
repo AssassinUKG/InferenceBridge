@@ -341,7 +341,7 @@ pub async fn load_model(
         instance_id: loaded_name,
         load_time_seconds,
         status: "loaded".to_string(),
-        load_config: echo_load_config.then(|| LoadConfig {
+        load_config: echo_load_config.then_some(LoadConfig {
             context_length: actual_ctx,
         }),
         progress: s.model_load_progress.clone(),

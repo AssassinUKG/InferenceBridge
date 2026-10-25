@@ -49,7 +49,7 @@ pub struct AgentActionValidation {
 }
 
 pub fn extract_first_json_value(text: &str) -> Option<String> {
-    let start = text.find(|ch: char| ch == '{' || ch == '[')?;
+    let start = text.find(['{', '['])?;
     let opener = text.as_bytes()[start];
     let closer = if opener == b'{' { b'}' } else { b']' };
 

@@ -850,6 +850,8 @@ pub fn tool_requires_approval(config: &DesktopToolsConfig, name: &str) -> bool {
     )
 }
 
+// Approval records keep every policy and audit field explicit at this boundary.
+#[allow(clippy::too_many_arguments)]
 async fn request_approval(
     app: &tauri::AppHandle,
     config: &DesktopToolsConfig,
@@ -2939,12 +2941,14 @@ mod tests {
 
     #[test]
     fn smart_routing_exposes_only_prompt_relevant_enabled_tools() {
-        let mut config = DesktopToolsConfig::default();
-        config.mode = "developer".to_string();
-        config.allow_outside_roots = true;
-        config.fetch_url = true;
-        config.smart_routing = true;
-        config.max_routed_tools = 3;
+        let config = DesktopToolsConfig {
+            mode: "developer".to_string(),
+            allow_outside_roots: true,
+            fetch_url: true,
+            smart_routing: true,
+            max_routed_tools: 3,
+            ..Default::default()
+        };
 
         let schemas =
             tool_schemas_for_prompt(&config, "Inspect this OpenAPI JSON file for schema errors");
@@ -2958,8 +2962,10 @@ mod tests {
 
     #[test]
     fn full_access_override_exposes_all_tools_without_folders_or_approvals() {
-        let mut config = DesktopToolsConfig::default();
-        config.full_access_override = true;
+        let config = DesktopToolsConfig {
+            full_access_override: true,
+            ..Default::default()
+        };
         assert_eq!(enabled_tool_names(&config).len(), 12);
         assert!(enabled_tool_names(&config).contains(&"run_command"));
         assert!(enabled_tool_names(&config).contains(&"git_diff_staged"));
@@ -2973,8 +2979,10 @@ mod tests {
     fn relative_tool_paths_resolve_inside_the_primary_approved_folder() {
         let root = canonical_path(&std::env::current_dir().expect("current directory"))
             .expect("canonical current directory");
-        let mut config = DesktopToolsConfig::default();
-        config.allowed_roots = vec![root.clone()];
+        let config = DesktopToolsConfig {
+            allowed_roots: vec![root.clone()],
+            ..Default::default()
+        };
 
         assert_eq!(resolve_existing(&config, ".").expect("dot alias"), root);
         let error = resolve_existing(&config, "..").expect_err("parent escape must be blocked");
@@ -2986,9 +2994,11 @@ mod tests {
     fn slash_alias_resolves_to_the_primary_windows_approved_folder() {
         let root = canonical_path(&std::env::current_dir().expect("current directory"))
             .expect("canonical current directory");
-        let mut config = DesktopToolsConfig::default();
-        config.mode = "read_only".to_string();
-        config.allowed_roots = vec![root.clone()];
+        let config = DesktopToolsConfig {
+            mode: "read_only".to_string(),
+            allowed_roots: vec![root.clone()],
+            ..Default::default()
+        };
 
         assert_eq!(resolve_existing(&config, "/").expect("slash alias"), root);
         let schemas = tool_schemas(&config);
@@ -3149,14 +3159,16 @@ mod tests {
 
     #[test]
     fn session_policy_merge_keeps_global_secrets_and_mcp_definitions() {
-        let mut base = DesktopToolsConfig::default();
-        base.web_search_api_key = Some("secret".to_string());
-        base.web_search_provider = "brave".to_string();
-        base.mcp_servers = vec![crate::config::McpServerConfig {
-            name: "safe-server".to_string(),
-            command: "node".to_string(),
+        let base = DesktopToolsConfig {
+            web_search_api_key: Some("secret".to_string()),
+            web_search_provider: "brave".to_string(),
+            mcp_servers: vec![crate::config::McpServerConfig {
+                name: "safe-server".to_string(),
+                command: "node".to_string(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
         let mut local = base.clone();
         local.mode = "read_only".to_string();
         local.allowed_roots = vec![std::env::current_dir().expect("current directory")];
@@ -3218,10 +3230,12 @@ mod tests {
         std::fs::write(&binary_file, [b'a', 0, b'b']).expect("binary file");
         std::fs::write(&large_file, "x".repeat(64)).expect("large file");
 
-        let mut config = DesktopToolsConfig::default();
-        config.mode = "read_only".to_string();
-        config.max_file_bytes = 32;
-        config.allowed_roots = vec![canonical_path(&approved).expect("canonical approved")];
+        let mut config = DesktopToolsConfig {
+            mode: "read_only".to_string(),
+            max_file_bytes: 32,
+            allowed_roots: vec![canonical_path(&approved).expect("canonical approved")],
+            ..Default::default()
+        };
 
         let result = read_file(&config, &json!({ "path": approved_file }))
             .expect("approved file should be readable");
@@ -3260,9 +3274,11 @@ mod tests {
         let linked = false;
 
         if linked {
-            let mut config = DesktopToolsConfig::default();
-            config.mode = "read_only".to_string();
-            config.allowed_roots = vec![canonical_path(&approved).expect("canonical approved")];
+            let config = DesktopToolsConfig {
+                mode: "read_only".to_string(),
+                allowed_roots: vec![canonical_path(&approved).expect("canonical approved")],
+                ..Default::default()
+            };
             assert!(read_file(&config, &json!({ "path": link }))
                 .expect_err("symlink escape must be rejected")
                 .contains("outside the approved folders"));
@@ -3309,17 +3325,19 @@ mod tests {
         );
         assert!(normalize_domains(vec!["https://example.com".to_string()]).is_err());
 
-        let mut config = DesktopToolsConfig::default();
-        config.mode = "developer".to_string();
-        config.mcp_enabled = true;
-        config.mcp_servers.push(crate::config::McpServerConfig {
-            name: "test".to_string(),
-            command: "does-not-run-during-schema-generation".to_string(),
-            args: Vec::new(),
-            enabled: true,
-            allowed_tools: Vec::new(),
-            require_approval: true,
-        });
+        let mut config = DesktopToolsConfig {
+            mode: "developer".to_string(),
+            mcp_enabled: true,
+            mcp_servers: vec![crate::config::McpServerConfig {
+                name: "test".to_string(),
+                command: "does-not-run-during-schema-generation".to_string(),
+                args: Vec::new(),
+                enabled: true,
+                allowed_tools: Vec::new(),
+                require_approval: true,
+            }],
+            ..Default::default()
+        };
         assert!(!enabled_tool_names(&config).contains(&"mcp_call"));
         config.mcp_servers[0]
             .allowed_tools

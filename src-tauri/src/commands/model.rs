@@ -491,6 +491,8 @@ fn profile_needs_jinja(profile: &crate::models::profiles::ModelProfile) -> bool 
     )
 }
 
+// This comparison deliberately names every launch field to prevent silent drift.
+#[allow(clippy::too_many_arguments)]
 fn preview_matches_effective_launch(
     preview: &LaunchPreview,
     model_filename: &str,
@@ -612,9 +614,8 @@ fn loaded_context_satisfies_request(
     requested_context_size: Option<u32>,
     loaded_context_size: Option<u32>,
 ) -> bool {
-    requested_context_size.map_or(true, |requested| {
-        loaded_context_size.map_or(false, |loaded| loaded >= requested)
-    })
+    requested_context_size
+        .is_none_or(|requested| loaded_context_size.is_some_and(|loaded| loaded >= requested))
 }
 
 fn disable_fit_for_explicit_context(context_size: Option<u32>, fit_mode: &mut String) -> bool {
@@ -2385,7 +2386,7 @@ async fn backend_load_model_with_overrides_internal(
         }
 
         attempt += 1;
-        if attempt < 5 || attempt % 10 == 0 {
+        if attempt < 5 || attempt.is_multiple_of(10) {
             tracing::debug!(attempt, "Health check attempt");
         }
         tokio::time::sleep(std::time::Duration::from_millis(health_poll_ms)).await;

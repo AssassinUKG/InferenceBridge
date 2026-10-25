@@ -164,8 +164,7 @@ async fn response_from_upstream(
                         &request_id_for_stream,
                         "error",
                     ).await;
-                    yield Err::<Bytes, std::io::Error>(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other(
                         message,
                     ));
                     return;

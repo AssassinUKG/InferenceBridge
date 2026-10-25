@@ -819,6 +819,8 @@ pub async fn download_llama_server(
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            // Downloads resume from `existing`; preserving the partial file is intentional.
+            .truncate(false)
             .open(&temp_file)?;
         file.seek(SeekFrom::Start(existing))?;
         let mut downloaded = existing;
@@ -1003,6 +1005,160 @@ fn file_is_locked(error: &std::io::Error) -> bool {
         || error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
+/// Extract the llama-server binary from a downloaded archive.
+pub fn extract_archive(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<PathBuf> {
+    // Validate the file looks like a zip before trying to extract
+    let mut file = std::fs::File::open(archive_path)?;
+    let mut magic = [0u8; 4];
+    use std::io::Read;
+    file.read_exact(&mut magic)?;
+    drop(file);
+
+    if magic[0..2] != [0x50, 0x4B] {
+        // Not a zip file — log first bytes for debugging
+        let file_size = std::fs::metadata(archive_path)?.len();
+        // Read start of file to see if it's an HTML error page
+        let preview = std::fs::read_to_string(archive_path)
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>();
+        return Err(anyhow::anyhow!(
+            "Downloaded file is not a valid zip archive (size: {} bytes, starts with: {:?}). \
+             Preview: {}",
+            file_size,
+            magic,
+            preview
+        ));
+    }
+
+    extract_zip(archive_path, dest_dir)
+}
+
+/// Detect if a zip archive has a single top-level directory wrapping all entries.
+/// Returns 1 if yes (skip first path component), 0 if entries are at root level.
+fn detect_top_level_dir(archive: &mut zip::ZipArchive<std::fs::File>) -> usize {
+    if archive.is_empty() {
+        return 0;
+    }
+
+    // Get the first path component of the first entry
+    let first_entry = match archive.by_index_raw(0) {
+        Ok(e) => e.name().to_string(),
+        Err(_) => return 0,
+    };
+
+    let top_dir = match first_entry.split('/').next() {
+        Some(d) if !d.is_empty() => d.to_string(),
+        _ => return 0,
+    };
+
+    // Check that ALL entries start with this same top-level directory
+    let prefix = format!("{top_dir}/");
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            let name = entry.name().to_string();
+            // Allow the directory entry itself (e.g. "top_dir/") or entries under it
+            if name != top_dir && !name.starts_with(&prefix) {
+                tracing::info!(
+                    entry = %name,
+                    expected_prefix = %prefix,
+                    "Archive has mixed top-level entries, not stripping prefix"
+                );
+                return 0;
+            }
+        }
+    }
+
+    tracing::info!(top_dir = %top_dir, "Archive has common top-level directory, stripping it");
+    1
+}
+
+/// Extract a zip archive and find the llama-server binary.
+fn extract_zip(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<PathBuf> {
+    let file = std::fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+
+    // Detect whether the archive has a common top-level directory to strip
+    let skip_components = detect_top_level_dir(&mut archive);
+
+    // Log first few entry names for debugging
+    let sample_entries: Vec<String> = (0..archive.len().min(5))
+        .filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.name().to_string()))
+        .collect();
+    tracing::info!(
+        entries = archive.len(),
+        skip_components,
+        sample = ?sample_entries,
+        "Extracting zip archive"
+    );
+
+    let mut server_path: Option<PathBuf> = None;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+
+        // Validate entry name to prevent path traversal
+        let entry_name = entry.name().to_string();
+        if entry_name.contains("..") {
+            continue;
+        }
+
+        let rel_path: String = entry_name
+            .split('/')
+            .skip(skip_components)
+            .collect::<Vec<_>>()
+            .join("/");
+
+        if rel_path.is_empty() {
+            continue;
+        }
+
+        let outpath = dest_dir.join(&rel_path);
+
+        if entry.is_dir() {
+            std::fs::create_dir_all(&outpath)?;
+        } else {
+            if let Some(parent) = outpath.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut outfile = std::fs::File::create(&outpath)?;
+            std::io::copy(&mut entry, &mut outfile)?;
+
+            // Track the llama-server binary
+            if let Some(name) = outpath.file_name() {
+                let n = name.to_string_lossy().to_lowercase();
+                if n == "llama-server" || n == "llama-server.exe" {
+                    server_path = Some(outpath.clone());
+                }
+            }
+        }
+    }
+
+    server_path
+        .ok_or_else(|| {
+            // CUDA runtime packages (cudart-*) might only contain DLLs, not llama-server.exe.
+            // Check if llama-server.exe already exists in the dest directory.
+            let existing = dest_dir.join("llama-server.exe");
+            if existing.exists() {
+                tracing::info!(
+                    "Downloaded archive didn't contain llama-server.exe, but it exists in {}",
+                    dest_dir.display()
+                );
+                return anyhow::anyhow!("__use_existing__");
+            }
+            anyhow::anyhow!("llama-server binary not found in the downloaded archive")
+        })
+        .or_else(|e| {
+            // Special case: CUDA runtime package extracted DLLs alongside existing llama-server
+            if e.to_string() == "__use_existing__" {
+                Ok(dest_dir.join("llama-server.exe"))
+            } else {
+                Err(e)
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1112,158 +1268,4 @@ mod tests {
 
         assert!(!file_is_locked(&error));
     }
-}
-
-/// Extract the llama-server binary from a downloaded archive.
-pub fn extract_archive(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<PathBuf> {
-    // Validate the file looks like a zip before trying to extract
-    let mut file = std::fs::File::open(archive_path)?;
-    let mut magic = [0u8; 4];
-    use std::io::Read;
-    file.read_exact(&mut magic)?;
-    drop(file);
-
-    if magic[0..2] != [0x50, 0x4B] {
-        // Not a zip file — log first bytes for debugging
-        let file_size = std::fs::metadata(archive_path)?.len();
-        // Read start of file to see if it's an HTML error page
-        let preview = std::fs::read_to_string(archive_path)
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect::<String>();
-        return Err(anyhow::anyhow!(
-            "Downloaded file is not a valid zip archive (size: {} bytes, starts with: {:?}). \
-             Preview: {}",
-            file_size,
-            &magic,
-            preview
-        ));
-    }
-
-    extract_zip(archive_path, dest_dir)
-}
-
-/// Detect if a zip archive has a single top-level directory wrapping all entries.
-/// Returns 1 if yes (skip first path component), 0 if entries are at root level.
-fn detect_top_level_dir(archive: &mut zip::ZipArchive<std::fs::File>) -> usize {
-    if archive.len() == 0 {
-        return 0;
-    }
-
-    // Get the first path component of the first entry
-    let first_entry = match archive.by_index_raw(0) {
-        Ok(e) => e.name().to_string(),
-        Err(_) => return 0,
-    };
-
-    let top_dir = match first_entry.split('/').next() {
-        Some(d) if !d.is_empty() => d.to_string(),
-        _ => return 0,
-    };
-
-    // Check that ALL entries start with this same top-level directory
-    let prefix = format!("{top_dir}/");
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index_raw(i) {
-            let name = entry.name().to_string();
-            // Allow the directory entry itself (e.g. "top_dir/") or entries under it
-            if name != format!("{top_dir}") && !name.starts_with(&prefix) {
-                tracing::info!(
-                    entry = %name,
-                    expected_prefix = %prefix,
-                    "Archive has mixed top-level entries, not stripping prefix"
-                );
-                return 0;
-            }
-        }
-    }
-
-    tracing::info!(top_dir = %top_dir, "Archive has common top-level directory, stripping it");
-    1
-}
-
-/// Extract a zip archive and find the llama-server binary.
-fn extract_zip(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<PathBuf> {
-    let file = std::fs::File::open(archive_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-
-    // Detect whether the archive has a common top-level directory to strip
-    let skip_components = detect_top_level_dir(&mut archive);
-
-    // Log first few entry names for debugging
-    let sample_entries: Vec<String> = (0..archive.len().min(5))
-        .filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.name().to_string()))
-        .collect();
-    tracing::info!(
-        entries = archive.len(),
-        skip_components,
-        sample = ?sample_entries,
-        "Extracting zip archive"
-    );
-
-    let mut server_path: Option<PathBuf> = None;
-
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-
-        // Validate entry name to prevent path traversal
-        let entry_name = entry.name().to_string();
-        if entry_name.contains("..") {
-            continue;
-        }
-
-        let rel_path: String = entry_name
-            .split('/')
-            .skip(skip_components)
-            .collect::<Vec<_>>()
-            .join("/");
-
-        if rel_path.is_empty() {
-            continue;
-        }
-
-        let outpath = dest_dir.join(&rel_path);
-
-        if entry.is_dir() {
-            std::fs::create_dir_all(&outpath)?;
-        } else {
-            if let Some(parent) = outpath.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut outfile = std::fs::File::create(&outpath)?;
-            std::io::copy(&mut entry, &mut outfile)?;
-
-            // Track the llama-server binary
-            if let Some(name) = outpath.file_name() {
-                let n = name.to_string_lossy().to_lowercase();
-                if n == "llama-server" || n == "llama-server.exe" {
-                    server_path = Some(outpath.clone());
-                }
-            }
-        }
-    }
-
-    server_path
-        .ok_or_else(|| {
-            // CUDA runtime packages (cudart-*) might only contain DLLs, not llama-server.exe.
-            // Check if llama-server.exe already exists in the dest directory.
-            let existing = dest_dir.join("llama-server.exe");
-            if existing.exists() {
-                tracing::info!(
-                    "Downloaded archive didn't contain llama-server.exe, but it exists in {}",
-                    dest_dir.display()
-                );
-                return anyhow::anyhow!("__use_existing__");
-            }
-            anyhow::anyhow!("llama-server binary not found in the downloaded archive")
-        })
-        .or_else(|e| {
-            // Special case: CUDA runtime package extracted DLLs alongside existing llama-server
-            if e.to_string() == "__use_existing__" {
-                Ok(dest_dir.join("llama-server.exe"))
-            } else {
-                Err(e)
-            }
-        })
 }

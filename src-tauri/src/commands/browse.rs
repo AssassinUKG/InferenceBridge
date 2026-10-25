@@ -396,7 +396,7 @@ fn hf_api_to_hub(m: HfApiModel, authenticated: bool, readme: Option<String>) -> 
     let mut parts = m.model_id.split('/');
     let owner = parts.next().unwrap_or("HuggingFace");
     let repo_name = parts.next().unwrap_or(&m.model_id);
-    let name = repo_name.replace('-', " ").replace('_', " ");
+    let name = repo_name.replace(['-', '_'], " ");
     let supports_vision = hf_model_supports_vision(&m);
     let vision_projector = supports_vision
         .then(|| choose_remote_projector(&m.siblings, None))
@@ -1639,8 +1639,8 @@ fn content_range_matches_resume(
         range,
         Some(ParsedContentRange::Satisfied { start, end, total })
             if start == expected_start
-                && total.map_or(true, |total| end < total)
-                && content_length.map_or(true, |length| length == end - start + 1)
+                && total.is_none_or(|total| end < total)
+                && content_length.is_none_or(|length| length == end - start + 1)
     )
 }
 
@@ -2356,6 +2356,8 @@ pub async fn sync_local_model_metadata(
 /// Stream-download a GGUF file into the first configured scan directory.
 /// Emits `model-download-progress` events with live byte counts (~4/s).
 #[tauri::command]
+// Tauri commands keep flat arguments as part of the frontend IPC contract.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_hub_model(
     app: tauri::AppHandle,
     state: tauri::State<'_, SharedState>,
@@ -2570,6 +2572,8 @@ pub async fn update_hub_model_bundle(
     ))
 }
 
+// The worker receives the validated download contract as explicit fields.
+#[allow(clippy::too_many_arguments)]
 async fn download_hub_model_inner(
     app: tauri::AppHandle,
     state: SharedState,
@@ -3008,8 +3012,8 @@ async fn download_hub_model_inner(
                     .get(&download_id)
                     .is_some_and(|entry| entry.progress.status == "Pausing")
             };
-            if !paused {
-                if tokio::fs::try_exists(&partial_path).await.unwrap_or(false) {
+            if !paused
+                && tokio::fs::try_exists(&partial_path).await.unwrap_or(false) {
                     if let Err(error) = tokio::fs::remove_file(&partial_path).await {
                         tracing::warn!(
                             path = %partial_path.display(),
@@ -3049,7 +3053,6 @@ async fn download_hub_model_inner(
                         return Err("Download cancelled".to_string());
                     }
                 }
-            }
             emit_download_progress(
                 &app,
                 &state,

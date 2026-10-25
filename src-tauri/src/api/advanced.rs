@@ -530,7 +530,7 @@ pub(crate) fn search_knowledge(query: &str, top_k: usize) -> Vec<Value> {
                 })
         })
         .collect::<Vec<_>>();
-    matches.sort_by(|left, right| right.0.cmp(&left.0));
+    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     matches
         .into_iter()
         .take(top_k.clamp(1, 20))

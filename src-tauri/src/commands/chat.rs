@@ -1493,6 +1493,8 @@ async fn schedule_context_follow_up(state: SharedState, session_id: String) {
 }
 
 #[tauri::command]
+// Tauri commands keep flat arguments as part of the frontend IPC contract.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     state: tauri::State<'_, SharedState>,
     app: tauri::AppHandle,

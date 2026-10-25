@@ -406,12 +406,12 @@ pub async fn benchmark(state: &SharedState) -> Result<KnowledgeBenchmarkReport, 
     )
     .await?;
     let embedding_relevant_score = quality_vectors
-        .get(0)
+        .first()
         .zip(quality_vectors.get(1))
         .map(|(query, document)| cosine_similarity(query, document))
         .unwrap_or_default();
     let embedding_irrelevant_score = quality_vectors
-        .get(0)
+        .first()
         .zip(quality_vectors.get(2))
         .map(|(query, document)| cosine_similarity(query, document))
         .unwrap_or_default();
@@ -509,8 +509,10 @@ mod tests {
     #[test]
     fn cpu_lane_reuses_the_managed_auto_binary_without_gpu_offload() {
         let mut knowledge = KnowledgeConfig::default();
-        let mut process = ProcessConfig::default();
-        process.backend_preference = "cuda".to_string();
+        let process = ProcessConfig {
+            backend_preference: "cuda".to_string(),
+            ..Default::default()
+        };
         assert_eq!(auxiliary_backend_preference(&knowledge, &process), "auto");
 
         knowledge.gpu_layers = 12;

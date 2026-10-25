@@ -88,13 +88,13 @@ impl ModelProfileOverride {
         if let Some(value) = self.supports_parallel_tools {
             profile.supports_parallel_tools = value;
         }
-        if let Some(value) = self.default_max_output_tokens.clone() {
+        if let Some(value) = self.default_max_output_tokens {
             profile.default_max_output_tokens = value;
         }
-        if let Some(value) = self.default_context_window.clone() {
+        if let Some(value) = self.default_context_window {
             profile.default_context_window = value;
         }
-        if let Some(value) = self.max_context_window.clone() {
+        if let Some(value) = self.max_context_window {
             profile.max_context_window = value;
         }
         if let Some(value) = self.parser_type {
