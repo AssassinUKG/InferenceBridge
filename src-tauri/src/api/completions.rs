@@ -1321,8 +1321,8 @@ pub(crate) async fn resolve_loaded_model(
     let has_overrides = has_runtime_load_overrides(&requested_overrides);
     let (target_model, needs_swap, context_size) = {
         let s = state.read().await;
-        if s.image_generation_exclusive
-            .load(std::sync::atomic::Ordering::Acquire)
+        if s.gpu_ownership
+            .is_owned_by(crate::gpu_ownership::GpuWorkload::Image)
         {
             return Err(ApiErrorResponse::service_unavailable(
                 "Image generation is using the managed GPU runtime; chat will resume after model restoration.",

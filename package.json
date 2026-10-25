@@ -22,11 +22,11 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
     "autoprefixer": "^10.5.0",
-    "axios": "^1.16.0",
-    "postcss": "^8.5.14",
+    "axios": "^1.20.0",
+    "postcss": "^8.5.31",
     "tailwindcss": "^3.4.3",
     "typescript": "^5.9.3",
-    "vite": "^8.0.12"
+    "vite": "^8.3.5"
   },
   "dependencies": {
     "@tauri-apps/plugin-dialog": "2.8.2",
@@ -44,6 +44,10 @@
     "remark-math": "^6.0.0"
   },
   "overrides": {
-    "katex": "$katex"
+    "katex": "$katex",
+    "baseline-browser-mapping": "2.11.32",
+    "browserslist": "4.29.4",
+    "follow-redirects": "1.16.1",
+    "postcss-selector-parser": "7.1.7"
   }
 }

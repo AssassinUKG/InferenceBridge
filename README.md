@@ -55,7 +55,9 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
   fit, quantization quality, recommended context, architecture, sidecars, and
   live runtime state before switching.
 - Download and update managed CUDA or CPU `llama-server` builds, with a visible
-  update indicator when a newer stable llama.cpp build is available.
+  update indicator when a newer stable llama.cpp build is available. New builds
+  can first be staged in an isolated candidate slot without stopping or
+  replacing the active and rollback runtimes.
 - Match vision projectors and native/external MTP companions to the correct
   model family instead of attaching an incompatible sidecar.
 - Update chat templates, tokenizer/config metadata, processors, projectors, and
@@ -369,6 +371,9 @@ InferenceBridge stores configuration in:
 | Linux | `~/.local/share/InferenceBridge/inference-bridge.toml` |
 
 Copy [inference-bridge.example.toml](inference-bridge.example.toml) for a complete secret-free template.
+Repository and working-directory TOML files are not auto-discovered. The app-support file above is
+authoritative; CLI/development runs can explicitly opt into another fallback with
+`INFERENCE_BRIDGE_CONFIG` without allowing a checkout file to silently replace desktop settings.
 
 Minimal example:
 
@@ -394,7 +399,7 @@ threads = 0
 
 Requirements:
 
-- Rust 1.75+
+- Rust 1.99.1 (pinned by `rust-toolchain.toml`)
 - Node.js 24+
 - platform build tools for Tauri
 

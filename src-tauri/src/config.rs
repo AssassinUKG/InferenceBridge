@@ -791,11 +791,11 @@ impl AppConfig {
 
     /// Load config from the stable app support location first.
     ///
-    /// Working-directory config files are still accepted as legacy fallbacks, but
-    /// they must not override the persisted desktop settings. Release builds can
-    /// start with different current directories depending on how the exe is
-    /// launched, so prioritising `./inference-bridge.toml` makes saved network
-    /// settings appear to vanish after restart.
+    /// Repository and working-directory files are never discovered implicitly.
+    /// Release builds can start with different current directories depending on
+    /// how the exe is launched; treating a checkout file as live configuration
+    /// makes saved network settings appear to vanish after restart. CLI/dev users
+    /// can opt into a specific fallback with `INFERENCE_BRIDGE_CONFIG`.
     ///
     /// If no config file is found anywhere, falls back to defaults with
     /// auto-detected LM Studio model cache as a scan directory.
@@ -852,7 +852,7 @@ impl AppConfig {
                 .join("\n")
         );
         tracing::warn!(
-            "Create one at {} or place inference-bridge.toml in the working directory.",
+            "Create one at {} or explicitly set INFERENCE_BRIDGE_CONFIG.",
             Self::appdata_config_path().display()
         );
 
@@ -901,14 +901,12 @@ impl AppConfig {
             }
         }
 
-        let relative = PathBuf::from("inference-bridge.toml");
-        if !candidates.contains(&relative) {
-            candidates.push(relative);
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let cwd_path = cwd.join("inference-bridge.toml");
-            if !candidates.contains(&cwd_path) {
-                candidates.push(cwd_path);
+        if let Some(explicit) = std::env::var_os("INFERENCE_BRIDGE_CONFIG")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            if !candidates.contains(&explicit) {
+                candidates.push(explicit);
             }
         }
         candidates

@@ -4,6 +4,7 @@ pub mod config;
 pub mod context;
 pub mod desktop_tools;
 pub mod engine;
+pub mod gpu_ownership;
 pub mod image_generation;
 pub mod logging;
 pub mod models;
@@ -396,6 +397,7 @@ fn run_desktop(
             commands::settings::get_llama_info,
             commands::settings::list_runtime_packs,
             commands::settings::download_llama_build,
+            commands::settings::stage_llama_candidate,
             commands::settings::rollback_llama_build,
             commands::knowledge::get_knowledge_runtime_status,
             commands::knowledge::benchmark_knowledge_runtime,

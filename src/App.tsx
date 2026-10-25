@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Activity, AlertTriangle, Archive, Bell, Brain, CheckCircle2, CircleDot, Columns3, Copy, Download, FileText, GitBranch, ListTree, LoaderCircle, MessageSquare, Network, Play, Search, ShieldCheck, Square, Terminal, Wrench, X } from "lucide-react";
 import { useModel } from "./hooks/useModel";
@@ -11,17 +11,8 @@ import { AppSidebar, type AppNavId } from "./components/common/AppSidebar";
 import { CommandPalette } from "./components/common/CommandPalette";
 import { AppContextMenu } from "./components/common/AppContextMenu";
 import { Button, IconButton } from "./components/ui/Controls";
-import { ChatPanel } from "./components/Chat/ChatPanel";
-import { ModelLoadDialog, ModelSelector, type LoadDialogMode } from "./components/Model/ModelSelector";
-import { RichModelPicker } from "./components/Model/RichModelPicker";
+import type { LoadDialogMode } from "./components/Model/ModelSelector";
 import { ModelArtwork } from "./components/Model/modelPresentation";
-import { SettingsPanel } from "./components/Model/SettingsPanel";
-import { ContextPanel } from "./components/Context/ContextPanel";
-import { DebugInspector } from "./components/Debug/DebugInspector";
-import { ModelBrowser } from "./components/Model/ModelBrowser";
-import { BenchmarkPanel } from "./components/Benchmark/BenchmarkPanel";
-import { ImageJobsPanel } from "./components/Image/ImageJobsPanel";
-import { ToolAuditPanel } from "./components/Tools/ToolAuditPanel";
 import type { AppSettings, LiveStreamDelta, LiveStreamSnapshot, LoadProgress, ModelInfo, RuntimePackInfo } from "./lib/types";
 import * as api from "./lib/tauri";
 import type { DownloadProgress } from "./lib/tauri";
@@ -55,6 +46,30 @@ import {
 } from "./lib/liveStreams";
 
 type Tab = AppNavId;
+
+// Keep the conversation path eager, but defer the large operational
+// workspaces until their tab is opened. This prevents model management,
+// benchmarks, Mermaid-adjacent diagnostics, image jobs, and Settings from
+// inflating the startup bundle.
+const ModelSelector = lazy(() => import("./components/Model/ModelSelector").then((module) => ({ default: module.ModelSelector })));
+const ModelLoadDialog = lazy(() => import("./components/Model/ModelSelector").then((module) => ({ default: module.ModelLoadDialog })));
+const ChatPanel = lazy(() => import("./components/Chat/ChatPanel").then((module) => ({ default: module.ChatPanel })));
+const RichModelPicker = lazy(() => import("./components/Model/RichModelPicker").then((module) => ({ default: module.RichModelPicker })));
+const SettingsPanel = lazy(() => import("./components/Model/SettingsPanel").then((module) => ({ default: module.SettingsPanel })));
+const ContextPanel = lazy(() => import("./components/Context/ContextPanel").then((module) => ({ default: module.ContextPanel })));
+const DebugInspector = lazy(() => import("./components/Debug/DebugInspector").then((module) => ({ default: module.DebugInspector })));
+const ModelBrowser = lazy(() => import("./components/Model/ModelBrowser").then((module) => ({ default: module.ModelBrowser })));
+const BenchmarkPanel = lazy(() => import("./components/Benchmark/BenchmarkPanel").then((module) => ({ default: module.BenchmarkPanel })));
+const ImageJobsPanel = lazy(() => import("./components/Image/ImageJobsPanel").then((module) => ({ default: module.ImageJobsPanel })));
+const ToolAuditPanel = lazy(() => import("./components/Tools/ToolAuditPanel").then((module) => ({ default: module.ToolAuditPanel })));
+
+function WorkspaceFallback() {
+  return (
+    <div className="flex h-full items-center justify-center text-xs" style={{ color: "var(--text-2)" }} role="status">
+      Loading workspace…
+    </div>
+  );
+}
 
 const TAB_LABELS: Record<Tab, string> = {
   chat: "Chat",
@@ -1931,7 +1946,8 @@ function App() {
         <main className="flex min-h-0 flex-1 overflow-hidden">
         <div className="min-h-0 flex-1 overflow-hidden">
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "chat" ? "block" : "hidden"}`}>
-            <ChatPanel
+            <Suspense fallback={<WorkspaceFallback />}>
+              <ChatPanel
               messages={chat.messages}
               isStreaming={chat.isStreaming}
               streamingText={chat.streamingText}
@@ -1979,108 +1995,143 @@ function App() {
                 setActiveTab("settings");
                 window.dispatchEvent(new Event("ib-open-image-settings"));
               }}
-            />
+              />
+            </Suspense>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "browse" ? "block" : "hidden"}`}>
-            <ModelBrowser
-              models={model.models}
-              onRefresh={model.scanModels}
-              onOpenModels={() => setActiveTab("models")}
-            />
+            {activeTab === "browse" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <ModelBrowser
+                  models={model.models}
+                  onRefresh={model.scanModels}
+                  onOpenModels={() => setActiveTab("models")}
+                />
+              </Suspense>
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "benchmark" ? "block" : "hidden"}`}>
-            <BenchmarkPanel
-              models={model.models}
-              processStatus={model.processStatus}
-              focusModel={benchmarkFocus.modelName}
-              focusRequest={benchmarkFocus.request}
-            />
+            {activeTab === "benchmark" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <BenchmarkPanel
+                  models={model.models}
+                  processStatus={model.processStatus}
+                  focusModel={benchmarkFocus.modelName}
+                  focusRequest={benchmarkFocus.request}
+                />
+              </Suspense>
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "models" ? "block" : "hidden"}`}>
             <div className="box-border h-full min-h-0">
-              <ModelSelector
-                models={model.models}
-                loadedModel={model.processStatus?.model ?? null}
-                previousModel={model.processStatus?.previous_model ?? null}
-                processStatus={model.processStatus}
-                settings={settings}
-                error={model.error}
-                isLoading={model.isLoading}
-                loadProgress={model.loadProgress}
-                onUnload={model.unloadModel}
-                onSwap={model.swapModel}
-                onScan={model.scanModels}
-                onOpenSettings={() => setActiveTab("settings")}
-                onConfigureLoad={requestModelLoad}
-              />
+              {activeTab === "models" && (
+                <Suspense fallback={<WorkspaceFallback />}>
+                  <ModelSelector
+                    models={model.models}
+                    loadedModel={model.processStatus?.model ?? null}
+                    previousModel={model.processStatus?.previous_model ?? null}
+                    processStatus={model.processStatus}
+                    settings={settings}
+                    error={model.error}
+                    isLoading={model.isLoading}
+                    loadProgress={model.loadProgress}
+                    onUnload={model.unloadModel}
+                    onSwap={model.swapModel}
+                    onScan={model.scanModels}
+                    onOpenSettings={() => setActiveTab("settings")}
+                    onConfigureLoad={requestModelLoad}
+                  />
+                </Suspense>
+              )}
             </div>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "context" ? "block" : "hidden"}`}>
-            <ContextWorkspace
-              contextStatus={context}
-              processStatus={model.processStatus}
-              gpuStats={gpuStats}
-              model={loadedModelEntry}
-              onConfigureModel={(trigger) => {
-                if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
-              }}
-              onOpenBenchmarks={() => openBenchmarksForModel(loadedModelEntry)}
-              onStopGeneration={() => api.stopGeneration()}
-            />
+            {activeTab === "context" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <ContextWorkspace
+                  contextStatus={context}
+                  processStatus={model.processStatus}
+                  gpuStats={gpuStats}
+                  model={loadedModelEntry}
+                  onConfigureModel={(trigger) => {
+                    if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
+                  }}
+                  onOpenBenchmarks={() => openBenchmarksForModel(loadedModelEntry)}
+                  onStopGeneration={() => api.stopGeneration()}
+                />
+              </Suspense>
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "logs" ? "block" : "hidden"}`}>
-            <LogsWorkspace
-              snapshot={model.processStatus?.live_stream ?? null}
-              snapshots={model.processStatus?.live_streams ?? []}
-            />
+            {activeTab === "logs" && (
+              <LogsWorkspace
+                snapshot={model.processStatus?.live_stream ?? null}
+                snapshots={model.processStatus?.live_streams ?? []}
+              />
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "tools" ? "block" : "hidden"}`}>
-            <ToolAuditPanel />
+            {activeTab === "tools" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <ToolAuditPanel />
+              </Suspense>
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "images" ? "block" : "hidden"}`}>
-            <ImageJobsPanel
-              hasChatModel={hasModel}
-              onOpenSettings={() => {
-                setActiveTab("settings");
-                window.dispatchEvent(new Event("ib-open-image-settings"));
-              }}
-              onOpenChat={(sessionId) => {
-                session.setActiveId(sessionId);
-                setActiveTab("chat");
-              }}
-            />
+            {activeTab === "images" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <ImageJobsPanel
+                  hasChatModel={hasModel}
+                  onOpenSettings={() => {
+                    setActiveTab("settings");
+                    window.dispatchEvent(new Event("ib-open-image-settings"));
+                  }}
+                  onOpenChat={(sessionId) => {
+                    session.setActiveId(sessionId);
+                    setActiveTab("chat");
+                  }}
+                />
+              </Suspense>
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "debug" ? "block" : "hidden"}`}>
-            <DebugInspector
-              apiUrl={debugApiUrl}
-              processStatus={model.processStatus}
-              loadProgress={model.loadProgress}
-              models={model.models}
-              onSetApiServerRunning={model.setApiServerRunning}
-              apiAction={model.apiAction}
-              onOpenSettings={() => setActiveTab("settings")}
-              modelPickerOpen={modelPickerOpen}
-              onOpenModelPicker={openModelPicker}
-            />
+            {activeTab === "debug" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <DebugInspector
+                  apiUrl={debugApiUrl}
+                  processStatus={model.processStatus}
+                  loadProgress={model.loadProgress}
+                  models={model.models}
+                  onSetApiServerRunning={model.setApiServerRunning}
+                  apiAction={model.apiAction}
+                  onOpenSettings={() => setActiveTab("settings")}
+                  modelPickerOpen={modelPickerOpen}
+                  onOpenModelPicker={openModelPicker}
+                />
+              </Suspense>
+            )}
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "settings" ? "block" : "hidden"}`}>
-            <SettingsPanel
-              onSaved={setSettings}
-              processStatus={model.processStatus}
-              loadProgress={model.loadProgress}
-              apiAction={model.apiAction}
-              onSetApiServerRunning={model.setApiServerRunning}
-              runtimeFocusRequest={runtimeSettingsFocusRequest}
-            />
+            {activeTab === "settings" && (
+              <Suspense fallback={<WorkspaceFallback />}>
+                <SettingsPanel
+                  onSaved={setSettings}
+                  processStatus={model.processStatus}
+                  loadProgress={model.loadProgress}
+                  apiAction={model.apiAction}
+                  onSetApiServerRunning={model.setApiServerRunning}
+                  runtimeFocusRequest={runtimeSettingsFocusRequest}
+                />
+              </Suspense>
+            )}
           </div>
         </div>
         </main>
@@ -2098,54 +2149,63 @@ function App() {
         />
       </div>
 
-      <RichModelPicker
-        open={modelPickerOpen}
-        models={model.models}
-        loadedModel={loadedModelName}
-        processStatus={model.processStatus}
-        isLoading={model.isLoading}
-        loadProgress={model.loadProgress}
-        error={model.error}
-        lastUsedModel={model.lastUsedModel}
-        returnFocus={modelPickerReturnFocus.current}
-        switchingDisabledReason={chat.generationSessionId ? "Stop the current generation before switching models." : null}
-        onClose={() => setModelPickerOpen(false)}
-        onConfigureLoad={(entry) => requestModelLoad(entry, modelPickerReturnFocus.current)}
-        onOpenLibrary={() => {
-          setModelPickerOpen(false);
-          setActiveTab("models");
-        }}
-        onScan={model.scanModels}
-        onLoadLastUsedModel={() => {
-          setModelPickerOpen(false);
-          void model.loadLastUsedModel();
-        }}
-      />
+      {modelPickerOpen && (
+        <Suspense fallback={null}>
+          <RichModelPicker
+            open
+            models={model.models}
+            loadedModel={loadedModelName}
+            processStatus={model.processStatus}
+            isLoading={model.isLoading}
+            loadProgress={model.loadProgress}
+            error={model.error}
+            lastUsedModel={model.lastUsedModel}
+            returnFocus={modelPickerReturnFocus.current}
+            switchingDisabledReason={chat.generationSessionId ? "Stop the current generation before switching models." : null}
+            onClose={() => {
+              setModelPickerOpen(false);
+              window.requestAnimationFrame(() => modelPickerReturnFocus.current?.focus());
+            }}
+            onConfigureLoad={(entry) => requestModelLoad(entry, modelPickerReturnFocus.current)}
+            onOpenLibrary={() => {
+              setModelPickerOpen(false);
+              setActiveTab("models");
+            }}
+            onScan={model.scanModels}
+            onLoadLastUsedModel={() => {
+              setModelPickerOpen(false);
+              void model.loadLastUsedModel();
+            }}
+          />
+        </Suspense>
+      )}
 
       {modelLoadRequest && (
-        <ModelLoadDialog
-          key={`${modelLoadRequest.model.provider_type}:${modelLoadRequest.model.path || modelLoadRequest.model.filename}`}
-          model={modelLoadRequest.model}
-          mode={modelLoadRequest.mode}
-          loadedModel={loadedModelName}
-          processStatus={model.processStatus}
-          settings={settings}
-          isLoading={model.isLoading}
-          safeMode={modelLoadRequest.safeMode}
-          returnFocus={modelLoadRequest.returnFocus}
-          onClose={() => setModelLoadRequest(null)}
-          onOpenBenchmarks={() => {
-            const entry = modelLoadRequest.model;
-            setModelLoadRequest(null);
-            openBenchmarksForModel(entry);
-          }}
-          onSubmit={(options) => {
-            const request = modelLoadRequest;
-            setModelLoadRequest(null);
-            if (request.mode === "swap") model.swapModel(request.model.filename, options);
-            else model.loadModel(request.model.filename, options);
-          }}
-        />
+        <Suspense fallback={null}>
+          <ModelLoadDialog
+            key={`${modelLoadRequest.model.provider_type}:${modelLoadRequest.model.path || modelLoadRequest.model.filename}`}
+            model={modelLoadRequest.model}
+            mode={modelLoadRequest.mode}
+            loadedModel={loadedModelName}
+            processStatus={model.processStatus}
+            settings={settings}
+            isLoading={model.isLoading}
+            safeMode={modelLoadRequest.safeMode}
+            returnFocus={modelLoadRequest.returnFocus}
+            onClose={() => setModelLoadRequest(null)}
+            onOpenBenchmarks={() => {
+              const entry = modelLoadRequest.model;
+              setModelLoadRequest(null);
+              openBenchmarksForModel(entry);
+            }}
+            onSubmit={(options) => {
+              const request = modelLoadRequest;
+              setModelLoadRequest(null);
+              if (request.mode === "swap") model.swapModel(request.model.filename, options);
+              else model.loadModel(request.model.filename, options);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

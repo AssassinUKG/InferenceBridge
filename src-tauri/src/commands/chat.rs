@@ -413,8 +413,8 @@ async fn image_tool_final_reply(
         let app_state = state.read().await;
         app_state.image_job_queue.is_empty()
             && !app_state
-                .image_generation_exclusive
-                .load(std::sync::atomic::Ordering::Acquire)
+                .gpu_ownership
+                .is_owned_by(crate::gpu_ownership::GpuWorkload::Image)
             && app_state.loaded_model.as_deref() == Some(model_name)
     };
     if !ready {
@@ -916,8 +916,8 @@ async fn execute_desktop_tool_loop(
                 let app_state = state.read().await;
                 !app_state.image_job_queue.is_empty()
                     || app_state
-                        .image_generation_exclusive
-                        .load(std::sync::atomic::Ordering::Acquire)
+                        .gpu_ownership
+                        .is_owned_by(crate::gpu_ownership::GpuWorkload::Image)
                     || app_state.loaded_model.as_deref() != Some(request.model_name)
             };
             if image_queue_busy {
@@ -1517,8 +1517,8 @@ pub async fn send_message(
     {
         let app_state = state.read().await;
         if app_state
-            .image_generation_exclusive
-            .load(std::sync::atomic::Ordering::Acquire)
+            .gpu_ownership
+            .is_owned_by(crate::gpu_ownership::GpuWorkload::Image)
         {
             return Err(
                 "Image generation is using the GPU. Chat will resume automatically after the model is restored."

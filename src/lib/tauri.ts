@@ -275,6 +275,9 @@ export const listRuntimePacks = () =>
 export const downloadLlamaBuild = (backend: string) =>
   invoke<string>("download_llama_build", { backend });
 
+export const stageLlamaCandidate = (backend: string) =>
+  invoke<string>("stage_llama_candidate", { backend });
+
 export const rollbackLlamaBuild = () =>
   invoke<string>("rollback_llama_build");
 

@@ -14,6 +14,7 @@ use crate::config::AppConfig;
 use crate::context::tracker::ContextStatus;
 use crate::engine::process::{LaunchPreview, LlamaProcess, SamplingDefaults};
 use crate::engine::scheduler::RequestScheduler;
+use crate::gpu_ownership::GpuOwnershipArbiter;
 use crate::image_generation::queue::{
     load_recovered_records, ImageJobEvent, ImageJobRecord, QueuedImageWork,
 };
@@ -175,7 +176,7 @@ pub struct AppState {
     pub image_generation_progress: Option<ImageGenerationProgress>,
     pub image_generation_cancel: CancellationToken,
     pub image_generation_mutex: Arc<AsyncMutex<()>>,
-    pub image_generation_exclusive: Arc<AtomicBool>,
+    pub gpu_ownership: Arc<GpuOwnershipArbiter>,
     pub image_job_queue: VecDeque<QueuedImageWork>,
     pub image_job_records: VecDeque<ImageJobRecord>,
     pub image_job_revision: u64,
@@ -262,7 +263,7 @@ impl AppState {
             image_generation_progress: None,
             image_generation_cancel: CancellationToken::new(),
             image_generation_mutex: Arc::new(AsyncMutex::new(())),
-            image_generation_exclusive: Arc::new(AtomicBool::new(false)),
+            gpu_ownership: Arc::new(GpuOwnershipArbiter::default()),
             image_job_queue: VecDeque::new(),
             image_job_records,
             image_job_revision,

@@ -268,8 +268,8 @@ pub async fn update_settings(
     {
         let app_state = shared.read().await;
         if app_state
-            .image_generation_exclusive
-            .load(std::sync::atomic::Ordering::Acquire)
+            .gpu_ownership
+            .is_owned_by(crate::gpu_ownership::GpuWorkload::Image)
         {
             return Err(
                 "Wait for image generation and chat restoration to finish before changing settings"
@@ -669,6 +669,12 @@ pub struct LlamaServerInfo {
     pub previous_install: Option<download::ManagedRuntimeInstall>,
     /// Whether a complete previous runtime snapshot is ready to restore.
     pub rollback_available: bool,
+    /// Verifiable details for the isolated, non-active qualification build.
+    pub candidate_install: Option<download::ManagedRuntimeInstall>,
+    /// Candidate executable path, when the isolated slot is complete.
+    pub candidate_binary_path: Option<String>,
+    /// Whether the candidate slot contains a complete server executable.
+    pub candidate_available: bool,
 }
 
 fn managed_backend_family(
@@ -709,6 +715,14 @@ pub async fn get_llama_info(
     let install_metadata = download::ensure_current_install_metadata();
     let previous_install = download::previous_install_metadata();
     let rollback_available = download::rollback_available();
+    let candidate_install = download::candidate_install_metadata();
+    let candidate_available = download::candidate_available();
+    let candidate_binary_path = candidate_available.then(|| {
+        download::candidate_runtime_dir()
+            .join("llama-server.exe")
+            .to_string_lossy()
+            .to_string()
+    });
 
     // Check the configured backend rather than a mixed CPU/CUDA asset list.
     // A backend mismatch is an actionable repair even when the desired CUDA
@@ -735,6 +749,9 @@ pub async fn get_llama_info(
         install_metadata,
         previous_install,
         rollback_available,
+        candidate_install,
+        candidate_binary_path,
+        candidate_available,
     })
 }
 
@@ -903,6 +920,65 @@ pub async fn download_llama_build(
         tag,
         server_path.display()
     ))
+}
+
+/// Stage the newest compatible runtime in an isolated candidate directory.
+/// This deliberately leaves the active model, active binary, rollback slot,
+/// and all live settings untouched until qualification is complete.
+#[tauri::command]
+pub async fn stage_llama_candidate(
+    app: tauri::AppHandle,
+    backend: String,
+) -> Result<String, String> {
+    let pattern = match backend.to_lowercase().as_str() {
+        "cuda" => download::asset_pattern_for("cuda"),
+        "cpu" | "avx2" => download::asset_pattern_for("cpu"),
+        other => return Err(format!("Unknown backend: {other}. Use 'cuda' or 'cpu'.")),
+    };
+    let (tag, url, size) = download::find_release_asset(&pattern)
+        .await
+        .map_err(|error| format!("Failed to find {backend} candidate: {error}"))?;
+
+    let server_path = download::stage_llama_server_candidate(&app, &url, &tag, size)
+        .await
+        .map_err(|error| format!("Candidate download failed: {error}"))?;
+
+    if backend.eq_ignore_ascii_case("cuda") {
+        match download::find_cuda_runtime_asset(&tag, &url).await {
+            Ok(Some((runtime_tag, runtime_url, runtime_size))) => {
+                download::stage_llama_server_candidate(
+                    &app,
+                    &runtime_url,
+                    &runtime_tag,
+                    runtime_size,
+                )
+                .await
+                .map_err(|error| format!("Candidate CUDA runtime download failed: {error}"))?;
+            }
+            Ok(None) => tracing::debug!(%tag, "Candidate has no separate CUDA runtime package"),
+            Err(error) => {
+                return Err(format!(
+                    "Candidate server was staged, but its matching CUDA runtime could not be resolved: {error}"
+                ));
+            }
+        }
+    }
+
+    let message = format!(
+        "Staged {backend} llama.cpp {tag} candidate at {}. The active and rollback runtimes were not changed.",
+        server_path.display()
+    );
+    let _ = app.emit(
+        "model-load-progress",
+        crate::state::LoadProgress {
+            stage: "ready".to_string(),
+            message: message.clone(),
+            progress: 1.0,
+            done: true,
+            error: None,
+        },
+    );
+    Ok(message)
 }
 
 /// Restore the previously preserved managed llama.cpp runtime. The currently

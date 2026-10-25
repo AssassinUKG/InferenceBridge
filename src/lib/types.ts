@@ -740,6 +740,9 @@ export interface LlamaServerInfo {
   install_metadata: ManagedRuntimeInstall | null;
   previous_install: ManagedRuntimeInstall | null;
   rollback_available: boolean;
+  candidate_install: ManagedRuntimeInstall | null;
+  candidate_binary_path: string | null;
+  candidate_available: boolean;
 }
 
 export interface RuntimePackInfo {

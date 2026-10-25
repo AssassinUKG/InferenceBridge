@@ -178,7 +178,7 @@ fn build_launch_config(
 }
 
 async fn ensure_runtime(state: &SharedState, kind: AuxiliaryKind) -> Result<(u16, String), String> {
-    let (knowledge, process_config, process) = {
+    let (knowledge, process_config, process, gpu_ownership) = {
         let app = state.read().await;
         let process = match kind {
             AuxiliaryKind::Embedding => app.knowledge_embedding_process.clone(),
@@ -188,12 +188,33 @@ async fn ensure_runtime(state: &SharedState, kind: AuxiliaryKind) -> Result<(u16
             app.config.knowledge.clone(),
             app.config.process.clone(),
             process,
+            app.gpu_ownership.clone(),
         )
     };
     if !knowledge.enabled {
         return Err("The dedicated knowledge runtime is disabled".to_string());
     }
     let launch = build_launch_config(&knowledge, &process_config, kind)?;
+    let mut gpu_claim = if launch.gpu_layers != 0 {
+        Some(
+            gpu_ownership
+                .claim(
+                    crate::gpu_ownership::GpuWorkload::Knowledge,
+                    &[
+                        crate::gpu_ownership::GpuWorkload::Idle,
+                        crate::gpu_ownership::GpuWorkload::Knowledge,
+                    ],
+                    None,
+                )
+                .map_err(|error| {
+                    format!(
+                        "{error}. Set Knowledge GPU layers to 0 to keep this lane in system RAM, or unload the current GPU workload first."
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let expected = filename(&launch.model_path);
     let timeout = Duration::from_secs(process_config.model_load_timeout_secs.clamp(30, 600));
     let mut process = process.lock().await;
@@ -201,6 +222,9 @@ async fn ensure_runtime(state: &SharedState, kind: AuxiliaryKind) -> Result<(u16
         && process.current_model() == Some(expected.as_str())
         && process.check_health().await
     {
+        if let Some(claim) = gpu_claim.as_mut() {
+            claim.commit();
+        }
         return Ok((process.port(), expected));
     }
     if !process_config.llama_server_path.trim().is_empty() {
@@ -218,6 +242,9 @@ async fn ensure_runtime(state: &SharedState, kind: AuxiliaryKind) -> Result<(u16
         ));
     }
     process.set_state_running();
+    if let Some(claim) = gpu_claim.as_mut() {
+        claim.commit();
+    }
     Ok((process.port(), expected))
 }
 
@@ -482,15 +509,17 @@ pub async fn benchmark(state: &SharedState) -> Result<KnowledgeBenchmarkReport, 
 }
 
 pub async fn shutdown(state: &SharedState) {
-    let (embedding, reranker) = {
+    let (embedding, reranker, gpu_ownership) = {
         let app = state.read().await;
         (
             app.knowledge_embedding_process.clone(),
             app.knowledge_reranker_process.clone(),
+            app.gpu_ownership.clone(),
         )
     };
     let _ = embedding.lock().await.shutdown().await;
     let _ = reranker.lock().await.shutdown().await;
+    gpu_ownership.release_if(crate::gpu_ownership::GpuWorkload::Knowledge);
 }
 
 #[cfg(test)]

@@ -1,14 +1,44 @@
 # InferenceBridge — FIXES-RECENT
 
 Date: 2026-10-25  
-Status: **PLAN ONLY — USER REVIEW REQUIRED BEFORE IMPLEMENTATION**
+Status: **SOURCE UPDATE IMPLEMENTED — LIVE RUNTIME QUALIFICATION STILL REQUIRED**
+
+## Implementation result (2026-10-25)
+
+The source-controlled and safely testable work in this document has been implemented on
+`codex/ib-recent-updates`. The pre-existing working tree was preserved first in checkpoint commit
+`ebbe94b` and rollback branch `codex/ib-recent-checkpoint`. No Local AppData/Roaming configuration,
+credential, model, active runtime, rollback runtime, database, or generated evidence was changed.
+
+Completed in independently revertible commits:
+
+- `f8535ec` — patched Markdown/Math/Mermaid dependencies and hostile-rendering coverage.
+- `5dcd9e6` — pinned the known-good toolchain and added npm/Rust advisory CI gates.
+- `8deb587` — exact reviewed cross-client aliases, content/profile identity binding, and coded auth
+  and Runtime Doctor diagnostics.
+- `a40b2c9` — coordinated Tauri 2.12.3 candidate and successful Windows release build.
+- `460d6a8` — Rust 1.99.1 qualification, strict Clippy, formatting, and locked tests.
+
+The final product slice adds the shared GPU owner, isolated llama.cpp candidate slot,
+configuration-discovery hygiene, scroll containment, and UI code splitting. The complete final
+suite below passed before this slice was committed.
+
+What remains intentionally external/live rather than silently claimed complete:
+
+- Download and repeatedly qualify the isolated llama.cpp candidate against the full matrix. The
+  official llama.cpp release channel currently uses `bNNNN` tags (the latest observed during this
+  update was `b11873`), not a `v0.7.0` release tag. The source now stages the selected compatible
+  release into `bin-candidate`; it does not promote it automatically.
+- Run authenticated live health/models/chat/stream/cancel/load/unload tests from HelixClaw and
+  Mauler, and store Mauler's matching credential through Mauler's own secret mechanism.
+- Run real-model 65K/96K/131K quality repetitions and the live IDA/Burp vision and reference-edit
+  swap/cancel/restore matrix. Unit/build coverage cannot substitute for those GPU tests.
 
 ## Purpose
 
-This is the staged, reversible update plan for InferenceBridge and its managed inference runtimes.
-It records the security fixes, dependency candidates, model/runtime qualification, and remaining
-features found in the 2026-10-25 audit. No phase may modify the active application configuration or
-replace the working runtime until the user approves it.
+This document is now both the staged plan and the implementation/qualification record for the
+2026-10-25 audit. Source changes remain reversible, and no phase may modify the active application
+configuration or replace the working runtime without an explicit promotion step.
 
 ## User settings that must remain unchanged
 
@@ -28,14 +58,15 @@ version requires a migration, present an exact field-by-field diff and obtain se
 
 ## Current verified baseline
 
-- Repository branch: `master`.
+- Implementation branch: `codex/ib-recent-updates` (baseline was `master`).
 - Last committed baseline observed: `cb07fc4047ea7bd655101e883b4bda698d687d8f`.
 - Working tree at audit time: 83 modified/staged entries and 18 untracked entries. Treat them as
   user work.
-- Frontend/Node tests: 110 passed.
-- Rust tests: 430 passed.
-- Production frontend build passed. The main JavaScript chunk was approximately 1.49 MB before
-  compression and should eventually be split, but this is not a release blocker.
+- Frontend/Node tests: 114 passed after the security and scroll additions.
+- Rust tests: 438 passed after the GPU-owner and candidate-slot tests.
+- Production frontend build passed. The startup chunk fell from approximately 1.49 MB to 311 KB;
+  heavy workspaces are lazy chunks. Chat is a separate approximately 589 KB chunk and Mermaid's
+  optional ELK renderer remains a separate approximately 1.47 MB on-demand chunk.
 - Live API smoke was skipped because InferenceBridge was not running during the audit.
 - Managed llama.cpp current slot: b11218 (`33c923db1`). The directory named `bin-previous` contains
   b11379, which is newer than the active build; retain it until the rollback/candidate naming is
@@ -61,7 +92,7 @@ Any further deletion requires an explicit target list and approval.
 
 ## Immediate issues
 
-### IB1 — Protect the dirty working tree
+### IB1 — Protect the dirty working tree — **complete**
 
 Before an update:
 
@@ -71,7 +102,7 @@ Before an update:
    test commands without copying secrets into the repository.
 4. Retain the current executable/runtime as a rollback slot throughout every candidate phase.
 
-### IB2 — Fix critical frontend dependency advisories
+### IB2 — Fix critical frontend dependency advisories — **complete**
 
 The production tree resolved DOMPurify 3.4.12 and vulnerable KaTeX versions. The audit reported six
 production findings: one critical, one moderate, and four low.
@@ -89,7 +120,7 @@ Plan:
 Acceptance: no high/critical production advisories and no raw or sanitized model output can execute
 script/event/navigation payloads in the WebView.
 
-### IB3 — Repair cross-app model identity contracts
+### IB3 — Repair cross-app model identity contracts — **source complete; live clients pending**
 
 - HelixClaw expects an exact Qwen3.5 4B fast-model filename that is absent from the configured scan
   directory.
@@ -104,7 +135,7 @@ Plan:
    cancellation, unload, and restoration for every alias.
 4. Make readiness bind to the effective model/profile/hash, not only a display name.
 
-### IB4 — Preserve authentication compatibility
+### IB4 — Preserve authentication compatibility — **IB complete; Mauler secret/live tests pending**
 
 The live server has an API key. HelixClaw has a matching configured credential; Mauler currently has
 no stored `inference-bridge` key or environment-key mapping.
@@ -120,7 +151,7 @@ Plan:
 
 ## Dependency and runtime update phases
 
-### Phase IB-A — Pin and audit the existing toolchain
+### Phase IB-A — Pin and audit the existing toolchain — **complete**
 
 - Add a repository `rust-toolchain.toml` so local builds and CI do not drift with `stable`.
 - Add Rust advisory scanning (`cargo audit` or `cargo deny`) and production `npm audit` to CI.
@@ -129,7 +160,7 @@ Plan:
 
 The initial pin should match the known-good compiler. A Rust 1.99.1 bump is a separate phase.
 
-### Phase IB-B — Tauri 2.12 candidate
+### Phase IB-B — Tauri 2.12 candidate — **build-qualified; live UI smoke pending**
 
 Update the coordinated Tauri set rather than mixing versions:
 
@@ -146,17 +177,19 @@ Verification:
   model load/unload, cancellation, updater/restart, and clean shutdown.
 - Confirm no existing live setting is rewritten simply by launching the new build.
 
-### Phase IB-C — Rust 1.99.1 candidate
+### Phase IB-C — Rust 1.99.1 candidate — **build/test-qualified; live smoke pending**
 
 After Tauri is stable, change only the compiler pin and CI reference. Run formatting, Clippy,
 locked builds/tests, Windows packaging, and the live application smoke. Keep this revertable without
 reverting the Tauri security/dependency work.
 
-### Phase IB-D — llama.cpp v0.7.0 candidate
+### Phase IB-D — isolated current llama.cpp candidate — **staging implemented; qualification pending**
 
-Do not overwrite b11218. Install v0.7.0 in a new candidate slot and keep both existing binaries.
-The release changes chat-session parsing, part-based formatted output, prompt-cache behaviour, the
-default port, multimodal/MTP handling, and other server contracts.
+Do not overwrite b11218. Settings can now stage the newest compatible official `bNNNN` release in
+`bin-candidate` while keeping the active and previous binaries. The former `v0.7.0` label was not an
+official llama.cpp release tag and has been corrected. Candidate metadata records the server/CUDA
+assets, hashes, backend flavour, install time, and probed flags. Promotion is deliberately absent
+until the qualification matrix passes.
 
 Qualification matrix:
 
@@ -186,12 +219,14 @@ blocking regression.
   off until separately qualified.
 - Complete real synthesis, contradiction, and coding repetitions at 65K, 96K, and 131K. Synthetic
   marker recall is not sufficient.
-- Add a single GPU ownership arbiter for LLM, image, embedding/reranking, ASR, and TTS loads. Queue or
-  explicitly swap workloads; do not let independent features race for 24 GB VRAM.
+- [x] Add a single typed GPU ownership arbiter for LLM, image, embedding/reranking, ASR, and TTS
+  lanes. LLM/image transitions are explicit swaps; GPU-backed knowledge cannot steal a resident
+  workload and its error recommends the existing CPU/system-RAM lane. ASR/TTS owner identities are
+  reserved before those product surfaces are implemented.
 - Preserve the user's active image-generation settings. Certify reference editing and
   swap/cancel/restore before promoting the new image runtime.
 
-## Configuration and state hygiene — review only
+## Configuration and state hygiene — source review complete; live files untouched
 
 The repository config, Local AppData config, old Roaming config, and Mauler smoke fixture disagree on
 ports/defaults. The live Local AppData values remain authoritative.
@@ -205,15 +240,22 @@ Proposed review process:
 5. Keep saved API/Hugging Face tokens only if required; any rotation/clearing is a separate user
    decision.
 
+Repository and current-working-directory TOML files are no longer auto-discovered. The canonical
+app-support config remains first, legacy OS app-support paths remain read-only fallbacks, and an
+alternate development config now requires explicit `INFERENCE_BRIDGE_CONFIG`. The tracked example
+is labelled as non-discovered and secret-free. No live file was archived, merged, or rewritten.
+
 ## Remaining product work
 
 - Finish long-context quality certification.
 - Complete the image reference-edit and restore certification.
 - Implement ASR/TTS UI only after shared GPU ownership exists.
 - Consider FLUX.2 Klein only as an optional benchmark, not an automatic replacement.
-- Code-split the heavy UI, especially Mermaid/model-management paths, after security and runtime
-  work is stable.
-- Continue splitting very large Rust control modules in behaviour-preserving slices with tests.
+- [x] Code-split the heavy UI. Startup is approximately 311 KB and operational workspaces/chat are
+  lazy chunks; Mermaid renderers remain on demand.
+- [x] Begin the next behaviour-preserving Rust slice with the standalone typed GPU ownership module
+  and focused transition/conflict tests. Further control-module splitting remains incremental work,
+  not a release-blocking bulk rewrite.
 
 ## Required final verification
 
@@ -228,25 +270,40 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 npm run tauri build
 ```
 
+Final source verification on 2026-10-25:
+
+- `npm ci`: 369 packages installed from the lockfile; zero reported vulnerabilities.
+- `npm audit` and `npm audit --omit=dev`: zero reported vulnerabilities.
+- `npm test`: 114 frontend/Node tests passed; live API smoke was correctly skipped because no
+  running API URL was supplied.
+- `npm run build`: passed under Vite 8.3.5; the startup chunk is 311.01 KB and heavy optional
+  Mermaid/ELK renderers remain lazy chunks.
+- Rust formatting and strict all-target Clippy (`-D warnings`): passed.
+- `cargo test --locked`: 438 tests passed, zero failed.
+- `npm run tauri build`: passed under Rust 1.99.1 and produced the release executable at
+  `src-tauri/target/release/inference-bridge.exe`.
+
 Then run authenticated live API, model, image, cancellation, swap/restore, and both-client
-compatibility matrices. Redact credentials from all recorded evidence.
+compatibility matrices. Redact credentials from all recorded evidence. These live checks remain
+the production-qualification boundary and are not represented as passing below until actually run.
 
 ## Explicitly out of scope until separately approved
 
 - Changing port 8804, `0.0.0.0`, local/LAN exposure, CORS, or authentication values.
 - Changing model-autoload, desktop full-access, roots, saved tokens, or image defaults.
 - Deleting complete models, rollback runtimes, live configs, backups, databases, or evidence.
-- Promoting llama.cpp v0.7.0 without the qualification matrix.
+- Promoting any staged llama.cpp `bNNNN` candidate without the qualification matrix.
 - Bulk-updating all Rust/npm dependencies in one commit.
 
 ## Approval checklist
 
-- [ ] Checkpoint/backup method approved.
-- [ ] Frontend security dependency patch approved.
-- [ ] Cross-app model alias strategy approved.
-- [ ] Mauler authentication repair approved.
-- [ ] Tauri 2.12 candidate approved.
-- [ ] Rust 1.99.1 candidate approved.
-- [ ] llama.cpp v0.7.0 candidate and qualification window approved.
-- [ ] Config/archive decisions approved separately.
+- [x] Checkpoint/backup created and verified.
+- [x] Frontend security dependency patch implemented and tested.
+- [x] Cross-app exact model alias strategy implemented and tested.
+- [ ] Mauler credential storage and authenticated live test (external client action).
+- [x] Tauri 2.12 source/build candidate qualified.
+- [x] Rust 1.99.1 source/build candidate qualified.
+- [x] Isolated llama.cpp candidate-slot workflow implemented.
+- [ ] Candidate download, full runtime matrix, and promotion decision.
+- [x] Repository config discovery made safe; no live config/archive mutation performed.
 

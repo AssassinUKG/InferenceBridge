@@ -1085,6 +1085,9 @@ fn clear_runtime_after_backend_exit(
     state: &mut crate::state::AppState,
     error_message: Option<String>,
 ) {
+    state
+        .gpu_ownership
+        .release_if(crate::gpu_ownership::GpuWorkload::Llm);
     if let Some(loaded) = state.loaded_model.take() {
         state.previous_model = Some(loaded);
     }
@@ -1525,17 +1528,25 @@ async fn backend_load_model_with_overrides_internal(
         s.model_load_mutex.clone()
     };
     let _load_guard = load_mutex.lock().await;
-    {
+    let gpu_ownership = {
         let s = state.read().await;
-        if s.image_generation_exclusive
-            .load(std::sync::atomic::Ordering::Acquire)
-            && !image_restore
-        {
-            return Err(
-                "The GPU is reserved for image generation and chat restoration".to_string(),
-            );
-        }
-    }
+        s.gpu_ownership.clone()
+    };
+    let allowed_owners = if image_restore {
+        &[
+            crate::gpu_ownership::GpuWorkload::Idle,
+            crate::gpu_ownership::GpuWorkload::Llm,
+            crate::gpu_ownership::GpuWorkload::Image,
+        ][..]
+    } else {
+        &[
+            crate::gpu_ownership::GpuWorkload::Idle,
+            crate::gpu_ownership::GpuWorkload::Llm,
+        ][..]
+    };
+    let mut gpu_claim = gpu_ownership
+        .claim(crate::gpu_ownership::GpuWorkload::Llm, allowed_owners, None)
+        .map_err(|error| error.to_string())?;
 
     // Cancel any active inference before starting a new load.
     {
@@ -2122,6 +2133,7 @@ async fn backend_load_model_with_overrides_internal(
             restore_snapshot,
         )
         .await;
+        gpu_claim.commit();
         return Ok(model_filename);
     }
 
@@ -2492,6 +2504,7 @@ async fn backend_load_model_with_overrides_internal(
     )
     .await;
     tracing::info!("{result}");
+    gpu_claim.commit();
     Ok(result)
 }
 

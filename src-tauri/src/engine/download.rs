@@ -103,6 +103,7 @@ fn cache_release_error(
 const VERSION_FILE: &str = "llama-server.version";
 const INSTALL_METADATA_FILE: &str = "llama-server.install.json";
 const PREVIOUS_RUNTIME_DIR: &str = "bin-previous";
+const CANDIDATE_RUNTIME_DIR: &str = "bin-candidate";
 const ROLLBACK_SWAP_DIR: &str = "bin-rollback-swap";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -274,6 +275,10 @@ pub fn previous_runtime_dir() -> PathBuf {
     managed_runtime_sibling(PREVIOUS_RUNTIME_DIR)
 }
 
+pub fn candidate_runtime_dir() -> PathBuf {
+    managed_runtime_sibling(CANDIDATE_RUNTIME_DIR)
+}
+
 fn rollback_swap_dir() -> PathBuf {
     managed_runtime_sibling(ROLLBACK_SWAP_DIR)
 }
@@ -322,6 +327,14 @@ pub fn ensure_current_install_metadata() -> Option<ManagedRuntimeInstall> {
 
 pub fn previous_install_metadata() -> Option<ManagedRuntimeInstall> {
     read_install_metadata_from(&previous_runtime_dir())
+}
+
+pub fn candidate_install_metadata() -> Option<ManagedRuntimeInstall> {
+    read_install_metadata_from(&candidate_runtime_dir())
+}
+
+pub fn candidate_available() -> bool {
+    candidate_runtime_dir().join("llama-server.exe").is_file()
 }
 
 pub fn rollback_available() -> bool {
@@ -711,17 +724,50 @@ pub async fn download_llama_server(
     tag: &str,
     total_size: u64,
 ) -> anyhow::Result<PathBuf> {
+    download_llama_server_to(app, url, tag, total_size, RuntimeInstallTarget::Active).await
+}
+
+/// Download a runtime into an isolated candidate slot. The active and rollback
+/// directories are never stopped, replaced, or renamed by this operation.
+pub async fn stage_llama_server_candidate(
+    app: &tauri::AppHandle,
+    url: &str,
+    tag: &str,
+    total_size: u64,
+) -> anyhow::Result<PathBuf> {
+    download_llama_server_to(app, url, tag, total_size, RuntimeInstallTarget::Candidate).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeInstallTarget {
+    Active,
+    Candidate,
+}
+
+async fn download_llama_server_to(
+    app: &tauri::AppHandle,
+    url: &str,
+    tag: &str,
+    total_size: u64,
+    target: RuntimeInstallTarget,
+) -> anyhow::Result<PathBuf> {
     use futures_util::StreamExt;
     use reqwest::header::{CONTENT_LENGTH, RANGE};
     use std::io::{Seek, SeekFrom, Write};
 
-    let dir = LlamaProcess::managed_binary_dir();
+    let dir = match target {
+        RuntimeInstallTarget::Active => LlamaProcess::managed_binary_dir(),
+        RuntimeInstallTarget::Candidate => candidate_runtime_dir(),
+    };
     std::fs::create_dir_all(&dir)?;
 
     let download_name = safe_download_name(url, tag);
     let temp_file = dir.join(format!("{download_name}.part"));
     let complete_file = dir.join(format!("{download_name}.download"));
-    let stage_dir = managed_runtime_sibling("bin-install-staging");
+    let stage_dir = managed_runtime_sibling(match target {
+        RuntimeInstallTarget::Active => "bin-install-staging",
+        RuntimeInstallTarget::Candidate => "bin-candidate-staging",
+    });
     let _ = std::fs::remove_file(&complete_file);
 
     let client = reqwest::Client::builder()
@@ -901,7 +947,9 @@ pub async fn download_llama_server(
 
     if !is_cuda_runtime {
         wait_for_managed_binary_release(app, &dir).await?;
-        preserve_previous_runtime(&dir, tag)?;
+        if target == RuntimeInstallTarget::Active {
+            preserve_previous_runtime(&dir, tag)?;
+        }
         let version_path = stage_dir.join(VERSION_FILE);
         std::fs::write(version_path, tag)?;
         let server_asset = asset_name_from_url(url);
@@ -934,14 +982,19 @@ pub async fn download_llama_server(
     tracing::info!(
         path = %dir.join("llama-server.exe").display(),
         version = %tag,
-        "llama-server downloaded and installed"
+        candidate = target == RuntimeInstallTarget::Candidate,
+        "llama-server downloaded and prepared"
     );
 
     let _ = app.emit(
         "model-load-progress",
         crate::state::LoadProgress {
             stage: "downloading".to_string(),
-            message: format!("Finalizing llama-server {tag} install..."),
+            message: if target == RuntimeInstallTarget::Candidate {
+                format!("Finalizing isolated llama-server {tag} candidate...")
+            } else {
+                format!("Finalizing llama-server {tag} install...")
+            },
             progress: 0.95,
             done: false,
             error: None,
@@ -1162,10 +1215,11 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_pattern_for, cuda_package_flavor, file_is_locked, find_matching_asset,
-        find_preferred_release_asset, matching_cuda_runtime_asset, release_is_newer, GithubAsset,
-        GithubRelease,
+        asset_pattern_for, candidate_runtime_dir, cuda_package_flavor, file_is_locked,
+        find_matching_asset, find_preferred_release_asset, matching_cuda_runtime_asset,
+        previous_runtime_dir, release_is_newer, GithubAsset, GithubRelease,
     };
+    use crate::engine::process::LlamaProcess;
 
     fn asset(name: &str) -> GithubAsset {
         GithubAsset {
@@ -1178,6 +1232,17 @@ mod tests {
     #[test]
     fn newer_llama_build_is_an_update() {
         assert!(release_is_newer(Some("b9968"), "b9983"));
+    }
+
+    #[test]
+    fn candidate_runtime_is_isolated_from_active_and_rollback_slots() {
+        let candidate = candidate_runtime_dir();
+        assert_eq!(
+            candidate.file_name().and_then(|name| name.to_str()),
+            Some("bin-candidate")
+        );
+        assert_ne!(candidate, LlamaProcess::managed_binary_dir());
+        assert_ne!(candidate, previous_runtime_dir());
     }
 
     #[test]

@@ -6,6 +6,8 @@
 # Linux:   ~/.local/share/InferenceBridge/inference-bridge.toml
 #
 # Do not put real tokens or secrets in this example file.
+# This repository file is never auto-discovered. To use a different explicit
+# CLI/dev config without replacing desktop settings, set INFERENCE_BRIDGE_CONFIG.
 
 [server]
 port = 8800

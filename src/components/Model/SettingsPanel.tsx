@@ -323,6 +323,7 @@ function RuntimeManager({
   loadProgress,
   onRefresh,
   onInstall,
+  onStageCandidate,
   onRollback,
 }: {
   settings: AppSettings;
@@ -341,6 +342,7 @@ function RuntimeManager({
   loadProgress: LoadProgress | null;
   onRefresh: () => void;
   onInstall: (backend: string) => void;
+  onStageCandidate: (backend: string) => void;
   onRollback: () => void;
 }) {
   const selectedBackend = settings.backend_preference === "cpu" ? "cpu" : "cuda";
@@ -485,6 +487,22 @@ function RuntimeManager({
               </div>
             </div>
           )}
+          {llamaInfo?.candidate_available && llamaInfo.candidate_install && (
+            <div
+              className="mb-2 rounded px-3 py-2.5 text-xs"
+              style={{ background: "rgba(34,211,238,0.06)", border: "1px solid rgba(34,211,238,0.2)", color: "var(--text-1)" }}
+            >
+              <div className="font-semibold" style={{ color: "#22d3ee" }}>
+                Isolated candidate · {llamaInfo.candidate_install.tag} · {llamaInfo.candidate_install.backend_flavor}
+              </div>
+              <div className="mt-1 break-all" style={{ color: "var(--text-2)" }}>
+                {llamaInfo.candidate_binary_path}
+              </div>
+              <div className="mt-1">
+                Not active. Use this slot for the compatibility matrix; promotion remains a separate reviewed action.
+              </div>
+            </div>
+          )}
           <div className="mb-2 grid gap-2 md:grid-cols-[1fr_180px]">
             <input
               value={runtimeSearch}
@@ -514,6 +532,7 @@ function RuntimeManager({
             ) : (
               rows.map((pack, index) => {
                 const installing = downloadingBackend === pack.backend;
+                const staging = downloadingBackend === `candidate:${pack.backend}`;
                 const isAheadOfStable =
                   !!pack.installed_version &&
                   !!pack.latest_version &&
@@ -545,7 +564,7 @@ function RuntimeManager({
                         ) : pack.latest_version ? (
                           <div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>{pack.latest_version} release asset ready</div>
                         ) : null}
-                        {installing && activeDownload && (
+                        {(installing || staging) && activeDownload && (
                           <div className="mt-2">
                             <div className="h-1.5 overflow-hidden rounded" style={{ background: "rgba(255,255,255,0.08)" }}>
                               <div className="h-full rounded transition-all" style={{ width: `${Math.max(4, Math.round((loadProgress?.progress ?? 0) * 100))}%`, background: "#22d3ee" }} />
@@ -560,14 +579,25 @@ function RuntimeManager({
                         ) : isLatest ? (
                           <span className="text-xs font-semibold" style={{ color: "#34d399" }}>Latest version</span>
                         ) : pack.available ? (
-                          <button
-                            onClick={() => onInstall(pack.backend)}
-                            disabled={!!downloadingBackend}
-                            className="rounded px-3 py-2 text-xs font-semibold transition"
-                            style={{ background: "#3b82f6", color: "#fff", border: "none", cursor: downloadingBackend ? "not-allowed" : "pointer", opacity: downloadingBackend && !installing ? 0.55 : 1 }}
-                          >
-                            {installing ? "Installing..." : `${installLabel}${pack.size_bytes ? `  ${formatBytes(pack.size_bytes)}` : ""}`}
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => onStageCandidate(pack.backend)}
+                              disabled={!!downloadingBackend}
+                              className="rounded px-3 py-2 text-xs font-semibold transition"
+                              style={{ background: "rgba(34,211,238,0.12)", color: "#67e8f9", border: "1px solid rgba(34,211,238,0.24)", cursor: downloadingBackend ? "not-allowed" : "pointer" }}
+                              title="Download to the isolated qualification slot without stopping or replacing the active runtime"
+                            >
+                              {staging ? "Staging..." : "Stage candidate"}
+                            </button>
+                            <button
+                              onClick={() => onInstall(pack.backend)}
+                              disabled={!!downloadingBackend}
+                              className="rounded px-3 py-2 text-xs font-semibold transition"
+                              style={{ background: "#3b82f6", color: "#fff", border: "none", cursor: downloadingBackend ? "not-allowed" : "pointer", opacity: downloadingBackend && !installing ? 0.55 : 1 }}
+                            >
+                              {installing ? "Installing..." : `${installLabel}${pack.size_bytes ? `  ${formatBytes(pack.size_bytes)}` : ""}`}
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-xs" style={{ color: "var(--text-2)" }}>Unavailable</span>
                         )}
@@ -966,6 +996,33 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
       void emit("runtime-operation-notice", {
         tone: "error",
         title: "Runtime update failed",
+        message,
+        action: "settings",
+      }).catch(() => {});
+    } finally {
+      setDownloadingBackend(null);
+    }
+  };
+
+  const handleStageCandidate = async (backend: string) => {
+    setDownloadingBackend(`candidate:${backend}`);
+    setDownloadStatus(`Staging ${backend.toUpperCase()} candidate without changing the active runtime...`);
+    try {
+      const result = await api.stageLlamaCandidate(backend);
+      setDownloadStatus(result);
+      await Promise.all([loadLlamaInfo(), loadRuntimePacks()]);
+      void emit("runtime-operation-notice", {
+        tone: "success",
+        title: "Runtime candidate staged",
+        message: result,
+        action: "settings",
+      }).catch(() => {});
+    } catch (candidateError) {
+      const message = `Error: ${String(candidateError)}`;
+      setDownloadStatus(message);
+      void emit("runtime-operation-notice", {
+        tone: "error",
+        title: "Candidate staging failed",
         message,
         action: "settings",
       }).catch(() => {});
@@ -2022,6 +2079,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
           loadProgress={loadProgress}
           onRefresh={() => void handleUpdate()}
           onInstall={(backend) => void handleDownload(backend)}
+          onStageCandidate={(backend) => void handleStageCandidate(backend)}
           onRollback={() => void handleRollback()}
         />
         </div>

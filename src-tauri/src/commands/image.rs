@@ -1,6 +1,4 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -9,6 +7,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::gpu_ownership::GpuWorkload;
 use crate::image_generation::queue::{
     persist_queue_snapshot, recompute_queue_positions, trim_terminal_history, ImageJobEvent,
     ImageJobRecord, ImageQueueSnapshot, QueuedImageWork,
@@ -1102,7 +1101,7 @@ async fn verify_image_swap_restoration(
     if app_state.active_generation.is_some() {
         return Err("a chat generation was left active".to_string());
     }
-    if app_state.image_generation_exclusive.load(Ordering::Acquire) {
+    if app_state.gpu_ownership.is_owned_by(GpuWorkload::Image) {
         return Err("the image GPU reservation was not released".to_string());
     }
     Ok(())
@@ -1190,12 +1189,12 @@ async fn generate_image_inner_with_job_id(
     cancel: CancellationToken,
     cooldown_before_start: bool,
 ) -> Result<ImageGenerationResult, String> {
-    let (image_mutex, model_mutex, exclusive) = {
+    let (image_mutex, model_mutex, gpu_ownership) = {
         let app_state = shared_state.read().await;
         (
             app_state.image_generation_mutex.clone(),
             app_state.model_load_mutex.clone(),
-            app_state.image_generation_exclusive.clone(),
+            app_state.gpu_ownership.clone(),
         )
     };
 
@@ -1255,13 +1254,16 @@ async fn generate_image_inner_with_job_id(
             .as_ref()
             .and(app_state.last_model_restore.clone())
     };
-    if exclusive
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("The GPU is already reserved for image generation".to_string());
-    }
-    let _exclusive_guard = ImageExclusiveGuard(exclusive);
+    // Image work is an explicit swap from an idle or resident chat-model lane.
+    // The claim releases to idle unless exact chat restoration changes the
+    // owner back to LLM before this guard drops.
+    let _gpu_claim = gpu_ownership
+        .claim(
+            GpuWorkload::Image,
+            &[GpuWorkload::Idle, GpuWorkload::Llm],
+            Some(GpuWorkload::Idle),
+        )
+        .map_err(|error| error.to_string())?;
     drop(model_barrier);
 
     if persist_user_turn {
@@ -1441,14 +1443,6 @@ async fn generate_image_inner_with_job_id(
         }
     }
     Ok(final_result)
-}
-
-struct ImageExclusiveGuard(Arc<AtomicBool>);
-
-impl Drop for ImageExclusiveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 struct TemporaryReferenceImage {
