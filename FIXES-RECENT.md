@@ -58,10 +58,20 @@ Live checks completed against port 8804 and active llama.cpp b11218:
   `HELIX_IB_OK`. HelixClaw's selected agent requested its configured 35K context temporarily, and
   IB was restored to 32,768 afterward. The tested HelixClaw binary does not discover the existing
   config without that explicit environment path, which remains a HelixClaw-side follow-up.
-- Mauler's presence-only inspection confirms the provider points to
-  `http://127.0.0.1:8804/v1`, `api_key_env` is empty, and its secret store contains only
-  `openrouter`. No IB credential was read into output, copied, logged, or stored. Its authenticated
-  client test therefore remains correctly blocked on explicit credential-transfer approval.
+- After explicit approval, the existing IB credential was copied without printing it into Mauler's
+  provider secret store under `inference-bridge`. The previous secret file is preserved as
+  `provider-secrets.json.bak-20261025-201045`; IB authentication and every protected live setting
+  remained unchanged.
+- Mauler's real `llamacpp` client initially proved the stored credential was present but returned
+  HTTP 401 because that constructor bypassed the provider-secret resolver. The constructor now uses
+  the same environment-first/stored-secret resolution path as the other clients, with a regression
+  test for both stored-secret use and environment precedence. The full backend package passed and
+  `build/bin/TheMauler.exe` was rebuilt.
+- The authenticated Mauler-to-IB smoke then passed model discovery (six models), exact NanoCyber
+  model reuse at 32,768 context, streamed text (`MAULER_IB_OK`), cancellation, and vision using the
+  same 267,517-byte screenshot. Through Mauler's multimodal message path NanoCyber identified the
+  application and the vertically clipped `Compaction and Pressure` area. No credential value was
+  logged or included in test output.
 
 Still requiring operator-visible or separately authorised evidence:
 
@@ -70,8 +80,6 @@ Still requiring operator-visible or separately authorised evidence:
   is not represented as completed automatically.
 - Send representative IDA Pro and Burp Suite screenshots through the normal Chat attachment path:
   `+` (Add to chat) → `Attach image`.
-- Complete Mauler credential transfer and its authenticated provider smoke only after exact user
-  approval.
 - Run the long-context quality repetitions and isolated llama.cpp candidate matrix before any
   candidate promotion.
 
@@ -81,8 +89,8 @@ What remains intentionally external/live rather than silently claimed complete:
   official llama.cpp release channel currently uses `bNNNN` tags (the latest observed during this
   update was `b11873`), not a `v0.7.0` release tag. The source now stages the selected compatible
   release into `bin-candidate`; it does not promote it automatically.
-- Complete Mauler's authenticated provider smoke after separately approved secret transfer. IB's
-  direct live API matrix and a HelixClaw direct call now pass.
+- Keep Mauler's provider-secret regression in its backend test suite; the approved credential
+  transfer and authenticated text/vision/cancellation smoke now pass.
 - Run real-model 65K/96K/131K quality repetitions and the live IDA/Burp vision and reference-edit
   swap/cancel/restore matrix. The ordinary screenshot projector smoke now passes, but it cannot
   substitute for those application-specific GPU tests.
@@ -188,16 +196,18 @@ Plan:
    cancellation, unload, and restoration for every alias.
 4. Make readiness bind to the effective model/profile/hash, not only a display name.
 
-### IB4 — Preserve authentication compatibility — **IB complete; Mauler secret/live tests pending**
+### IB4 — Preserve authentication compatibility — **IB, HelixClaw, and Mauler live paths complete**
 
-The live server has an API key. HelixClaw has a matching configured credential; Mauler currently has
-no stored `inference-bridge` key or environment-key mapping.
+The live server keeps its API key enabled. HelixClaw has a matching configured credential. After
+explicit approval, Mauler now has a stored `inference-bridge` credential while its provider retains
+an empty `api_key_env`; the code correctly prefers a non-empty environment override when configured
+and otherwise uses the stored provider secret.
 
 Plan:
 
 1. Do not weaken or remove server authentication.
-2. After user approval, store the matching credential through Mauler's provider secret store or
-   configure its environment precedence path.
+2. [x] After user approval, store the matching credential through Mauler's provider secret store
+   while retaining environment-variable precedence.
 3. Add a diagnostic that distinguishes network failure, invalid key, missing key, missing model,
    and model-not-loaded states without displaying the credential.
 4. Test authenticated health, models, chat, stream, cancel, load, and unload from both clients.
@@ -336,10 +346,11 @@ Final source verification on 2026-10-25:
 - `npm run tauri build`: passed under Rust 1.99.1 and produced the release executable at
   `src-tauri/target/release/inference-bridge.exe`.
 
-The direct authenticated live API/model/image/stream/cancellation/load/unload matrix and HelixClaw
-call are recorded above. Redact credentials from all further evidence. Native GUI inspection,
-Mauler authentication, application-specific vision/reference editing, long-context repetitions,
-and candidate qualification remain the production boundary and are not represented as passing.
+The direct authenticated live API/model/image/stream/cancellation/load/unload matrix, HelixClaw
+call, and Mauler authenticated text/vision/cancellation smoke are recorded above. Redact
+credentials from all further evidence. Native GUI inspection, application-specific vision/reference
+editing, long-context repetitions, and candidate qualification remain the production boundary and
+are not represented as passing.
 
 ## Explicitly out of scope until separately approved
 
@@ -354,7 +365,7 @@ and candidate qualification remain the production boundary and are not represent
 - [x] Checkpoint/backup created and verified.
 - [x] Frontend security dependency patch implemented and tested.
 - [x] Cross-app exact model alias strategy implemented and tested.
-- [ ] Mauler credential storage and authenticated live test (external client action).
+- [x] Mauler credential storage and authenticated text/vision/cancellation live test.
 - [x] Tauri 2.12 source/build candidate qualified.
 - [x] Rust 1.99.1 source/build candidate qualified.
 - [x] Isolated llama.cpp candidate-slot workflow implemented.
