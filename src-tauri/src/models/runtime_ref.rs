@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::engine::process::LaunchPreview;
+use crate::models::scanner::ScannedModel;
 
 /// Canonical identity for the model instance currently serving requests.
 /// Display names remain user-friendly, while reuse and swap decisions can use
@@ -15,6 +18,10 @@ pub struct RuntimeModelRef {
     pub provider_model_id: Option<String>,
     pub display_name: String,
     pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_sha256: Option<String>,
 }
 
 impl RuntimeModelRef {
@@ -36,6 +43,8 @@ impl RuntimeModelRef {
             provider_model_id: None,
             display_name,
             instance_id: uuid::Uuid::new_v4().to_string(),
+            content_sha256: None,
+            profile_sha256: None,
         }
     }
 
@@ -55,7 +64,15 @@ impl RuntimeModelRef {
             provider_model_id: Some(model_id.trim().to_string()),
             display_name: display_name.into(),
             instance_id: uuid::Uuid::new_v4().to_string(),
+            content_sha256: None,
+            profile_sha256: None,
         }
+    }
+
+    pub fn bind_scanned(mut self, model: &ScannedModel) -> Self {
+        self.content_sha256 = scanned_content_sha256(model);
+        self.profile_sha256 = Some(profile_sha256(model));
+        self
     }
 
     pub fn same_source(&self, other: &Self) -> bool {
@@ -75,6 +92,33 @@ impl RuntimeModelRef {
             .as_deref()
             .is_some_and(|current| current == normalize_local_path(path))
     }
+
+    pub fn matches_scanned_identity(&self, model: &ScannedModel) -> bool {
+        let content_sha256 = scanned_content_sha256(model);
+        self.matches_local_path(&model.path)
+            && content_sha256.is_some()
+            && self.content_sha256 == content_sha256
+            && self.profile_sha256.as_deref() == Some(profile_sha256(model).as_str())
+    }
+}
+
+pub fn scanned_content_sha256(model: &ScannedModel) -> Option<String> {
+    model
+        .hf_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.file_oid.as_deref())
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("sha256:")
+                .to_ascii_lowercase()
+        })
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub fn profile_sha256(model: &ScannedModel) -> String {
+    let profile = serde_json::to_vec(&model.profile).unwrap_or_default();
+    format!("{:x}", Sha256::digest(profile))
 }
 
 fn normalize_repo(value: &str) -> String {

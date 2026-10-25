@@ -1311,6 +1311,11 @@ pub(crate) async fn resolve_loaded_model(
     requested_context_size: Option<u32>,
     requested_overrides: RuntimeLoadOverrides,
 ) -> Result<String, ApiErrorResponse> {
+    let exact_alias_target =
+        crate::api::models::resolve_managed_alias_for_api(state, requested_model.trim()).await?;
+    let effective_requested_model = exact_alias_target
+        .as_deref()
+        .unwrap_or_else(|| requested_model.trim());
     let has_overrides = has_runtime_load_overrides(&requested_overrides);
     let (target_model, needs_swap, context_size) = {
         let s = state.read().await;
@@ -1323,13 +1328,7 @@ pub(crate) async fn resolve_loaded_model(
         }
         let runtime_running = matches!(s.process.state(), ProcessState::Running);
         let current_context_size = s.model_stats.as_ref().map(|stats| stats.context_size);
-        let lane_target = crate::api::advanced::resolve_model_lane(
-            s.model_registry.list(),
-            requested_model.trim(),
-        );
-        let resolved_request = lane_target
-            .as_deref()
-            .unwrap_or_else(|| requested_model.trim());
+        let resolved_request = effective_requested_model;
         let target_model = if resolved_request.is_empty() {
             s.loaded_model
                 .clone()

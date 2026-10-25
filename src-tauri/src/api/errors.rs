@@ -27,6 +27,14 @@ pub struct ApiErrorBody {
 
 impl ApiError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Self>) {
+        Self::new_with_code(status, message, None)
+    }
+
+    pub fn new_with_code(
+        status: StatusCode,
+        message: impl Into<String>,
+        code: Option<&str>,
+    ) -> (StatusCode, Json<Self>) {
         let error_type = match status {
             StatusCode::BAD_REQUEST
             | StatusCode::UNPROCESSABLE_ENTITY
@@ -44,7 +52,7 @@ impl ApiError {
                 error: ApiErrorBody {
                     message: message.into(),
                     error_type: error_type.to_string(),
-                    code: None,
+                    code: code.map(str::to_string),
                     param: None,
                 },
             }),
@@ -52,16 +60,18 @@ impl ApiError {
     }
 
     pub fn no_model() -> (StatusCode, Json<Self>) {
-        Self::new(
+        Self::new_with_code(
             StatusCode::SERVICE_UNAVAILABLE,
             "No model is currently loaded. Load a model via POST /v1/models/load or by specifying the `model` field in your request.",
+            Some("model_not_loaded"),
         )
     }
 
     pub fn model_not_found(name: &str) -> (StatusCode, Json<Self>) {
-        Self::new(
+        Self::new_with_code(
             StatusCode::NOT_FOUND,
             format!("Model '{name}' not found. Use GET /v1/models to see available models."),
+            Some("missing_model"),
         )
     }
 
@@ -121,6 +131,10 @@ impl ApiErrorResponse {
 
     pub fn not_found(detail: impl Into<String>) -> Self {
         Self::from_parts(ApiError::new(StatusCode::NOT_FOUND, detail))
+    }
+
+    pub fn coded(status: StatusCode, detail: impl Into<String>, code: &'static str) -> Self {
+        Self::from_parts(ApiError::new_with_code(status, detail, Some(code)))
     }
 
     pub fn too_many_requests(detail: impl Into<String>) -> Self {

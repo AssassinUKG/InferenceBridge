@@ -857,107 +857,68 @@ pub async fn augment_response_request_with_knowledge(state: &SharedState, body: 
     ));
 }
 
-fn lane_name(requested: &str) -> Option<&'static str> {
-    let requested = requested.trim().to_ascii_lowercase();
-    match requested.as_str() {
-        "ib:auto" | "ib:quality" | "ib:agent" | "ib:coder" | "ib:unrestricted" | "ib:fast" => {
-            Some(match requested.as_str() {
-                "ib:auto" => "quality",
-                "ib:quality" => "quality",
-                "ib:agent" => "agent",
-                "ib:coder" => "coder",
-                "ib:unrestricted" => "unrestricted",
-                "ib:fast" => "fast",
-                _ => return None,
-            })
-        }
-        _ => None,
-    }
+/// Resolve a reviewed managed alias to its exact local artifact.  The manifest
+/// lives in `models::aliases` and never substitutes a similar filename.
+pub(crate) fn resolve_model_lane(models: &[ScannedModel], requested: &str) -> Option<String> {
+    crate::models::aliases::resolve_alias(models, requested).map(|model| model.filename.clone())
 }
 
-/// Resolve a managed lane to the strongest matching local model. Qwen3.8 is
-/// intentionally ranked above earlier Qwen generations, while the lane name
-/// controls whether aligned quality, permissive agent work, or speed wins.
-pub(crate) fn resolve_model_lane(models: &[ScannedModel], requested: &str) -> Option<String> {
-    let lane = lane_name(requested)?;
-    models
-        .iter()
-        .filter(|model| {
-            let name = model.filename.to_ascii_lowercase();
-            name.ends_with(".gguf") && !name.contains("mmproj")
-        })
-        .map(|model| {
-            let name = model.filename.to_ascii_lowercase();
-            let mut score: i64 = 0;
-            if crate::models::identity::is_qwen38(&model.filename) {
-                score += 10_000;
-            } else if name.contains("qwen3.7") || name.contains("qwen3.6") {
-                score -= 5_000;
-            }
-            if name.contains("27b") {
-                score += 800;
-            }
-            if name.contains("q4_k_m") || name.contains("q4-k-m") {
-                score += 600;
-            }
-            if name.contains("q5_k_m") || name.contains("q5-k-m") {
-                score += 450;
-            }
-            if model.size_bytes <= 23 * 1024 * 1024 * 1024 {
-                score += 300;
-            } else {
-                score -= 1_500;
-            }
-            match lane {
-                "unrestricted" => {
-                    if name.contains("rvn") {
-                        score += 2_500;
-                    }
-                    if name.contains("abliterat")
-                        || name.contains("uncensored")
-                        || name.contains("heretic")
-                    {
-                        score += 1_800;
-                    }
-                    if name.contains("ud-") || name.contains("unsloth") {
-                        score += 250;
-                    }
-                }
-                "coder" => {
-                    if name.contains("coder") || name.contains("neo") {
-                        score += 2_000;
-                    }
-                    if name.contains("ud-") || name.contains("unsloth") {
-                        score += 900;
-                    }
-                }
-                "agent" => {
-                    if name.contains("ud-") || name.contains("unsloth") {
-                        score += 1_500;
-                    }
-                    if name.contains("mtp") {
-                        score += 450;
-                    }
-                }
-                "fast" => {
-                    if name.contains("flash") {
-                        score += 2_000;
-                    }
-                    score -= (model.size_bytes / (1024 * 1024 * 1024)) as i64 * 20;
-                }
-                _ => {
-                    if name.contains("ud-") || name.contains("unsloth") {
-                        score += 1_800;
-                    }
-                    if name.contains("rvn") || name.contains("uncensored") {
-                        score -= 350;
-                    }
-                }
-            }
-            (score, model.filename.clone())
-        })
-        .max_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)))
-        .map(|(_, filename)| filename)
+fn alias_contract(app: &crate::state::AppState, alias: &str) -> Value {
+    let spec = crate::models::aliases::alias_spec(alias).expect("known alias");
+    let Some(model) = crate::models::aliases::resolve_alias(app.model_registry.list(), alias)
+    else {
+        return json!({
+            "alias": spec.alias,
+            "lane": spec.lane,
+            "status": "missing_model",
+            "ready": false,
+            "expected_filenames": spec.candidates.iter().map(|candidate| candidate.filename).collect::<Vec<_>>(),
+            "effective_model": null,
+        });
+    };
+
+    let content_sha256 = crate::models::runtime_ref::scanned_content_sha256(model);
+    let profile_sha256 = crate::models::runtime_ref::profile_sha256(model);
+    let path_matches = app
+        .loaded_model_ref
+        .as_ref()
+        .is_some_and(|runtime_ref| runtime_ref.matches_local_path(&model.path));
+    let identity_matches = app
+        .loaded_model_ref
+        .as_ref()
+        .is_some_and(|runtime_ref| runtime_ref.matches_scanned_identity(model));
+    let runtime_running = matches!(
+        app.process.state(),
+        crate::engine::process::ProcessState::Running
+    );
+    let ready = runtime_running && identity_matches;
+    let status = if !runtime_running || !path_matches {
+        "model_not_loaded"
+    } else if content_sha256.is_none() {
+        "identity_hash_unavailable"
+    } else if !identity_matches {
+        "identity_mismatch"
+    } else {
+        "ready"
+    };
+
+    json!({
+        "alias": spec.alias,
+        "lane": spec.lane,
+        "status": status,
+        "ready": ready,
+        "expected_filenames": spec.candidates.iter().map(|candidate| candidate.filename).collect::<Vec<_>>(),
+        "effective_model": {
+            "filename": model.filename,
+            "path": model.path,
+            "size_bytes": model.size_bytes,
+            "content_sha256": content_sha256,
+            "profile_sha256": profile_sha256,
+            "profile": model.profile,
+            "projector": model.mmproj_candidate,
+            "template": model.template_candidate,
+        },
+    })
 }
 
 pub async fn router_status(State(state): State<SharedState>) -> Json<Value> {
@@ -972,12 +933,18 @@ pub async fn router_status(State(state): State<SharedState>) -> Json<Value> {
             )
         })
         .collect::<BTreeMap<_, _>>();
+    let contracts = crate::models::aliases::MODEL_ALIASES
+        .iter()
+        .map(|spec| (spec.alias.to_string(), alias_contract(&app, spec.alias)))
+        .collect::<BTreeMap<_, _>>();
     Json(json!({
         "mode": "jit-single-gpu",
         "autoload_enabled": app.config.server.api_model_autoload_enabled,
         "loaded_model": app.loaded_model,
+        "loaded_model_ref": app.loaded_model_ref,
         "lanes": lanes,
-        "aliases": ["ib:auto", "ib:quality", "ib:agent", "ib:coder", "ib:unrestricted", "ib:fast"],
+        "aliases": crate::models::aliases::MODEL_ALIASES.iter().map(|spec| spec.alias).collect::<Vec<_>>(),
+        "contracts": contracts,
     }))
 }
 
@@ -1044,10 +1011,11 @@ mod tests {
     }
 
     #[test]
-    fn managed_lanes_prefer_qwen38_and_keep_unrestricted_explicit() {
+    fn managed_lanes_use_exact_reviewed_files_and_keep_unrestricted_explicit() {
         let models = vec![
             model("Qwen3.6-27B-Q4_K_M.gguf", 16),
             model("Qwen3.8-27B-UD-Q4_K_M.gguf", 15),
+            model("Qwen3.8-27B-UD-Q4_K_S.gguf", 14),
             model("RVN-Q4_K_M-multilingual-mtp.gguf", 16),
         ];
         assert_eq!(
@@ -1059,5 +1027,6 @@ mod tests {
             Some("RVN-Q4_K_M-multilingual-mtp.gguf")
         );
         assert!(resolve_model_lane(&models, "Qwen3.6-27B-Q4_K_M.gguf").is_none());
+        assert!(resolve_model_lane(&models[2..3], "ib:quality").is_none());
     }
 }

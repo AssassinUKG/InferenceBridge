@@ -1,3 +1,4 @@
+pub mod aliases;
 pub mod gguf;
 pub mod identity;
 pub mod overrides;

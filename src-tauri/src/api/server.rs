@@ -831,14 +831,40 @@ async fn require_api_key(
         return next.run(req).await;
     }
 
+    let (code, message) = api_key_failure(auth, x_api_key);
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "authentication_error",
+            "code": code,
+        }
+    });
+
     axum::http::Response::builder()
         .status(401)
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .header("WWW-Authenticate", "Bearer")
-        .body(axum::body::Body::from(
-            r#"{"error":{"message":"Invalid API key. Provide your key as Authorization: Bearer <key> or x-api-key: <key>","type":"invalid_request_error","code":"invalid_api_key"}}"#,
-        ))
+        .header("X-InferenceBridge-Auth-State", code)
+        .body(axum::body::Body::from(body.to_string()))
         .unwrap_or_default()
+}
+
+fn api_key_failure(auth: &str, x_api_key: &str) -> (&'static str, &'static str) {
+    let bearer = auth.strip_prefix("Bearer ").unwrap_or("").trim();
+    let no_x_api_key = x_api_key.trim().is_empty();
+    let missing = (auth.trim().is_empty() && no_x_api_key)
+        || (auth.starts_with("Bearer ") && bearer.is_empty() && no_x_api_key);
+    if missing {
+        (
+            "missing_api_key",
+            "An API key is required. Provide it as Authorization: Bearer <key> or x-api-key: <key>.",
+        )
+    } else {
+        (
+            "invalid_api_key",
+            "The supplied API key is invalid. Check the client secret mapping without changing server authentication.",
+        )
+    }
 }
 
 fn is_api_auth_exempt(method: &axum::http::Method, path: &str) -> bool {
@@ -1160,8 +1186,9 @@ impl Drop for ApiServerGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_with_retry_for, constant_time_eq, is_api_auth_exempt, origin_is_loopback,
-        port_owner_is_killable, reachable_api_url, socket_bind_address, strip_utf8_bom,
+        api_key_failure, bind_with_retry_for, constant_time_eq, is_api_auth_exempt,
+        origin_is_loopback, port_owner_is_killable, reachable_api_url, socket_bind_address,
+        strip_utf8_bom,
     };
     use axum::body::Bytes;
     use axum::http::Method;
@@ -1187,6 +1214,15 @@ mod tests {
         assert!(!constant_time_eq("secret", "Secret"));
         assert!(!constant_time_eq("secret", "secret-extra"));
         assert!(!constant_time_eq("", "secret"));
+    }
+
+    #[test]
+    fn auth_diagnostic_distinguishes_missing_and_invalid_credentials() {
+        assert_eq!(api_key_failure("", "").0, "missing_api_key");
+        assert_eq!(api_key_failure("Bearer ", "").0, "missing_api_key");
+        assert_eq!(api_key_failure("Bearer wrong", "").0, "invalid_api_key");
+        assert_eq!(api_key_failure("", "wrong").0, "invalid_api_key");
+        assert_eq!(api_key_failure("Basic wrong", "").0, "invalid_api_key");
     }
 
     #[test]

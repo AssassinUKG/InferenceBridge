@@ -134,6 +134,14 @@ Probe managed llama.cpp plus common local providers.
 curl http://127.0.0.1:8800/v1/runtime/doctor
 ```
 
+Provider probes include a machine-readable `diagnostic_code`. The stable
+connection/auth/model states are `network_failure`, `missing_api_key`,
+`invalid_api_key`, `missing_model`, and `model_not_loaded`. A separate
+`credential_configured` boolean may be present; credential values are never
+returned. When the IB API itself requires authentication, a rejected request
+uses `missing_api_key` or `invalid_api_key` and includes the same code in the
+`X-InferenceBridge-Auth-State` response header.
+
 The doctor reports provider reachability, model listing support, context limits when discoverable, endpoint support, and next-step hints for managed llama.cpp, standalone llama.cpp, Ollama, and LM Studio.
 
 ### GET /v1/context/status

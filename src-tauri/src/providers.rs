@@ -1,6 +1,7 @@
 use crate::state::SharedState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -25,6 +26,7 @@ pub struct AppApiDoctor {
     pub state: String,
     pub url: String,
     pub reachable: bool,
+    pub authentication_required: bool,
     pub error: Option<String>,
 }
 
@@ -53,6 +55,11 @@ pub struct ProviderProbe {
     pub output_limit: Option<u32>,
     pub endpoints: ProviderEndpointSupport,
     pub build_info: Option<String>,
+    /// Stable machine-readable state; never contains credential material.
+    pub diagnostic_code: Option<String>,
+    /// Whether the provider has a non-empty credential configured. The secret
+    /// itself is never returned.
+    pub credential_configured: Option<bool>,
     pub error: Option<String>,
     pub hints: Vec<String>,
 }
@@ -133,6 +140,46 @@ struct OllamaModelObject {
     model: Option<String>,
 }
 
+#[derive(Debug)]
+enum ProviderProbeFailure {
+    Unauthorized,
+    Network(String),
+    Http(u16, String),
+    InvalidResponse(String),
+}
+
+impl fmt::Display for ProviderProbeFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => {
+                formatter.write_str("Provider rejected authentication (HTTP 401/403).")
+            }
+            Self::Network(error) => write!(formatter, "Provider network failure: {error}"),
+            Self::Http(status, reason) => {
+                write!(formatter, "Provider returned HTTP {status} {reason}.")
+            }
+            Self::InvalidResponse(error) => write!(
+                formatter,
+                "Provider returned an invalid model response: {error}"
+            ),
+        }
+    }
+}
+
+fn provider_failure_code(
+    failure: &ProviderProbeFailure,
+    credential_configured: bool,
+) -> &'static str {
+    match failure {
+        ProviderProbeFailure::Unauthorized if credential_configured => "invalid_api_key",
+        ProviderProbeFailure::Unauthorized => "missing_api_key",
+        ProviderProbeFailure::Network(_) => "network_failure",
+        ProviderProbeFailure::Http(_, _) | ProviderProbeFailure::InvalidResponse(_) => {
+            "provider_error"
+        }
+    }
+}
+
 pub async fn collect_runtime_doctor(state: SharedState) -> RuntimeDoctorReport {
     let snapshot = {
         let s = state.read().await;
@@ -152,6 +199,12 @@ pub async fn collect_runtime_doctor(state: SharedState) -> RuntimeDoctorReport {
             server_binary.clone(),
             server_binary.is_some(),
             detected_backend,
+            s.config
+                .server
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty()),
+            s.model_registry.list().len(),
         )
     };
 
@@ -161,6 +214,7 @@ pub async fn collect_runtime_doctor(state: SharedState) -> RuntimeDoctorReport {
         state: snapshot.0,
         url: snapshot.1,
         reachable: app_api_reachable,
+        authentication_required: snapshot.11,
         error: snapshot.2,
     };
 
@@ -181,6 +235,7 @@ pub async fn collect_runtime_doctor(state: SharedState) -> RuntimeDoctorReport {
             snapshot.7.as_ref().and_then(|preview| preview.context_size),
             snapshot.7.clone(),
             snapshot.9,
+            snapshot.12,
         )
         .await,
     );
@@ -290,6 +345,7 @@ async fn probe_managed_provider(
     context_limit: Option<u32>,
     launch_preview: Option<crate::engine::process::LaunchPreview>,
     has_binary: bool,
+    installed_model_count: usize,
 ) -> ProviderProbe {
     let Some(port) = port else {
         let models = loaded_model
@@ -303,6 +359,25 @@ async fn probe_managed_provider(
             })
             .unwrap_or_default();
         let model_count = models.len();
+        let (status, diagnostic_code, hint) = if !has_binary {
+            (
+                "missing-binary",
+                "missing_runtime",
+                "Download a managed llama-server build from Settings.",
+            )
+        } else if installed_model_count == 0 {
+            (
+                "missing-model",
+                "missing_model",
+                "No scanned model is available. Add an exact GGUF to a configured scan directory and rescan.",
+            )
+        } else {
+            (
+                "model-not-loaded",
+                "model_not_loaded",
+                "Managed llama-server is installed and models are scanned, but no backend is currently loaded.",
+            )
+        };
         return ProviderProbe {
             id: "managed-llamacpp".to_string(),
             provider_type: ProviderType::ManagedLlamaCpp,
@@ -310,23 +385,17 @@ async fn probe_managed_provider(
             base_url: "internal".to_string(),
             managed: true,
             reachable: false,
-            status: if has_binary {
-                "idle".to_string()
-            } else {
-                "missing-binary".to_string()
-            },
+            status: status.to_string(),
             models,
             model_count,
             context_limit,
             output_limit: None,
             endpoints: ProviderEndpointSupport::empty(),
             build_info: None,
+            diagnostic_code: Some(diagnostic_code.to_string()),
+            credential_configured: None,
             error: None,
-            hints: vec![if has_binary {
-                "Managed llama-server is installed but no backend is currently loaded.".to_string()
-            } else {
-                "Download a managed llama-server build from Settings.".to_string()
-            }],
+            hints: vec![hint.to_string()],
         };
     };
 
@@ -552,6 +621,8 @@ async fn probe_llamacpp_endpoint(
             output_limit: None,
             endpoints: ProviderEndpointSupport::empty(),
             build_info: None,
+            diagnostic_code: None,
+            credential_configured: None,
             error: None,
             hints: vec!["This port is currently used by the managed backend.".to_string()],
         };
@@ -613,6 +684,8 @@ async fn probe_llamacpp_base(
         output_limit: None,
         endpoints,
         build_info,
+        diagnostic_code: (!reachable).then(|| "network_failure".to_string()),
+        credential_configured: None,
         error: (!reachable).then(|| "No llama.cpp-compatible endpoint responded.".to_string()),
         hints: if reachable {
             vec!["llama.cpp endpoint responded to health, props, or model probes.".to_string()]
@@ -645,6 +718,7 @@ async fn probe_ollama_endpoint() -> ProviderProbe {
             }
             probe.reachable = true;
             probe.status = "reachable".to_string();
+            probe.diagnostic_code = None;
             probe.error = None;
         }
         Err(error) => {
@@ -676,6 +750,13 @@ async fn probe_openai_compatible_endpoint(
     let normalized_base = normalize_openai_base_url(base_url);
     let models_result = get_openai_models(&format!("{normalized_base}/models"), api_key).await;
     endpoints.openai_models = models_result.is_ok();
+    let credential_configured = api_key.is_some_and(|value| !value.trim().is_empty());
+    let diagnostic_code = match models_result.as_ref() {
+        Ok(models) if models.is_empty() => Some("missing_model".to_string()),
+        Ok(_) => None,
+        Err(failure) => Some(provider_failure_code(failure, credential_configured).to_string()),
+    };
+    let diagnostic_error = models_result.as_ref().err().map(ToString::to_string);
     let models = models_result.unwrap_or_default();
     let reachable = endpoints.openai_models;
     let context_limit = models.iter().filter_map(|model| model.context_limit).max();
@@ -688,10 +769,14 @@ async fn probe_openai_compatible_endpoint(
         base_url: normalized_base,
         managed: false,
         reachable,
-        status: if reachable {
+        status: if reachable && models.is_empty() {
+            "missing-model".to_string()
+        } else if reachable {
             "reachable".to_string()
         } else {
-            "unreachable".to_string()
+            diagnostic_code
+                .clone()
+                .unwrap_or_else(|| "unreachable".to_string())
         },
         model_count: models.len(),
         models,
@@ -699,7 +784,11 @@ async fn probe_openai_compatible_endpoint(
         output_limit,
         endpoints,
         build_info: None,
-        error: (!reachable).then(|| "No OpenAI-compatible /v1/models response.".to_string()),
+        diagnostic_code,
+        credential_configured: Some(credential_configured),
+        error: diagnostic_error.or_else(|| {
+            (!reachable).then(|| "No OpenAI-compatible /v1/models response.".to_string())
+        }),
         hints: if reachable {
             vec!["OpenAI-compatible model listing is reachable.".to_string()]
         } else {
@@ -739,25 +828,49 @@ async fn get_json(url: &str) -> anyhow::Result<Value> {
 async fn get_openai_models(
     url: &str,
     api_key: Option<&str>,
-) -> anyhow::Result<Vec<ProviderModelInfo>> {
+) -> Result<Vec<ProviderModelInfo>, ProviderProbeFailure> {
     let value = get_json_with_auth(url, api_key).await?;
     parse_openai_models(value)
+        .map_err(|error| ProviderProbeFailure::InvalidResponse(error.to_string()))
 }
 
-async fn get_json_with_auth(url: &str, api_key: Option<&str>) -> anyhow::Result<Value> {
+async fn get_json_with_auth(
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<Value, ProviderProbeFailure> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(2500))
         .connect_timeout(Duration::from_millis(1000))
-        .build()?;
+        .build()
+        .map_err(|error| ProviderProbeFailure::Network(error.to_string()))?;
     let mut request = client.get(url);
     if let Some(api_key) = api_key.filter(|value| !value.trim().is_empty()) {
         request = request.bearer_auth(api_key);
     }
-    let response = request.send().await?;
-    if !response.status().is_success() {
-        anyhow::bail!("HTTP {}", response.status());
+    let response = request
+        .send()
+        .await
+        .map_err(|error| ProviderProbeFailure::Network(error.to_string()))?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Err(ProviderProbeFailure::Unauthorized);
     }
-    Ok(response.json::<Value>().await?)
+    if !response.status().is_success() {
+        return Err(ProviderProbeFailure::Http(
+            response.status().as_u16(),
+            response
+                .status()
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_string(),
+        ));
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|error| ProviderProbeFailure::InvalidResponse(error.to_string()))
 }
 
 fn parse_openai_models(value: Value) -> anyhow::Result<Vec<ProviderModelInfo>> {
@@ -797,7 +910,9 @@ fn parse_ollama_tags(value: Value) -> Vec<ProviderModelInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_ollama_tags, parse_openai_models};
+    use super::{
+        parse_ollama_tags, parse_openai_models, provider_failure_code, ProviderProbeFailure,
+    };
     use serde_json::json;
 
     #[test]
@@ -824,5 +939,21 @@ mod tests {
         }));
 
         assert_eq!(models[0].id, "llama3.2:latest");
+    }
+
+    #[test]
+    fn provider_auth_diagnostic_never_conflates_missing_and_invalid_keys() {
+        assert_eq!(
+            provider_failure_code(&ProviderProbeFailure::Unauthorized, false),
+            "missing_api_key"
+        );
+        assert_eq!(
+            provider_failure_code(&ProviderProbeFailure::Unauthorized, true),
+            "invalid_api_key"
+        );
+        assert_eq!(
+            provider_failure_code(&ProviderProbeFailure::Network("offline".to_string()), true),
+            "network_failure"
+        );
     }
 }

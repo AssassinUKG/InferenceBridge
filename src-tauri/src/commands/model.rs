@@ -1023,10 +1023,17 @@ async fn mark_model_reused_loaded(
     };
     let app_handle = {
         let mut s = state.write().await;
-        let next_ref = crate::models::runtime_ref::RuntimeModelRef::from_launch(
+        let scanned = s
+            .model_registry
+            .find_by_path(std::path::Path::new(&launch_preview.model_path))
+            .cloned();
+        let mut next_ref = crate::models::runtime_ref::RuntimeModelRef::from_launch(
             model_filename,
             &launch_preview,
         );
+        if let Some(model) = scanned.as_ref() {
+            next_ref = next_ref.bind_scanned(model);
+        }
         if s.loaded_model_ref
             .as_ref()
             .is_none_or(|current| !current.same_source(&next_ref))
@@ -2402,10 +2409,18 @@ async fn backend_load_model_with_overrides_internal(
             }
         }
         s.loaded_model = Some(model_filename.clone());
-        s.loaded_model_ref = Some(crate::models::runtime_ref::RuntimeModelRef::from_launch(
+        let scanned = s
+            .model_registry
+            .find_by_path(std::path::Path::new(&launch_preview.model_path))
+            .cloned();
+        let mut runtime_ref = crate::models::runtime_ref::RuntimeModelRef::from_launch(
             &model_filename,
             &launch_preview,
-        ));
+        );
+        if let Some(model) = scanned.as_ref() {
+            runtime_ref = runtime_ref.bind_scanned(model);
+        }
+        s.loaded_model_ref = Some(runtime_ref);
         s.process.set_state_running();
         s.request_scheduler = std::sync::Arc::new(crate::engine::scheduler::RequestScheduler::new(
             launch_preview.parallel_slots,

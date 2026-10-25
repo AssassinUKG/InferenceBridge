@@ -8,20 +8,40 @@ explicit, bounded capabilities.
 
 OpenAI-compatible requests can use these model aliases:
 
-- `ib:auto` or `ib:quality` — strongest aligned local Qwen3.8 quality model;
-- `ib:agent` — Qwen3.8 agent/tool model, preferring Unsloth and verified MTP;
-- `ib:coder` — strongest local Qwen3.8/coder candidate;
-- `ib:unrestricted` — strongest local Qwen3.8 RVN/abliterated/uncensored candidate;
-- `ib:fast` — fitting Qwen3.8 Flash/smaller candidate.
+- `ib:auto` or `ib:quality` — exact reviewed aligned Qwen3.8 Q4 file;
+- `ib:agent` — the same reviewed Qwen3.8 agent/tool file;
+- `ib:coder` — the reviewed Qwen3.8 quality file used for the coding lane;
+- `ib:unrestricted` — exact `RVN-Q4_K_M-multilingual-mtp.gguf`;
+- `ib:fast` — exact reviewed Qwen3.5 4B Q4 file.
 
-`GET /v1/router/status` reports the exact local file chosen for every lane.
+The manifest in `src-tauri/src/models/aliases.rs` is the single source of
+truth. Resolution is exact and case-insensitive; it never substitutes a
+similar quant or fine-tune. If none of the reviewed filenames is scanned, the
+alias returns `missing_model`. Both chat requests and explicit
+`POST /v1/models/load` requests use the same resolver.
+
+`GET /v1/router/status` reports the exact local path, content SHA-256 metadata,
+effective profile fingerprint, projector/template candidates and readiness for
+every alias. `ready` requires the running runtime reference to match the
+scanned path, SHA-256 and effective profile; a local file without verified hash
+metadata is reported as `identity_hash_unavailable`, never as identity-ready.
 Lanes use JIT model swaps through the existing managed loader. They do not try
 to keep multiple 27B models resident on a 24 GB GPU. Automatic model changes
 must remain explicitly enabled before a lane may swap the loaded model.
 
-The scorer strongly prefers Qwen3.8 and penalises Qwen3.6/Qwen3.7. An
-unrestricted name is not treated as proof of abliteration; the lane is a local
-selection convenience, while model provenance remains visible in Models.
+An unrestricted-looking name is not treated as proof of abliteration. The
+reviewed RVN filename plus non-conflicting Hugging Face provenance is required,
+and model provenance remains visible in Models.
+
+## Authentication and provider diagnostics
+
+When API authentication is configured, protected endpoints return
+`missing_api_key` if the client supplied no credential and `invalid_api_key`
+when a supplied Bearer or `x-api-key` value is rejected. The credential is
+never echoed. Runtime Doctor additionally reports stable
+`network_failure`, `missing_api_key`, `invalid_api_key`, `missing_model`,
+`model_not_loaded`, `missing_runtime`, and `provider_error` codes, plus only a
+boolean indicating whether a provider credential is configured.
 
 ## Project knowledge / RAG
 

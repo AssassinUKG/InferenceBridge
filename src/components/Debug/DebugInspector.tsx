@@ -1514,6 +1514,10 @@ export function DebugInspector({
                   }
                 />
                 <Metric
+                  label="API Auth"
+                  value={runtimeDoctor ? (runtimeDoctor.app_api.authentication_required ? "Required" : "Not configured") : "Unknown"}
+                />
+                <Metric
                   label="Active Runtime"
                   value={
                     runtimeDoctor?.active_runtime.model ??
@@ -1589,6 +1593,11 @@ export function DebugInspector({
                         <div className="grid grid-cols-2 gap-2 text-xs">
                           <Metric label="Models" value={provider.model_count.toString()} />
                           <Metric label="Context" value={provider.context_limit ? provider.context_limit.toLocaleString() : "Unknown"} />
+                          <Metric label="Diagnostic" value={provider.diagnostic_code ?? "OK"} />
+                          <Metric
+                            label="Credential"
+                            value={provider.credential_configured == null ? "N/A" : provider.credential_configured ? "Configured" : "Missing"}
+                          />
                         </div>
 
                         <div className="grid grid-cols-2 gap-2 text-xs">

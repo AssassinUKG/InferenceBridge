@@ -908,6 +908,7 @@ export interface AppApiDoctor {
   state: string;
   url: string;
   reachable: boolean;
+  authentication_required: boolean;
   error: string | null;
 }
 
@@ -943,6 +944,8 @@ export interface ProviderProbe {
   output_limit: number | null;
   endpoints: ProviderEndpointSupport;
   build_info: string | null;
+  diagnostic_code: "network_failure" | "missing_api_key" | "invalid_api_key" | "missing_model" | "model_not_loaded" | "missing_runtime" | "provider_error" | null;
+  credential_configured: boolean | null;
   error: string | null;
   hints: string[];
 }

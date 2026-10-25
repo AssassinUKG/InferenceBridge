@@ -11,6 +11,57 @@ use tokio::task;
 
 // ── Load / Unload ──────────────────────────────────────────────────────
 
+/// Resolve an `ib:*` contract through the shared exact alias manifest.  A
+/// targeted rescan makes aliases reliable in headless mode before the Models
+/// screen has populated the registry.
+pub(crate) async fn resolve_managed_alias_for_api(
+    state: &SharedState,
+    requested: &str,
+) -> Result<Option<String>, ApiErrorResponse> {
+    let Some(spec) = crate::models::aliases::alias_spec(requested) else {
+        return Ok(None);
+    };
+
+    if let Some(model) = {
+        let app = state.read().await;
+        crate::models::aliases::resolve_alias(app.model_registry.list(), requested).cloned()
+    } {
+        return Ok(Some(model.filename));
+    }
+
+    let scan_dirs = {
+        let app = state.read().await;
+        app.config.models.scan_dirs.clone()
+    };
+    let scanned = task::spawn_blocking(move || crate::models::scanner::scan_all(&scan_dirs))
+        .await
+        .map_err(|error| {
+            ApiErrorResponse::service_unavailable(format!(
+                "Could not scan models while resolving '{}': {error}",
+                spec.alias
+            ))
+        })?;
+    let resolved = crate::models::aliases::resolve_alias(&scanned, requested)
+        .map(|model| model.filename.clone());
+    state.write().await.model_registry.update(scanned);
+
+    resolved.map(Some).ok_or_else(|| {
+        ApiErrorResponse::coded(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Managed alias '{}' is unavailable. Install or scan one of the exact reviewed files: {}.",
+                spec.alias,
+                spec.candidates
+                    .iter()
+                    .map(|candidate| candidate.filename)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "missing_model",
+        )
+    })
+}
+
 #[derive(serde::Deserialize)]
 pub struct LoadModelRequest {
     pub model: String,
@@ -204,7 +255,9 @@ pub async fn load_model(
     State(state): State<SharedState>,
     Json(req): Json<LoadModelRequest>,
 ) -> ApiResult<Json<LoadModelResponse>> {
-    let model_name = req.model.clone();
+    let model_name = resolve_managed_alias_for_api(&state, &req.model)
+        .await?
+        .unwrap_or_else(|| req.model.clone());
     let context_size = req.requested_context_size();
     let echo_load_config = req.echo_load_config;
 
