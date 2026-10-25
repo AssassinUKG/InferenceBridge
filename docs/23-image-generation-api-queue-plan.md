@@ -1,6 +1,7 @@
 # Image Generation API and Shared Queue Plan
 
-**Status:** Implemented and rebuilt; live smoke checks pass, Phase 5 stress certification remains  
+**Status:** Implemented; live queue/recovery checks and the deterministic
+native-process fault/soak matrix pass. The fault matrix did not allocate GPU weights.
 **Created:** 2026-07-23  
 **Depends on:** [22-image-generation-integration-plan.md](22-image-generation-integration-plan.md)
 
@@ -56,20 +57,20 @@ This is the code-owned source of truth. It returns:
   "automatic_model_swap_enabled": true,
   "chat_model_loaded": true,
   "blocked_reason": null,
-  "default_model": "qwen-image-2512-q6",
+  "default_model": "qwen-image-2.1-q4-k-m",
   "default_quality": "quality",
   "default_size": "1024x1024",
   "supported_sizes": [
     "1024x1024",
-    "1328x1328",
-    "1664x928",
-    "928x1664",
-    "1472x1104",
-    "1104x1472",
-    "1584x1056",
-    "1056x1584"
+    "2048x2048",
+    "2048x1152",
+    "1152x2048",
+    "1536x1152",
+    "1152x1536",
+    "1536x1024",
+    "1024x1536"
   ],
-  "supported_steps": [30, 40, 50, 60],
+  "supported_steps": [8, 20, 30, 40, 50, 60],
   "queue": {
     "active": 0,
     "waiting": 0,
@@ -331,6 +332,14 @@ Chat-attached jobs continue to show their existing progress card. Externally
 submitted jobs also appear in the shared Image Jobs view, labelled with their
 client and correlation ID when provided.
 
+The chat composer remains usable while this queue owns the GPU. New desktop
+chat turns enter a separate visible per-conversation FIFO and wait behind every
+already-accepted image job. They drain one at a time only after the image queue
+is empty and the chat runtime has been restored. This avoids losing midway
+input without allowing chat inference to race an image swap. External API chat
+requests continue to receive an explicit 503 during image ownership so callers
+can retry according to their own policy.
+
 The desktop listens to the same job-manager broadcast used by SSE. It must not
 maintain an independent queue.
 
@@ -424,7 +433,8 @@ restart.
 - [x] Show every queued position and republish changes immediately.
 - [x] Keep chat progress cards backed by the shared manager.
 - [x] Add queue-full and blocked-restoration states.
-- [ ] Add an explicit disconnected/reconnecting state to external client UIs.
+- [x] Show explicit disconnected/reconnecting states in Mauler's image progress
+  UI, with a visible return to connected polling. Other clients own their UI.
 
 ### Phase 4 - Mauler integration
 
@@ -437,16 +447,25 @@ restart.
 
 ### Phase 5 - certification
 
-- [ ] Run API success, cancellation, timeout, crash, OOM, and invalid-output
-  recovery tests with a loaded chat model.
-- [ ] Verify FIFO ordering and position updates with a full queue.
-- [ ] Verify one active image process under concurrent desktop and API
+- [x] Run timeout, independent native crash, CUDA OOM-style, and invalid-output
+  recovery through the production process/swap lifecycle with a loaded chat
+  model and deterministic fault runner. This is not a live GPU OOM test.
+- [x] Verify FIFO ordering and position updates with a full queue.
+- [x] Verify one active image process under concurrent API
   submissions.
-- [ ] Verify an idempotent retry creates no duplicate job.
-- [ ] Verify SSE reconnect and polling report identical state.
-- [ ] Verify client disconnect does not lose or duplicate a job.
-- [ ] Verify restart recovery exposes every interrupted job honestly.
-- [ ] Run repeated queued swap cycles and confirm exact chat restoration.
+- [x] Verify an idempotent retry creates no duplicate job.
+- [x] Verify SSE reconnect and polling report identical state.
+- [x] Verify client disconnect does not lose or duplicate a job.
+- [x] Verify restart recovery exposes every interrupted job honestly and reaps
+  the orphaned image process.
+- [x] Confirm exact chat restoration between completed and cancelled queued
+  jobs.
+- [x] Run ten consecutive unload/image/restore cycles through the production
+  lifecycle with the deterministic native runner; rerun after lifecycle changes.
+
+Detailed live evidence, job timings, and the startup socket-recovery finding are
+recorded in
+[30-qwen-image-21-phase5-certification.md](30-qwen-image-21-phase5-certification.md).
 
 ## Source validation completed
 
@@ -477,7 +496,9 @@ confirmed that `/v1/runtime/status`, `/v1/models`, and
 `/v1/images/capabilities` respond from the rebuilt binary, the image runtime is
 ready with an empty queue, and a chat request cannot silently load or switch a
 model while automatic model changes are disabled. The destructive and
-long-running Phase 5 matrix above remains intentionally open.
+originally left the destructive Phase 5 matrix open. The non-destructive and
+restart portions ran on 2026-09-26; the deterministic native fault and ten-cycle
+soak matrix completed on 2026-10-01. See the Phase 5 certification for scope.
 
 ## Acceptance criteria
 

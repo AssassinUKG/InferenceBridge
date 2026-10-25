@@ -11,6 +11,7 @@ import {
   clampHubListWidth,
   defaultHubListWidth,
   isSmallQuant,
+  isAuxiliaryQuant,
   localLoadPresetEligible,
   modelHubRecommendationScore,
   quantQualityLabel,
@@ -43,6 +44,24 @@ test("installation state does not influence the recommendation", () => {
   const availableQ6 = quant("Q6_K", { installed: false });
   assert.equal(chooseRecommendedQuant([availableQ6, installedQ4]), installedQ4);
   assert.equal(chooseRecommendedQuant([]), null);
+});
+
+test("draft-only GGUF is not recommended over a main model", () => {
+  const draft = { quant: "Q8_0", filename: "OrcaCyber-Nano-1.0-AI-Defense-DFlash2-Q8_0.gguf", size_bytes: 2_056_414_112 };
+  const main = { quant: "15.7G", filename: "OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf", size_bytes: 15_695_148_832 };
+  assert.equal(isAuxiliaryQuant(draft), true);
+  assert.equal(isAuxiliaryQuant(main), false);
+  assert.equal(chooseRecommendedQuant([draft, main]), main);
+  assert.equal(quantQualityLabel(draft), "Speculative draft companion");
+  assert.equal(isSmallQuant(draft), false);
+});
+
+test("24 GB GPU recommends the larger custom main build; 16 GB the smaller", () => {
+  const draft = { quant: "Q8_0", filename: "OrcaCyber-DFlash2-Q8_0.gguf", size_bytes: 2_056_414_112 };
+  const smaller = { quant: "13G", filename: "OrcaCyber-Mix-13G.gguf", size_bytes: 12_993_304_352 };
+  const larger = { quant: "15.7G", filename: "OrcaCyber-Mix-15.7G.gguf", size_bytes: 15_695_148_832 };
+  assert.equal(chooseRecommendedQuant([draft, smaller, larger], 24 * 1024), larger);
+  assert.equal(chooseRecommendedQuant([draft, smaller, larger], 16 * 1024), smaller);
 });
 
 test("quant guidance explains common quality tiers", () => {

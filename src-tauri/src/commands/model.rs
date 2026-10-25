@@ -73,6 +73,9 @@ pub fn write_llama_crash_report(
         report.push_str(&format!("parallel_slots: {}\n", preview.parallel_slots));
         report.push_str(&format!("fit_mode: {:?}\n", preview.fit_mode));
         report.push_str(&format!("cache_ram_mb: {:?}\n", preview.cache_ram_mb));
+        report.push_str(&format!("slot_save_path: {}\n", preview.slot_save_path));
+        report.push_str(&format!("cache_idle_slots: {}\n", preview.cache_idle_slots));
+        report.push_str(&format!("lora_paths: {:?}\n", preview.lora_paths));
         report.push_str(&format!("ctxcp: {:?}\n", preview.ctxcp));
         report.push_str(&format!("use_jinja: {}\n", preview.use_jinja));
         report.push_str(&format!("reasoning_mode: {:?}\n", preview.reasoning_mode));
@@ -687,7 +690,7 @@ mod tests {
         loaded_context_satisfies_request, qwen38_default_kv_type, qwen38_default_speculation,
         recovery_target_matches, resolve_launch_context_size, stderr_reports_port_collision,
         stderr_reports_unsupported_bf16_cache, with_agent_stability_sampling, HealthReadiness,
-        RuntimeLoadOverrides,
+        ModelRestoreSnapshot, RuntimeLoadOverrides,
     };
 
     #[test]
@@ -716,6 +719,28 @@ mod tests {
         assert_eq!(requested.gpu_layers, Some(18));
         assert_eq!(requested.parallel_slots, Some(1));
         assert_eq!(requested.kv_cache_precision.as_deref(), Some("q8_0"));
+    }
+
+    #[test]
+    fn last_used_snapshot_round_trips_exact_launch_settings() {
+        let snapshot = ModelRestoreSnapshot {
+            model_name: "RVN-Q4_K_M-multilingual-mtp.gguf".to_string(),
+            model_path: "C:\\models\\RVN-Q4_K_M-multilingual-mtp.gguf".to_string(),
+            context_size: Some(35_072),
+            overrides: RuntimeLoadOverrides {
+                gpu_layers: Some(999),
+                kv_cache_precision: Some("f16".to_string()),
+                spec_type: Some("draft-mtp".to_string()),
+                spec_draft_n_max: Some(2),
+                attach_mmproj: Some(true),
+                force_reload: true,
+                ..RuntimeLoadOverrides::default()
+            },
+        };
+        let serialized = serde_json::to_value(&snapshot).expect("serialize last-used launch");
+        let restored: ModelRestoreSnapshot =
+            serde_json::from_value(serialized).expect("restore last-used launch");
+        assert_eq!(restored, snapshot);
     }
 
     #[test]
@@ -1114,7 +1139,7 @@ pub fn get_effective_profile_for_shared(
     effective_profile_info_from_state(state, model_name)
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeLoadOverrides {
     pub gpu_layers: Option<i32>,
     pub threads: Option<u32>,
@@ -1158,9 +1183,10 @@ pub struct RuntimeLoadOverrides {
     pub force_reload: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelRestoreSnapshot {
     pub model_name: String,
+    pub model_path: String,
     pub context_size: Option<u32>,
     pub overrides: RuntimeLoadOverrides,
 }
@@ -1169,6 +1195,7 @@ impl ModelRestoreSnapshot {
     fn from_launch_config(model_name: String, config: &LaunchConfig) -> Self {
         Self {
             model_name,
+            model_path: config.model_path.to_string_lossy().to_string(),
             context_size: config.context_size,
             overrides: RuntimeLoadOverrides {
                 gpu_layers: Some(config.gpu_layers),
@@ -1216,6 +1243,26 @@ impl ModelRestoreSnapshot {
                 force_reload: true,
             },
         }
+    }
+}
+
+fn read_last_used_snapshot() -> Result<Option<ModelRestoreSnapshot>, String> {
+    crate::models::overrides::last_used_launch()
+        .map(|value| {
+            serde_json::from_value(value)
+                .map_err(|error| format!("Saved last-used model settings are invalid: {error}"))
+        })
+        .transpose()
+}
+
+fn persist_last_used_snapshot(snapshot: &ModelRestoreSnapshot) {
+    match serde_json::to_value(snapshot) {
+        Ok(value) => {
+            if let Err(error) = crate::models::overrides::set_last_used_launch(value) {
+                tracing::warn!(%error, "Could not save the last-used model settings");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "Could not serialize the last-used model settings"),
     }
 }
 
@@ -1431,8 +1478,15 @@ pub async fn backend_load_model_with_overrides(
     context_size: Option<u32>,
     overrides: RuntimeLoadOverrides,
 ) -> Result<String, String> {
-    backend_load_model_with_overrides_internal(state, model_name, context_size, overrides, false)
-        .await
+    backend_load_model_with_overrides_internal(
+        state,
+        model_name,
+        context_size,
+        overrides,
+        false,
+        false,
+    )
+    .await
 }
 
 pub async fn backend_restore_model_snapshot(
@@ -1445,6 +1499,7 @@ pub async fn backend_restore_model_snapshot(
         snapshot.context_size,
         snapshot.overrides,
         true,
+        true,
     )
     .await
 }
@@ -1455,6 +1510,7 @@ async fn backend_load_model_with_overrides_internal(
     mut context_size: Option<u32>,
     mut overrides: RuntimeLoadOverrides,
     image_restore: bool,
+    exact_snapshot: bool,
 ) -> Result<String, String> {
     let load_mutex = {
         let s = state.read().await;
@@ -1557,7 +1613,7 @@ async fn backend_load_model_with_overrides_internal(
                 })?
         };
 
-        if !image_restore {
+        if !image_restore && !exact_snapshot {
             if let Some(stored) = model_launch_preferences(&model.filename).remembered_config {
                 // Version 4 stores a backend-ready runtime request alongside the
                 // richer UI form state. Older entries only have `config`, so keep
@@ -1850,6 +1906,10 @@ async fn backend_load_model_with_overrides_internal(
             fit_mode: Some(process_config.fit_mode.clone())
                 .filter(|value| !value.trim().is_empty()),
             cache_ram_mb: process_config.cache_ram_mb,
+            slot_save_path: process_config.slot_save_path.clone(),
+            cache_idle_slots: process_config.cache_idle_slots,
+            lora_paths: process_config.lora_paths.clone(),
+            lora_init_without_apply: process_config.lora_init_without_apply,
             ctxcp: process_config.ctxcp,
             use_jinja,
             reasoning_mode: Some(process_config.reasoning_mode.clone())
@@ -2398,6 +2458,12 @@ async fn backend_load_model_with_overrides_internal(
         }
     }
 
+    if !image_restore {
+        if let Some(snapshot) = state.read().await.last_model_restore.clone() {
+            persist_last_used_snapshot(&snapshot);
+        }
+    }
+
     let result = format!("Loaded {size_info}");
     publish_model_load_progress(
         &state,
@@ -2600,6 +2666,7 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                     .and_then(|preview| preview.mmproj_path.as_ref())
                     .is_some();
             let managed_template = m.template_candidate.as_ref();
+            let hf_hints = m.hf_profile_hints.as_ref();
             ModelInfo {
                 filename: m.filename.clone(),
                 path: m.path.to_string_lossy().to_string(),
@@ -2623,6 +2690,7 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                     .gguf_meta
                     .as_ref()
                     .and_then(|g| g.context_length)
+                    .or_else(|| hf_hints.and_then(|hints| hints.context_length))
                     .or(m.profile.max_context_window),
                 max_output_tokens: m.profile.default_max_output_tokens,
                 default_temperature: m.profile.default_temperature,
@@ -2641,6 +2709,22 @@ pub async fn list_models(state: tauri::State<'_, SharedState>) -> Result<Vec<Mod
                     .hf_metadata
                     .as_ref()
                     .and_then(|metadata| metadata.file.clone()),
+                hf_source_repo: hf_hints.and_then(|hints| hints.source_repo_id.clone()),
+                hf_active_revision: hf_hints.and_then(|hints| hints.active_revision.clone()),
+                hf_model_type: hf_hints.and_then(|hints| hints.model_type.clone()),
+                hf_architectures: hf_hints
+                    .map(|hints| hints.architectures.clone())
+                    .unwrap_or_default(),
+                hf_base_model: hf_hints.and_then(|hints| hints.base_model.clone()),
+                hf_context_window: hf_hints.and_then(|hints| hints.context_length),
+                hf_transformers_version: hf_hints
+                    .and_then(|hints| hints.transformers_version.clone()),
+                hf_generation_temperature: hf_hints.and_then(|hints| hints.generation_temperature),
+                hf_generation_top_p: hf_hints.and_then(|hints| hints.generation_top_p),
+                hf_generation_top_k: hf_hints.and_then(|hints| hints.generation_top_k),
+                hf_generation_repetition_penalty: hf_hints
+                    .and_then(|hints| hints.generation_repetition_penalty),
+                hf_generation_do_sample: hf_hints.and_then(|hints| hints.generation_do_sample),
                 template_mode: if is_loaded {
                     last_launch_preview
                         .as_ref()
@@ -2827,6 +2911,18 @@ async fn list_active_external_provider_models(state: SharedState) -> Option<Vec<
                     think_tag_style: "None".to_string(),
                     hf_repo: None,
                     hf_file: None,
+                    hf_source_repo: None,
+                    hf_active_revision: None,
+                    hf_model_type: None,
+                    hf_architectures: Vec::new(),
+                    hf_base_model: None,
+                    hf_context_window: None,
+                    hf_transformers_version: None,
+                    hf_generation_temperature: None,
+                    hf_generation_top_p: None,
+                    hf_generation_top_k: None,
+                    hf_generation_repetition_penalty: None,
+                    hf_generation_do_sample: None,
                     template_mode: None,
                     template_source: Some(provider.name.clone()),
                     vision_runtime_ready: false,
@@ -2935,6 +3031,7 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
             cancel.cancel();
         }
         s.generation_cancels.clear();
+        s.generation_sessions.clear();
         s.generation_cancel.cancel();
         s.active_generation = None;
         s.process.begin_shutdown()
@@ -3020,6 +3117,7 @@ pub async fn stop_model_for_binary_update(state: SharedState) -> Result<Option<S
             cancel.cancel();
         }
         s.generation_cancels.clear();
+        s.generation_sessions.clear();
         s.generation_cancel.cancel();
         s.active_generation = None;
         s.process.begin_shutdown()
@@ -3758,6 +3856,18 @@ pub struct ModelInfo {
     pub think_tag_style: String,
     pub hf_repo: Option<String>,
     pub hf_file: Option<String>,
+    pub hf_source_repo: Option<String>,
+    pub hf_active_revision: Option<String>,
+    pub hf_model_type: Option<String>,
+    pub hf_architectures: Vec<String>,
+    pub hf_base_model: Option<String>,
+    pub hf_context_window: Option<u32>,
+    pub hf_transformers_version: Option<String>,
+    pub hf_generation_temperature: Option<f32>,
+    pub hf_generation_top_p: Option<f32>,
+    pub hf_generation_top_k: Option<i32>,
+    pub hf_generation_repetition_penalty: Option<f32>,
+    pub hf_generation_do_sample: Option<bool>,
     pub template_mode: Option<String>,
     pub template_source: Option<String>,
     pub vision_runtime_ready: bool,
@@ -3857,25 +3967,61 @@ pub async fn set_model_vision_override(
 pub async fn reload_last_known_good(
     state: tauri::State<'_, SharedState>,
 ) -> Result<String, String> {
-    let preview = {
+    let snapshot = {
         let s = state.read().await;
-        s.last_known_good_config.clone()
+        s.last_model_restore.clone()
     }
-    .ok_or_else(|| "No last known good launch configuration has been recorded yet".to_string())?;
+    .or(read_last_used_snapshot()?)
+    .ok_or_else(|| "No last-used model settings have been recorded yet".to_string())?;
+    load_saved_model_snapshot(state.inner().clone(), snapshot).await
+}
 
-    let model_name = std::path::Path::new(&preview.model_path)
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .ok_or_else(|| "Last known good config does not contain a valid model path".to_string())?;
+#[derive(Clone, serde::Serialize)]
+pub struct LastUsedModelInfo {
+    pub model_name: String,
+    pub model_path: String,
+    pub context_size: Option<u32>,
+    pub spec_type: Option<String>,
+}
 
-    if !std::path::Path::new(&preview.model_path).exists() {
+#[tauri::command]
+pub async fn get_last_used_model() -> Result<Option<LastUsedModelInfo>, String> {
+    Ok(
+        read_last_used_snapshot()?.map(|snapshot| LastUsedModelInfo {
+            model_name: snapshot.model_name,
+            model_path: snapshot.model_path,
+            context_size: snapshot.context_size,
+            spec_type: snapshot.overrides.spec_type,
+        }),
+    )
+}
+
+async fn load_saved_model_snapshot(
+    state: SharedState,
+    snapshot: ModelRestoreSnapshot,
+) -> Result<String, String> {
+    if !std::path::Path::new(&snapshot.model_path).is_file() {
         return Err(format!(
-            "The last known good model path no longer exists: {}",
-            preview.model_path
+            "The last-used model file no longer exists: {}",
+            snapshot.model_path
         ));
     }
+    backend_load_model_with_overrides_internal(
+        state,
+        snapshot.model_path,
+        snapshot.context_size,
+        snapshot.overrides,
+        false,
+        true,
+    )
+    .await
+}
 
-    backend_load_model(state.inner().clone(), model_name, None).await
+#[tauri::command]
+pub async fn load_last_used_model(state: tauri::State<'_, SharedState>) -> Result<String, String> {
+    let snapshot = read_last_used_snapshot()?
+        .ok_or_else(|| "No last-used model settings have been recorded yet".to_string())?;
+    load_saved_model_snapshot(state.inner().clone(), snapshot).await
 }
 
 #[tauri::command]

@@ -223,6 +223,7 @@ pub fn normalize_settings(mut settings: DesktopToolsConfig) -> Result<DesktopToo
     }
     settings.max_file_bytes = settings.max_file_bytes.clamp(4_096, 8 * 1024 * 1024);
     settings.max_tool_calls = settings.max_tool_calls.clamp(1, 16);
+    settings.max_routed_tools = settings.max_routed_tools.clamp(1, 16);
     settings.timeout_seconds = settings.timeout_seconds.clamp(5, 300);
     settings.web_search_provider = settings.web_search_provider.trim().to_ascii_lowercase();
     if settings.web_search_provider.is_empty() {
@@ -516,6 +517,134 @@ pub fn enabled_tool_names(config: &DesktopToolsConfig) -> Vec<&'static str> {
 pub fn tool_schemas(config: &DesktopToolsConfig) -> Vec<Value> {
     enabled_tool_names(config)
         .into_iter()
+        .filter_map(|name| tool_schema(name, config))
+        .collect()
+}
+
+/// Select a compact, deterministic schema set for the current turn. Local
+/// models are more reliable when they do not have to choose among a dozen
+/// unrelated tools, especially Qwen3.8 with serial tool execution.
+pub fn tool_schemas_for_prompt(config: &DesktopToolsConfig, prompt: &str) -> Vec<Value> {
+    if !config.smart_routing {
+        return tool_schemas(config);
+    }
+    let enabled = enabled_tool_names(config);
+    if enabled.len() <= config.max_routed_tools.max(1) {
+        return enabled
+            .into_iter()
+            .filter_map(|name| tool_schema(name, config))
+            .collect();
+    }
+
+    let text = prompt.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
+    fn add_selected(
+        enabled: &[&'static str],
+        selected: &mut Vec<&'static str>,
+        names: &[&'static str],
+    ) {
+        for name in names {
+            if enabled.contains(name) && !selected.contains(name) {
+                selected.push(name);
+            }
+        }
+    }
+    let mut selected: Vec<&'static str> = Vec::new();
+
+    if has(&["json", "openapi", "swagger", "schema", "api spec"]) {
+        add_selected(&enabled, &mut selected, &["inspect_json", "read_file"]);
+    }
+    if has(&[
+        "file",
+        "folder",
+        "directory",
+        "project",
+        "workspace",
+        "path",
+        "source",
+        "codebase",
+    ]) {
+        add_selected(
+            &enabled,
+            &mut selected,
+            &["read_file", "list_directory", "search_files"],
+        );
+    }
+    if has(&["find", "search", "where is", "locate"]) {
+        add_selected(&enabled, &mut selected, &["search_files", "list_directory"]);
+    }
+    if has(&["git", "commit", "branch", "diff", "repository", "repo "]) {
+        add_selected(
+            &enabled,
+            &mut selected,
+            &[
+                "git_status",
+                "git_diff",
+                "git_diff_staged",
+                "git_log",
+                "git_show",
+            ],
+        );
+    }
+    if has(&["http://", "https://", "url", "website", "web page", "fetch"]) {
+        add_selected(&enabled, &mut selected, &["fetch_url"]);
+    }
+    if has(&[
+        "online",
+        "latest",
+        "news",
+        "web search",
+        "look up",
+        "research",
+    ]) {
+        add_selected(&enabled, &mut selected, &["search_web", "fetch_url"]);
+    }
+    if has(&[
+        "edit",
+        "change",
+        "fix",
+        "update",
+        "write",
+        "create",
+        "implement",
+        "patch",
+    ]) {
+        add_selected(
+            &enabled,
+            &mut selected,
+            &["read_file", "search_files", "write_file"],
+        );
+    }
+    if has(&[
+        "terminal",
+        "command",
+        "build",
+        "compile",
+        "test",
+        "npm",
+        "cargo",
+        "powershell",
+        "bash",
+        "run ",
+    ]) {
+        add_selected(&enabled, &mut selected, &["run_command"]);
+    }
+    if has(&["mcp", "tool server", "external tool", "connector"]) {
+        add_selected(&enabled, &mut selected, &["mcp_call"]);
+    }
+
+    // Safe discovery defaults make vague follow-up requests useful without
+    // widening permission boundaries or exposing mutation tools unnecessarily.
+    if selected.is_empty() {
+        add_selected(
+            &enabled,
+            &mut selected,
+            &["read_file", "search_files", "list_directory"],
+        );
+    }
+    selected
+        .into_iter()
+        .take(config.max_routed_tools.clamp(1, 16))
         .filter_map(|name| tool_schema(name, config))
         .collect()
 }
@@ -2806,6 +2935,25 @@ mod tests {
         assert!(!names.contains(&"run_command"));
         config.mode = "developer".to_string();
         assert!(enabled_tool_names(&config).contains(&"run_command"));
+    }
+
+    #[test]
+    fn smart_routing_exposes_only_prompt_relevant_enabled_tools() {
+        let mut config = DesktopToolsConfig::default();
+        config.mode = "developer".to_string();
+        config.allow_outside_roots = true;
+        config.fetch_url = true;
+        config.smart_routing = true;
+        config.max_routed_tools = 3;
+
+        let schemas =
+            tool_schemas_for_prompt(&config, "Inspect this OpenAPI JSON file for schema errors");
+        let names = schemas
+            .iter()
+            .filter_map(|schema| schema.pointer("/function/name").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["inspect_json", "read_file", "list_directory"]);
+        assert!(!names.contains(&"run_command"));
     }
 
     #[test]

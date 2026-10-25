@@ -16,6 +16,10 @@ const contextPanelSource = await readFile(
   new URL("../src/components/Context/ContextPanel.tsx", import.meta.url),
   "utf8",
 );
+const globalStylesSource = await readFile(
+  new URL("../src/styles/globals.css", import.meta.url),
+  "utf8",
+);
 
 test("old model settings without KV precision migrate to automatic", () => {
   assert.deepEqual(
@@ -114,4 +118,55 @@ test("Context provides a dedicated emergency stop for the active generation", ()
   assert.match(contextPanelSource, /disabled=\{!activeGeneration \|\| stopRequested\}/);
   assert.match(contextPanelSource, /await onStopGeneration\(\)/);
   assert.match(contextPanelSource, /without unloading the model/);
+});
+
+test("Context offers persistent overview, telemetry, and compact dashboard views", () => {
+  assert.match(contextPanelSource, /data-testid="context-view-switcher"/);
+  assert.match(contextPanelSource, /id: "overview"/);
+  assert.match(contextPanelSource, /id: "telemetry"/);
+  assert.match(contextPanelSource, /id: "compact"/);
+  assert.match(contextPanelSource, /window\.localStorage\.setItem\(CONTEXT_VIEW_STORAGE_KEY, view\)/);
+  assert.match(contextPanelSource, /data-testid="context-telemetry-view"/);
+  assert.match(contextPanelSource, /data-testid="context-compact-view"/);
+  assert.match(contextPanelSource, /return "telemetry"/);
+  assert.match(contextPanelSource, /id: "telemetry"[\s\S]*id: "overview"[\s\S]*id: "compact"/);
+  assert.match(contextPanelSource, /className="flex h-full w-full max-w-none/);
+  assert.doesNotMatch(contextPanelSource, /xl:max-w-7xl/);
+});
+
+test("Context telemetry uses bounded vector history rather than a heavy canvas renderer", () => {
+  assert.match(contextPanelSource, /current\.slice\(-71\)/);
+  assert.match(contextPanelSource, /<svg/);
+  assert.doesNotMatch(contextPanelSource, /<canvas/);
+});
+
+test("Context telemetry shares the app surface palette while keeping vector accents", () => {
+  assert.match(
+    globalStylesSource,
+    /\.ib-context-telemetry-shell[\s\S]*?border: 1px solid var\(--border\);[\s\S]*?background: var\(--surface-0\);/,
+  );
+  assert.match(
+    globalStylesSource,
+    /\.ib-context-chart-card[\s\S]*?border: 1px solid var\(--border\);[\s\S]*?background: var\(--surface-1\);/,
+  );
+  assert.doesNotMatch(
+    globalStylesSource,
+    /\.ib-context-telemetry-shell[\s\S]*?radial-gradient\(/,
+  );
+  assert.match(contextPanelSource, /fill="var\(--surface-0\)" stroke="var\(--border\)"/);
+});
+
+test("Context telemetry panels can be rearranged accessibly and persist their order", () => {
+  assert.match(contextPanelSource, /data-testid="context-arrange-panels"/);
+  assert.match(contextPanelSource, /draggable=\{arranging\}/);
+  assert.match(contextPanelSource, /window\.localStorage\.setItem\(TELEMETRY_LAYOUT_STORAGE_KEY/);
+  assert.match(contextPanelSource, /aria-label=\{`Move \$\{id\} panel earlier`\}/);
+  assert.match(contextPanelSource, /Restore the original telemetry panel order/);
+});
+
+test("Context controls and visual telemetry expose explanatory hints", () => {
+  assert.match(contextPanelSource, /Switching views does not interrupt the loaded model/);
+  assert.match(contextPanelSource, /telemetryPanelHints/);
+  assert.match(contextPanelSource, /title="Open Benchmarks and run a measured performance test/);
+  assert.match(contextPanelSource, /title="Reports context compaction or pressure-management actions/);
 });

@@ -23,6 +23,41 @@ fn benchmark_model_names_match(loaded: &str, requested: &str) -> bool {
     normalize(loaded) == normalize(requested)
 }
 
+fn benchmark_context_matches(
+    requested: u32,
+    launch_context: Option<u32>,
+    actual_context: Option<u32>,
+) -> bool {
+    // llama-server can round an explicit context up to its KV-cache alignment.
+    // Require the same observed launch and actual context, within one alignment
+    // block, so a genuinely different context candidate is not silently reused.
+    matches!((launch_context, actual_context), (Some(launch), Some(actual))
+        if launch == actual && actual >= requested && actual - requested <= 256)
+}
+
+fn benchmark_expected_runtime(
+    spec_type: Option<String>,
+    spec_draft_n_max: Option<u32>,
+    supports_self_mtp: bool,
+) -> (Option<String>, Option<u32>, String, u32) {
+    match spec_type {
+        Some(value)
+            if matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "off" | "none" | "disabled"
+            ) =>
+        {
+            (Some(value), Some(0), String::new(), 0)
+        }
+        Some(value) => {
+            let n = spec_draft_n_max.unwrap_or(0);
+            (Some(value.clone()), Some(n), value, n)
+        }
+        None if supports_self_mtp => (Some(String::new()), Some(0), "draft-mtp".to_string(), 2),
+        None => (Some(String::new()), Some(0), String::new(), 0),
+    }
+}
+
 async fn benchmark_crash_tail(shared_state: &SharedState) -> Option<String> {
     let (stderr, exit_status, preview) = {
         let s = shared_state.read().await;
@@ -101,23 +136,17 @@ async fn load_benchmark_model(
         // A null spec candidate means benchmark-controlled auto detection, not
         // "inherit whatever speculative settings happen to be active globally".
         let (benchmark_spec_type, benchmark_spec_draft_n_max, expected_spec_type, expected_n) =
-            match spec_type {
-                Some(value) => {
-                    let n = spec_draft_n_max.unwrap_or(0);
-                    (Some(value.clone()), Some(n), value, n)
-                }
-                None if supports_self_mtp => {
-                    (Some(String::new()), Some(0), "draft-mtp".to_string(), 2)
-                }
-                None => (Some(String::new()), Some(0), String::new(), 0),
-            };
+            benchmark_expected_runtime(spec_type, spec_draft_n_max, supports_self_mtp);
         let model_matches = s.loaded_model.as_deref().map_or(false, |loaded| {
             benchmark_model_names_match(loaded, model_name)
         });
-        let context_ok = s
-            .model_stats
-            .as_ref()
-            .map_or(false, |stats| stats.context_size == context_size);
+        let context_ok = benchmark_context_matches(
+            context_size,
+            s.last_launch_preview
+                .as_ref()
+                .and_then(|preview| preview.context_size),
+            s.model_stats.as_ref().map(|stats| stats.context_size),
+        );
         let runtime_ok = s.last_launch_preview.as_ref().map_or(false, |preview| {
             preview.spec_type == expected_spec_type && preview.spec_draft_n_max == expected_n
         });
@@ -335,5 +364,49 @@ pub async fn run_agent_tool_loop(
                 )
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{benchmark_context_matches, benchmark_expected_runtime};
+
+    #[test]
+    fn benchmark_off_is_a_real_non_speculative_baseline() {
+        let (override_type, override_n, expected_type, expected_n) =
+            benchmark_expected_runtime(Some("off".to_string()), Some(0), true);
+        assert_eq!(override_type.as_deref(), Some("off"));
+        assert_eq!(override_n, Some(0));
+        assert_eq!(expected_type, "");
+        assert_eq!(expected_n, 0);
+    }
+
+    #[test]
+    fn benchmark_auto_uses_embedded_mtp_only_when_verified() {
+        let (_, _, supported_type, supported_n) = benchmark_expected_runtime(None, None, true);
+        let (_, _, ordinary_type, ordinary_n) = benchmark_expected_runtime(None, None, false);
+        assert_eq!((supported_type.as_str(), supported_n), ("draft-mtp", 2));
+        assert_eq!((ordinary_type.as_str(), ordinary_n), ("", 0));
+    }
+
+    #[test]
+    fn benchmark_context_reuse_allows_kv_alignment_not_a_different_candidate() {
+        assert!(benchmark_context_matches(
+            35_000,
+            Some(35_072),
+            Some(35_072)
+        ));
+        assert!(benchmark_context_matches(8_192, Some(8_192), Some(8_192)));
+        assert!(!benchmark_context_matches(
+            32_768,
+            Some(35_072),
+            Some(35_072)
+        ));
+        assert!(!benchmark_context_matches(
+            35_000,
+            Some(35_072),
+            Some(34_816)
+        ));
+        assert!(!benchmark_context_matches(35_000, None, Some(35_072)));
     }
 }

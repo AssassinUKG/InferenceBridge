@@ -1,3 +1,4 @@
+pub mod advanced;
 pub mod completions;
 pub mod embeddings;
 pub mod errors;

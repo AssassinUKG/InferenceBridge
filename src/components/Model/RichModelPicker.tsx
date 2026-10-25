@@ -12,7 +12,7 @@ import {
   Server,
   X,
 } from "lucide-react";
-import type { LoadProgress, ModelInfo, ProcessStatusInfo } from "../../lib/types";
+import type { LastUsedModelInfo, LoadProgress, ModelInfo, ProcessStatusInfo } from "../../lib/types";
 import { automaticModelGenerationPriority, modelPreference } from "../../lib/modelLoadProfiles";
 import { Button } from "../ui/Controls";
 import {
@@ -37,12 +37,14 @@ interface Props {
   isLoading: boolean;
   loadProgress: LoadProgress | null;
   error: string | null;
+  lastUsedModel?: LastUsedModelInfo | null;
   returnFocus: HTMLElement | null;
   switchingDisabledReason?: string | null;
   onClose: () => void;
   onConfigureLoad: (model: ModelInfo) => void;
   onOpenLibrary: () => void;
   onScan: () => void;
+  onLoadLastUsedModel?: () => void;
 }
 
 const FILTERS: Array<{ key: CapabilityFilter; label: string }> = [
@@ -133,12 +135,14 @@ export function RichModelPicker({
   isLoading,
   loadProgress,
   error,
+  lastUsedModel = null,
   returnFocus,
   switchingDisabledReason = null,
   onClose,
   onConfigureLoad,
   onOpenLibrary,
   onScan,
+  onLoadLastUsedModel,
 }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -294,6 +298,17 @@ export function RichModelPicker({
             <h2 id="rich-model-picker-title" className="truncate text-sm font-semibold" style={{ color: "var(--text-0)" }}>Choose a local model</h2>
             <p className="mt-0.5 text-[10px]" style={{ color: "var(--text-2)" }}>The active runtime is shared by Chat, the API, and connected clients.</p>
           </div>
+          {lastUsedModel && onLoadLastUsedModel && (
+            <Button
+              size="sm"
+              disabled={isLoading || !!switchingDisabledReason}
+              onClick={onLoadLastUsedModel}
+              title={`Reload ${lastUsedModel.model_name} with its last successful launch settings`}
+              icon={<RefreshCw size={13} />}
+            >
+              Load last used
+            </Button>
+          )}
           {activeProgress && (
             <div className="hidden items-center gap-2 rounded-full px-2.5 py-1 text-[10px] sm:flex" style={{ background: "rgba(59,130,246,0.1)", color: "#93c5fd", border: "1px solid rgba(59,130,246,0.22)" }}>
               <LoaderCircle size={11} className="animate-spin" />
@@ -359,7 +374,7 @@ export function RichModelPicker({
               </label>
             </div>
 
-            <div ref={listRef} id="model-picker-results" role="listbox" aria-label="Available local models" className="min-h-0 overflow-y-auto px-2 py-2" onKeyDown={handleListNavigation}>
+            <div ref={listRef} id="model-picker-results" role="listbox" aria-label="Available local models" className="ib-scroll-region min-h-0 overflow-y-auto px-2 py-2" onKeyDown={handleListNavigation}>
               {error && (
                 <div className="mx-1 mb-2 rounded-lg px-2.5 py-2 text-[10px] leading-4" role="alert" style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", color: "#fca5a5" }}>
                   {error}
@@ -442,7 +457,7 @@ export function RichModelPicker({
 
           <aside className={`${mobileDetailOpen ? "grid" : "hidden"} min-h-0 grid-rows-[minmax(0,1fr)_auto] md:grid`} style={{ background: "var(--bg)" }} aria-label="Selected model details">
             {selectedModel ? (
-              <div className="min-h-0 overflow-y-auto px-4 py-4 sm:px-5">
+              <div className="ib-scroll-region min-h-0 overflow-y-auto px-4 py-4 sm:px-5">
                 <button type="button" onClick={() => setMobileDetailOpen(false)} className="mb-3 flex items-center gap-1 text-xs md:hidden" style={{ color: "var(--text-1)" }}><ArrowLeft size={14} />Back to models</button>
 
                 <div className="flex items-start gap-3">

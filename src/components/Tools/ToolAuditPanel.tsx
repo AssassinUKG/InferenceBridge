@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { CheckCircle2, ChevronDown, ChevronRight, RefreshCw, Search, ShieldCheck, XCircle } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, RefreshCw, Search, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import type { ToolAuditEntry } from "../../lib/types";
-import { listDesktopToolAudit } from "../../lib/tauri";
+import { clearDesktopToolAudit, listDesktopToolAudit } from "../../lib/tauri";
 
 function parseJson(value: string | null): unknown {
   if (!value) return null;
@@ -33,7 +33,9 @@ export function ToolAuditPanel() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [expanded, setExpanded] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async (search = query) => {
     setLoading(true);
@@ -75,6 +77,23 @@ export function ToolAuditPanel() {
     ? entries
     : entries.filter((entry) => toolStatus(entry) === statusFilter);
 
+  const clearAudit = async () => {
+    if (!window.confirm("Clear the Tool Audit list across all chats? Current entries will be hidden from this view, but tool results in chats and generated files will remain. New tool calls will appear here.")) return;
+    setClearing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const count = await clearDesktopToolAudit();
+      setExpanded(null);
+      await load();
+      setNotice(`${count} tool ${count === 1 ? "call" : "calls"} cleared from this view. Chats and files were not changed.`);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setClearing(false);
+    }
+  };
+
   return (
     <section className="flex h-full min-h-0 flex-col bg-[var(--surface-0)]">
       <div className="shrink-0 border-b border-white/[0.07] px-5 py-4">
@@ -87,9 +106,14 @@ export function ToolAuditPanel() {
               Search every local, network, Git, terminal and MCP call recorded across chats.
             </p>
           </div>
-          <button type="button" onClick={() => void load()} disabled={loading} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[11px] text-[var(--text-1)] hover:bg-white/5 disabled:opacity-40">
-            <RefreshCw size={13} className={loading ? "animate-spin" : ""} /> Refresh
-          </button>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={() => void clearAudit()} disabled={clearing || loading || (entries.length === 0 && !query)} title="Hide current audit entries without deleting tool results from chats" className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[11px] text-[var(--text-1)] hover:bg-white/5 disabled:opacity-40">
+              <Trash2 size={13} /> {clearing ? "Clearing..." : "Clear list"}
+            </button>
+            <button type="button" onClick={() => void load()} disabled={loading || clearing} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[11px] text-[var(--text-1)] hover:bg-white/5 disabled:opacity-40">
+              <RefreshCw size={13} className={loading ? "animate-spin" : ""} /> Refresh
+            </button>
+          </div>
         </div>
         <div className="mt-4 flex flex-wrap gap-2">
           <label className="relative min-w-[240px] flex-1">
@@ -103,8 +127,9 @@ export function ToolAuditPanel() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+      <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto p-5">
         {error && <div className="mb-3 rounded-xl border border-red-400/20 bg-red-400/[0.06] px-3 py-2 text-xs text-red-200">{error}</div>}
+        {notice && <div className="mb-3 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] px-3 py-2 text-xs text-emerald-200">{notice}</div>}
         {!loading && visible.length === 0 && (
           <div className="flex h-48 items-center justify-center text-sm text-[var(--text-3)]">No matching tool calls.</div>
         )}

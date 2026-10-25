@@ -1323,7 +1323,14 @@ pub(crate) async fn resolve_loaded_model(
         }
         let runtime_running = matches!(s.process.state(), ProcessState::Running);
         let current_context_size = s.model_stats.as_ref().map(|stats| stats.context_size);
-        let target_model = if requested_model.trim().is_empty() {
+        let lane_target = crate::api::advanced::resolve_model_lane(
+            s.model_registry.list(),
+            requested_model.trim(),
+        );
+        let resolved_request = lane_target
+            .as_deref()
+            .unwrap_or_else(|| requested_model.trim());
+        let target_model = if resolved_request.is_empty() {
             s.loaded_model
                 .clone()
                 .ok_or_else(ApiErrorResponse::no_model)?
@@ -1331,26 +1338,26 @@ pub(crate) async fn resolve_loaded_model(
             .model_registry
             .list()
             .iter()
-            .find(|model| registry_model_matches_api_request(model, requested_model.trim()))
+            .find(|model| registry_model_matches_api_request(model, resolved_request))
         {
             model.filename.clone()
         } else if s
             .loaded_model
             .as_deref()
-            .map(|loaded| loaded_model_matches_request(loaded, requested_model.trim()))
+            .map(|loaded| loaded_model_matches_request(loaded, resolved_request))
             .unwrap_or(false)
         {
             s.loaded_model.clone().unwrap_or_default()
-        } else if requested_model_allows_api_jit_load(requested_model)
+        } else if requested_model_allows_api_jit_load(resolved_request)
             && s.config.server.api_model_autoload_enabled
         {
-            requested_model.trim().to_string()
-        } else if requested_model_allows_api_jit_load(requested_model) {
+            resolved_request.to_string()
+        } else if requested_model_allows_api_jit_load(resolved_request) {
             return Err(ApiErrorResponse::service_unavailable(
                 "Automatic API model loading is disabled. Load the model explicitly with POST /v1/models/load, or enable Automatic model changes in Settings.",
             ));
         } else {
-            return Err(ApiErrorResponse::model_not_found(requested_model.trim()));
+            return Err(ApiErrorResponse::model_not_found(resolved_request));
         };
 
         let needs_swap = match &s.loaded_model {
@@ -1363,7 +1370,7 @@ pub(crate) async fn resolve_loaded_model(
                     (Some(runtime_ref), Some(model)) => runtime_ref.matches_local_path(&model.path),
                     _ => {
                         loaded_model_matches_request(loaded, &target_model)
-                            || loaded_model_matches_request(loaded, requested_model)
+                            || loaded_model_matches_request(loaded, resolved_request)
                     }
                 };
                 let context_matches = context_request_matches_preview(
@@ -1820,7 +1827,7 @@ fn tool_parameters_for_name<'a>(
     })
 }
 
-fn validate_tool_arguments(
+pub(crate) fn validate_tool_arguments(
     tool_name: &str,
     arguments: &serde_json::Value,
     tools: Option<&Vec<serde_json::Value>>,
@@ -2405,6 +2412,63 @@ pub(crate) fn build_native_chat_body(
     serde_json::Value::Object(body)
 }
 
+/// Keep the tool schemas sent to llama-server aligned with the caller's
+/// per-turn contract. Some llama.cpp builds silently treat an OpenAI named
+/// choice object as `auto`, so narrow the advertised schemas and use the
+/// supported `required` string instead. A no-tool turn advertises no tools.
+pub(crate) fn normalize_native_tool_choice(
+    body: &mut serde_json::Value,
+) -> Result<(), ApiErrorResponse> {
+    let Some(choice) = body.get("tool_choice").cloned() else {
+        return Ok(());
+    };
+    if choice.as_str() == Some("none") {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("tools");
+            object.remove("parallel_tool_calls");
+        }
+        return Ok(());
+    }
+    let named = if choice.get("type").and_then(serde_json::Value::as_str) == Some("function") {
+        Some(
+            choice
+                .pointer("/function/name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    ApiErrorResponse::bad_request(
+                        "Named tool choice requires a nonempty function name.",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    if let Some(name) = named {
+        let matching = body
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|tool| {
+                tool.pointer("/function/name")
+                    .or_else(|| tool.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(name)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            return Err(ApiErrorResponse::bad_request(format!(
+                "Named tool `{name}` must match exactly one supplied tool definition."
+            )));
+        }
+        body["tools"] = serde_json::Value::Array(matching);
+        body["tool_choice"] = serde_json::Value::String("required".to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn native_replay_request(body: &serde_json::Value) -> CompletionRequest {
     let number_f32 = |key: &str| {
         body.get(key)
@@ -2683,6 +2747,103 @@ pub(crate) fn compact_native_messages_to_fit(
         )));
     }
 
+    let compaction = (!removed.is_empty()).then_some(CompactionInfo {
+        removed_messages: removed.len(),
+        remaining_messages: compacted.len(),
+        context_limit,
+        budget,
+    });
+    Ok((compacted, compaction))
+}
+
+/// Prefer llama-server's exact, template-aware count for native chat. The
+/// byte/4 estimate remains a fallback for older runtimes without this endpoint.
+/// Count the same body we will send for generation so tools, template overhead,
+/// and images are represented by the loaded model rather than a text heuristic.
+pub(crate) async fn compact_native_messages_to_fit_checked(
+    messages: &[ApiMessage],
+    context_limit: Option<u32>,
+    max_output_tokens: Option<u32>,
+    fixed_prompt_tokens: u32,
+    native_body: &serde_json::Value,
+    client: &LlamaClient,
+) -> Result<(Vec<ApiMessage>, Option<CompactionInfo>), ApiErrorResponse> {
+    let Some(context_limit) = context_limit.filter(|value| *value > 0) else {
+        return compact_native_messages_to_fit(
+            messages,
+            context_limit,
+            max_output_tokens,
+            fixed_prompt_tokens,
+        );
+    };
+    let output_reserve = max_output_tokens.unwrap_or(512);
+    if output_reserve >= context_limit.saturating_sub(256) {
+        return compact_native_messages_to_fit(
+            messages,
+            Some(context_limit),
+            max_output_tokens,
+            fixed_prompt_tokens,
+        );
+    }
+    let budget = context_limit.saturating_sub(output_reserve);
+    let mut compacted = coalesce_native_instruction_messages(messages);
+    let mut body = native_body.clone();
+    body["messages"] = api_messages_to_native_value(&compacted);
+    let mut count = match client.chat_input_tokens(&body).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(%error, "Exact native chat token count unavailable; using conservative estimate");
+            return compact_native_messages_to_fit(
+                messages,
+                Some(context_limit),
+                max_output_tokens,
+                fixed_prompt_tokens,
+            );
+        }
+    };
+    let mut removed = Vec::new();
+    while count > budget {
+        let Some(span) = native_oldest_evictable_span(&compacted) else {
+            break;
+        };
+        removed.extend(compacted.drain(span));
+        body["messages"] = api_messages_to_native_value(&compacted);
+        count = match client.chat_input_tokens(&body).await {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(%error, "Exact native chat recount unavailable; using conservative estimate");
+                return compact_native_messages_to_fit(
+                    messages,
+                    Some(context_limit),
+                    max_output_tokens,
+                    fixed_prompt_tokens,
+                );
+            }
+        };
+    }
+    if !removed.is_empty() {
+        let pairs = removed
+            .iter()
+            .map(|message| (message.role.clone(), native_message_text(message)))
+            .collect::<Vec<_>>();
+        let mut summary = crate::context::compressor::compress_messages(&pairs);
+        if summary.chars().count() > 2048 {
+            summary = summary.chars().take(2048).collect();
+            summary.push_str("...");
+        }
+        let without_summary = compacted.clone();
+        merge_native_compaction_summary(&mut compacted, summary);
+        body["messages"] = api_messages_to_native_value(&compacted);
+        match client.chat_input_tokens(&body).await {
+            Ok(with_summary) if with_summary <= budget => count = with_summary,
+            _ => compacted = without_summary,
+        }
+    }
+    if count > budget {
+        return Err(ApiErrorResponse::bad_request(format!(
+            "Native chat input uses {count} tokens, exceeding the {budget}-token prompt budget for the active {context_limit}-token context even after safe compaction. Reduce the newest message/image or load a larger context."
+        )));
+    }
     let compaction = (!removed.is_empty()).then_some(CompactionInfo {
         removed_messages: removed.len(),
         remaining_messages: compacted.len(),
@@ -3742,12 +3903,6 @@ pub async fn chat_completions(
             .max_tokens
             .or(server_defaults.3)
             .or(profile.default_max_output_tokens);
-        let (native_messages, compaction) = compact_native_messages_to_fit(
-            &req.messages,
-            context_limit,
-            max_output_tokens,
-            native_fixed_prompt_tokens(&req),
-        )?;
         let mut native_body = build_native_chat_body(
             &original_request_body,
             &req,
@@ -3756,6 +3911,16 @@ pub async fn chat_completions(
             server_defaults,
             &launch_defaults,
         );
+        normalize_native_tool_choice(&mut native_body)?;
+        let (native_messages, compaction) = compact_native_messages_to_fit_checked(
+            &req.messages,
+            context_limit,
+            max_output_tokens,
+            native_fixed_prompt_tokens(&req),
+            &native_body,
+            &client,
+        )
+        .await?;
         native_body["messages"] = api_messages_to_native_value(&native_messages);
         {
             let mut s = state.write().await;
@@ -3767,6 +3932,14 @@ pub async fn chat_completions(
         let generation_started_at = chrono::Utc::now().to_rfc3339();
         let generation_started = std::time::Instant::now();
         let gen = begin_api_generation(&state, model_name.clone()).await;
+        crate::state::capture_live_stream_request_for_request(
+            &state,
+            &gen.request_id,
+            "POST",
+            "/v1/chat/completions",
+            &original_request_body,
+        )
+        .await;
         let mut response = proxy_native_multimodal_chat_completion(
             state,
             client,
@@ -3814,6 +3987,14 @@ pub async fn chat_completions(
     let generation_started = std::time::Instant::now();
     let gen = begin_api_generation(&state, model_name.clone()).await;
     let request_id = gen.request_id.clone();
+    crate::state::capture_live_stream_request_for_request(
+        &state,
+        &request_id,
+        "POST",
+        "/v1/chat/completions",
+        &original_request_body,
+    )
+    .await;
 
     if has_images {
         return proxy_native_multimodal_chat_completion(
@@ -4477,6 +4658,7 @@ pub async fn text_completions(
         .await;
     }
 
+    let original_request_body = body.clone();
     let req: TextCompletionRequest = serde_json::from_value(body)
         .map_err(|error| ApiErrorResponse::bad_request(error.to_string()))?;
     if req.stream {
@@ -4579,6 +4761,14 @@ pub async fn text_completions(
     let generation_started = std::time::Instant::now();
     let gen = begin_api_generation(&state, model_name.clone()).await;
     let request_id = gen.request_id.clone();
+    crate::state::capture_live_stream_request_for_request(
+        &state,
+        &request_id,
+        "POST",
+        "/v1/completions",
+        &original_request_body,
+    )
+    .await;
     let response = match complete_with_live_capture(
         &state,
         &client,
@@ -4927,6 +5117,39 @@ mod tests {
     }
 
     #[test]
+    fn native_named_choice_advertises_only_the_selected_tool() {
+        let mut body = serde_json::json!({
+            "tools": [
+                {"type":"function","function":{"name":"lookup_alpha"}},
+                {"type":"function","function":{"name":"lookup_beta"}}
+            ],
+            "tool_choice": {"type":"function","function":{"name":"lookup_beta"}}
+        });
+        super::normalize_native_tool_choice(&mut body).expect("named choice should be valid");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["function"]["name"], "lookup_beta");
+        assert_eq!(body["tool_choice"], "required");
+
+        body["tool_choice"] = serde_json::json!({
+            "type": "function", "function": { "name": "missing" }
+        });
+        assert!(super::normalize_native_tool_choice(&mut body).is_err());
+    }
+
+    #[test]
+    fn native_no_tool_choice_omits_all_tool_schemas() {
+        let mut body = serde_json::json!({
+            "tools": [{"type":"function","function":{"name":"run_command"}}],
+            "tool_choice": "none",
+            "parallel_tool_calls": false
+        });
+        super::normalize_native_tool_choice(&mut body).expect("none should be valid");
+        assert!(body.get("tools").is_none());
+        assert!(body.get("parallel_tool_calls").is_none());
+        assert_eq!(body["tool_choice"], "none");
+    }
+
+    #[test]
     fn native_qwen_body_preserves_per_request_reasoning_controls() {
         let original = serde_json::json!({
             "messages": [{"role": "user", "content": "Use the tool now"}],
@@ -5128,6 +5351,74 @@ mod tests {
             fixed,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn native_compaction_uses_model_count_for_repetitive_near_32k_prompt() {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions/input_tokens",
+            axum::routing::post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let text = body["messages"][0]["content"].as_str().unwrap_or_default();
+                    axum::Json(serde_json::json!({
+                        "input_tokens": text.split_whitespace().count() + 16
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let port = listener.local_addr().expect("test address").port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
+        });
+        let client = LlamaClient::new(port);
+        let messages = vec![ApiMessage {
+            role: "user".to_string(),
+            content: Some(ApiMessageContent::Text("amber quartz ".repeat(12_000))),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            refusal: None,
+        }];
+        let body = serde_json::json!({
+            "model": "test",
+            "messages": super::api_messages_to_native_value(&messages),
+        });
+        assert!(
+            super::compact_native_messages_to_fit(&messages, Some(32_768), Some(96), 0).is_err()
+        );
+        let (kept, compaction) = super::compact_native_messages_to_fit_checked(
+            &messages,
+            Some(32_768),
+            Some(96),
+            0,
+            &body,
+            &client,
+        )
+        .await
+        .expect("actual 24K-token prompt should fit");
+        assert_eq!(kept.len(), 1);
+        assert!(compaction.is_none());
+
+        let oversized = vec![ApiMessage {
+            content: Some(ApiMessageContent::Text("amber quartz ".repeat(18_000))),
+            ..messages[0].clone()
+        }];
+        assert!(super::compact_native_messages_to_fit_checked(
+            &oversized,
+            Some(32_768),
+            Some(96),
+            0,
+            &body,
+            &client,
+        )
+        .await
+        .is_err());
+        server.abort();
     }
 
     #[test]
@@ -5368,6 +5659,10 @@ mod tests {
             parallel_slots: 1,
             fit_mode: None,
             cache_ram_mb: None,
+            slot_save_path: String::new(),
+            cache_idle_slots: false,
+            lora_paths: Vec::new(),
+            lora_init_without_apply: true,
             ctxcp: None,
             use_mmap: true,
             use_mlock: false,

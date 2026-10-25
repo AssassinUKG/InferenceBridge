@@ -77,6 +77,27 @@ pub struct HfSidecarCacheStatus {
     pub rollback_available: bool,
 }
 
+/// Conservative model/profile facts derived only from the already-approved
+/// small Hugging Face sidecars. These are display and fallback hints: GGUF
+/// header metadata and explicit per-model overrides remain authoritative.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HfProfileHints {
+    pub repo_id: String,
+    pub source_repo_id: Option<String>,
+    pub active_revision: Option<String>,
+    pub model_type: Option<String>,
+    pub architectures: Vec<String>,
+    pub base_model: Option<String>,
+    pub context_length: Option<u32>,
+    pub supports_vision: bool,
+    pub transformers_version: Option<String>,
+    pub generation_temperature: Option<f32>,
+    pub generation_top_p: Option<f32>,
+    pub generation_top_k: Option<i32>,
+    pub generation_repetition_penalty: Option<f32>,
+    pub generation_do_sample: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HfSidecarRollbackSummary {
     pub repo_id: String,
@@ -330,6 +351,187 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| format!("Failed to serialize {}: {error}", path.display()))?;
     atomic_write(path, &bytes)
+}
+
+fn read_cached_json(repo_id: &str, filename: &str) -> Option<serde_json::Value> {
+    let path = hf_sidecar_cache_path(repo_id, filename);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() == 0 || metadata.len() > HF_SIDECAR_MAX_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn nested_value<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a serde_json::Value> {
+    let mut current = value;
+    for key in keys {
+        current = current.get(*key)?;
+    }
+    Some(current)
+}
+
+fn first_string(value: &serde_json::Value, paths: &[&[&str]]) -> Option<String> {
+    paths.iter().find_map(|path| {
+        nested_value(value, path)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn first_u32(value: &serde_json::Value, paths: &[&[&str]]) -> Option<u32> {
+    paths.iter().find_map(|path| {
+        let number = nested_value(value, path)?.as_u64()?;
+        // Reject tokenizer "infinite" sentinels and values too large for a
+        // practical local llama.cpp context hint.
+        (number > 0 && number <= 16_777_216 && number <= u32::MAX as u64).then_some(number as u32)
+    })
+}
+
+fn profile_hints_from_values(
+    repo_id: &str,
+    manifest: &SidecarManifest,
+    config: Option<&serde_json::Value>,
+    generation: Option<&serde_json::Value>,
+    tokenizer: Option<&serde_json::Value>,
+) -> Option<HfProfileHints> {
+    if config.is_none() && generation.is_none() && tokenizer.is_none() {
+        return None;
+    }
+
+    let architectures = config
+        .and_then(|value| value.get("architectures"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let model_type = config.and_then(|value| {
+        first_string(
+            value,
+            &[
+                &["model_type"],
+                &["text_config", "model_type"],
+                &["language_config", "model_type"],
+            ],
+        )
+    });
+    let context_length = config
+        .and_then(|value| {
+            first_u32(
+                value,
+                &[
+                    &["max_position_embeddings"],
+                    &["text_config", "max_position_embeddings"],
+                    &["language_config", "max_position_embeddings"],
+                    &["n_positions"],
+                    &["seq_length"],
+                ],
+            )
+        })
+        .or_else(|| tokenizer.and_then(|value| first_u32(value, &[&["model_max_length"]])));
+    let explicit_base = config.and_then(|value| {
+        first_string(
+            value,
+            &[
+                &["base_model"],
+                &["base_model_name_or_path"],
+                &["_name_or_path"],
+                &["name_or_path"],
+            ],
+        )
+    });
+    let base_model = explicit_base.or_else(|| {
+        manifest
+            .source_repo_id
+            .as_ref()
+            .filter(|source| !source.eq_ignore_ascii_case(repo_id))
+            .cloned()
+    });
+    let supports_vision = config.is_some_and(|value| {
+        value.get("vision_config").is_some()
+            || value.get("image_token_id").is_some()
+            || value.get("vision_start_token_id").is_some()
+            || model_type.as_deref().is_some_and(|kind| {
+                let kind = kind.to_ascii_lowercase();
+                kind.contains("vision") || kind.contains("vl")
+            })
+            || architectures.iter().any(|architecture| {
+                let architecture = architecture.to_ascii_lowercase();
+                architecture.contains("vision") || architecture.contains("conditionalgeneration")
+            })
+    });
+    let transformers_version = config
+        .and_then(|value| {
+            first_string(
+                value,
+                &[
+                    &["transformers_version"],
+                    &["text_config", "transformers_version"],
+                ],
+            )
+        })
+        .or_else(|| generation.and_then(|value| first_string(value, &[&["transformers_version"]])));
+
+    Some(HfProfileHints {
+        repo_id: repo_id.to_string(),
+        source_repo_id: manifest.source_repo_id.clone(),
+        active_revision: manifest.active_revision.clone(),
+        model_type,
+        architectures,
+        base_model,
+        context_length,
+        supports_vision,
+        transformers_version,
+        generation_temperature: generation
+            .and_then(|value| value.get("temperature"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32),
+        generation_top_p: generation
+            .and_then(|value| value.get("top_p"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32),
+        generation_top_k: generation
+            .and_then(|value| value.get("top_k"))
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok()),
+        generation_repetition_penalty: generation
+            .and_then(|value| value.get("repetition_penalty"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32),
+        generation_do_sample: generation
+            .and_then(|value| value.get("do_sample"))
+            .and_then(serde_json::Value::as_bool),
+    })
+}
+
+/// Read profile hints from the active local sidecar snapshot. This never
+/// performs network I/O and never treats the hints as stronger than GGUF data.
+pub fn cached_profile_hints(repo_id: &str) -> Option<HfProfileHints> {
+    let repo_id = repo_id.trim();
+    if repo_id.is_empty() {
+        return None;
+    }
+    let manifest = read_manifest(repo_id).unwrap_or_else(|_| SidecarManifest {
+        schema_version: SCHEMA_VERSION,
+        repo_id: repo_id.to_string(),
+        ..SidecarManifest::default()
+    });
+    let config = read_cached_json(repo_id, "config.json");
+    let generation = read_cached_json(repo_id, "generation_config.json");
+    let tokenizer = read_cached_json(repo_id, "tokenizer_config.json");
+    profile_hints_from_values(
+        repo_id,
+        &manifest,
+        config.as_ref(),
+        generation.as_ref(),
+        tokenizer.as_ref(),
+    )
 }
 
 fn hf_api_url(repo_id: &str) -> Result<reqwest::Url, String> {
@@ -636,19 +838,49 @@ async fn fetch_remote_bundle(
     hf_api_key: Option<&str>,
 ) -> Result<RemoteBundle, String> {
     let linked_descriptor = fetch_repo_descriptor(client, repo_id, hf_api_key).await?;
-    let (source_repo_id, descriptor) = if let Some(base_repo) = upstream_base_repo(
+    if let Some(base_repo) = upstream_base_repo(
         &linked_descriptor.tags,
         descriptor_has_template_metadata(&linked_descriptor),
     ) {
-        match fetch_repo_descriptor(client, &base_repo, hf_api_key).await {
-            Ok(base_descriptor) if descriptor_has_template_metadata(&base_descriptor) => {
-                (base_repo, base_descriptor)
+        if let Ok(base_descriptor) = fetch_repo_descriptor(client, &base_repo, hf_api_key).await {
+            if descriptor_has_template_metadata(&base_descriptor) {
+                // A model card can advertise a readable upstream repository
+                // even when one of its raw files is gated or has since moved.
+                // Prefer the declared source, but fall back atomically to the
+                // linked quant/fine-tune repository when any upstream asset
+                // cannot be fetched or validated.
+                if let Ok(bundle) = fetch_remote_bundle_from_descriptor(
+                    client,
+                    &base_repo,
+                    base_descriptor,
+                    preferred_template_path,
+                    hf_api_key,
+                )
+                .await
+                {
+                    return Ok(bundle);
+                }
             }
-            _ => (repo_id.to_string(), linked_descriptor),
         }
-    } else {
-        (repo_id.to_string(), linked_descriptor)
-    };
+    }
+
+    fetch_remote_bundle_from_descriptor(
+        client,
+        repo_id,
+        linked_descriptor,
+        preferred_template_path,
+        hf_api_key,
+    )
+    .await
+}
+
+async fn fetch_remote_bundle_from_descriptor(
+    client: &reqwest::Client,
+    source_repo_id: &str,
+    descriptor: HfRepoDescriptor,
+    preferred_template_path: Option<&str>,
+    hf_api_key: Option<&str>,
+) -> Result<RemoteBundle, String> {
     let mut selected = Vec::new();
     let template_path = choose_repo_file(
         &descriptor.siblings,
@@ -669,7 +901,7 @@ async fn fetch_remote_bundle(
     let mut assets = Vec::new();
     for path in selected {
         let bytes =
-            fetch_small_file(client, &source_repo_id, &descriptor.sha, &path, hf_api_key).await?;
+            fetch_small_file(client, source_repo_id, &descriptor.sha, &path, hf_api_key).await?;
         if path.to_ascii_lowercase().ends_with(".json") {
             validate_json_sidecar(&path, &bytes)?;
         } else {
@@ -735,7 +967,7 @@ async fn fetch_remote_bundle(
     }
 
     Ok(RemoteBundle {
-        source_repo_id,
+        source_repo_id: source_repo_id.to_string(),
         revision: descriptor.sha,
         assets,
         template,
@@ -1544,9 +1776,9 @@ pub fn rollback_target(target: SidecarTarget) -> Result<HfSidecarRollbackSummary
 mod tests {
     use super::{
         bundle_removed_paths, choose_repo_file, extract_json_chat_template,
-        extract_tokenizer_chat_template, is_allowed_hf_sidecar_path,
+        extract_tokenizer_chat_template, is_allowed_hf_sidecar_path, profile_hints_from_values,
         template_from_named_collection, upstream_base_repo, HfRepoSibling, RemoteBundle,
-        SnapshotFile, SnapshotRecord, SnapshotTemplate,
+        SidecarManifest, SnapshotFile, SnapshotRecord, SnapshotTemplate,
     };
 
     #[test]
@@ -1609,6 +1841,45 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn cached_sidecars_produce_conservative_profile_hints() {
+        let manifest = SidecarManifest {
+            repo_id: "quant/gguf".to_string(),
+            source_repo_id: Some("Qwen/base-model".to_string()),
+            active_revision: Some("abc123".to_string()),
+            ..SidecarManifest::default()
+        };
+        let config = serde_json::json!({
+            "architectures": ["QwenForConditionalGeneration"],
+            "model_type": "qwen_vl",
+            "text_config": {"max_position_embeddings": 262144},
+            "vision_config": {"depth": 27},
+            "transformers_version": "4.57.1"
+        });
+        let generation = serde_json::json!({
+            "do_sample": true,
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "repetition_penalty": 1.1
+        });
+        let hints = profile_hints_from_values(
+            "quant/gguf",
+            &manifest,
+            Some(&config),
+            Some(&generation),
+            None,
+        )
+        .expect("profile hints");
+
+        assert_eq!(hints.base_model.as_deref(), Some("Qwen/base-model"));
+        assert_eq!(hints.context_length, Some(262_144));
+        assert_eq!(hints.model_type.as_deref(), Some("qwen_vl"));
+        assert!(hints.supports_vision);
+        assert_eq!(hints.generation_top_k, Some(20));
+        assert_eq!(hints.generation_repetition_penalty, Some(1.1));
     }
 
     #[test]

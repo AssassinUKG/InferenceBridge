@@ -139,7 +139,7 @@ export function ImageJobsPanel({
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-[var(--bg)]">
+    <div className="ib-scroll-region h-full min-h-0 overflow-y-auto bg-[var(--bg)]">
       <div className="mx-auto w-full max-w-[1180px] px-5 py-6 sm:px-8">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>

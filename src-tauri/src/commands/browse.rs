@@ -27,6 +27,15 @@ pub struct HubQuant {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCompanion {
+    pub size_bytes: Option<u64>,
+    pub url: String,
+    pub filename: String,
+    pub source_revision: Option<String>,
+    pub file_oid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubModel {
     pub id: String,
     pub name: String,
@@ -49,6 +58,7 @@ pub struct HubModel {
     pub gguf_total: Option<u64>,
     pub gguf_architecture: Option<String>,
     pub gguf_context_length: Option<u64>,
+    pub vision_projector: Option<HubCompanion>,
     pub quants: Vec<HubQuant>,
 }
 
@@ -325,6 +335,21 @@ fn hf_supports_vision(model: &HfApiModel) -> bool {
     })
 }
 
+fn hf_model_supports_vision(model: &HfApiModel) -> bool {
+    hf_supports_vision(model)
+        || model
+            .siblings
+            .iter()
+            .any(|sibling| is_mmproj_filename(&sibling.rfilename))
+        // Quantization/conversion repositories frequently omit the base
+        // model's pipeline tag. Known multimodal family names are stronger
+        // evidence than that missing metadata.
+        || crate::models::profiles::ModelProfile::detect(&model.model_id).supports_vision
+        || model.siblings.iter().any(|sibling| {
+            crate::models::profiles::ModelProfile::detect(&sibling.rfilename).supports_vision
+        })
+}
+
 fn hf_api_to_hub(m: HfApiModel, authenticated: bool, readme: Option<String>) -> Option<HubModel> {
     if !is_hf_downloadable(&m, authenticated) {
         return None;
@@ -372,16 +397,43 @@ fn hf_api_to_hub(m: HfApiModel, authenticated: bool, readme: Option<String>) -> 
     let owner = parts.next().unwrap_or("HuggingFace");
     let repo_name = parts.next().unwrap_or(&m.model_id);
     let name = repo_name.replace('-', " ").replace('_', " ");
-    let supports_vision = hf_supports_vision(&m);
+    let supports_vision = hf_model_supports_vision(&m);
+    let vision_projector = supports_vision
+        .then(|| choose_remote_projector(&m.siblings, None))
+        .flatten()
+        .and_then(|sibling| {
+            let revision = source_revision.as_deref().unwrap_or("main");
+            Some(HubCompanion {
+                size_bytes: file_size_bytes(sibling),
+                url: remote_file_url(&m.model_id, revision, &sibling.rfilename).ok()?,
+                filename: sibling.rfilename.clone(),
+                source_revision: source_revision.clone(),
+                file_oid: file_oid(sibling),
+            })
+        });
     let license = tag_value(&m.tags, "license:");
     let base_model = tag_value(&m.tags, "base_model:quantized:")
         .or_else(|| tag_value(&m.tags, "base_model:adapter:"))
         .or_else(|| tag_value(&m.tags, "base_model:"));
 
-    let (gguf_total, gguf_architecture, gguf_context_length) = m
+    let (mut gguf_total, mut gguf_architecture, mut gguf_context_length) = m
         .gguf
         .map(|gguf| (gguf.total, gguf.architecture, gguf.context_length))
         .unwrap_or((None, None, None));
+    // Hugging Face may summarize the first GGUF in a mixed repository. A
+    // small DFlash companion is not the architecture, parameter count or
+    // context window of the larger chat model(s) alongside it.
+    if gguf_architecture
+        .as_deref()
+        .is_some_and(|architecture| architecture.eq_ignore_ascii_case("dflash"))
+        && gguf_files
+            .iter()
+            .any(|file| !file.rfilename.to_ascii_lowercase().contains("dflash"))
+    {
+        gguf_total = None;
+        gguf_architecture = None;
+        gguf_context_length = None;
+    }
     let params = gguf_total.map(format_parameter_count).unwrap_or_default();
 
     let mut seen_tags = HashSet::new();
@@ -429,6 +481,7 @@ fn hf_api_to_hub(m: HfApiModel, authenticated: bool, readme: Option<String>) -> 
         gguf_total,
         gguf_architecture,
         gguf_context_length,
+        vision_projector,
         quants,
     })
 }
@@ -663,7 +716,7 @@ async fn lookup_hf_metadata(
                     file_size: None,
                     has_repo_template: template_path.is_some(),
                     template_path,
-                    supports_vision: Some(hf_supports_vision(&model)),
+                    supports_vision: Some(hf_model_supports_vision(&model)),
                 }));
             }
         }
@@ -952,6 +1005,93 @@ fn choose_remote_projector<'a>(
         };
         (preference, candidate.rfilename.matches('/').count(), name)
     })
+}
+
+fn hub_bundle_targets(
+    scan_dir: &Path,
+    repo_id: &str,
+    weight_filename: &str,
+    projector_filename: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let repo_dir = sanitize_download_subpath(repo_id)?;
+    let weight_relative = sanitize_download_subpath(weight_filename)?;
+    let projector_relative = sanitize_download_subpath(projector_filename)?;
+    let weight_name = weight_relative
+        .file_name()
+        .ok_or_else(|| "Hugging Face returned an invalid model filename".to_string())?;
+    let projector_name = projector_relative
+        .file_name()
+        .ok_or_else(|| "Hugging Face returned an invalid projector filename".to_string())?;
+    let bundle_dir = scan_dir.join(repo_dir);
+    Ok((
+        bundle_dir.join(weight_name),
+        bundle_dir.join(projector_name),
+    ))
+}
+
+fn validate_projector_companion(
+    projector: &HubCompanion,
+    repo_id: &str,
+    source_revision: Option<&str>,
+) -> Result<(), String> {
+    if !is_mmproj_filename(&projector.filename) {
+        return Err(format!(
+            "Refusing non-projector companion file: {}",
+            projector.filename
+        ));
+    }
+    if let (Some(weight_revision), Some(projector_revision)) = (
+        source_revision
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+        projector
+            .source_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+    ) {
+        if !weight_revision.eq_ignore_ascii_case(projector_revision) {
+            return Err(
+                "Model weight and vision projector come from different repository revisions. Refresh the model details and retry."
+                    .to_string(),
+            );
+        }
+    }
+    let revision = source_revision
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            projector
+                .source_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("main");
+    let expected = remote_file_url(repo_id, revision, &projector.filename)?;
+    let expected = reqwest::Url::parse(&expected)
+        .map_err(|error| format!("Invalid expected projector URL: {error}"))?;
+    let actual = reqwest::Url::parse(&projector.url)
+        .map_err(|error| format!("Invalid projector URL: {error}"))?;
+    if actual != expected {
+        return Err(
+            "Vision projector URL does not match the selected model repository and revision."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+async fn companion_is_current(path: &Path, companion: &HubCompanion) -> Result<bool, String> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if let Some(matches) = hash_matches_remote(path, companion.file_oid.as_deref()).await? {
+        return Ok(matches);
+    }
+    Ok(companion
+        .size_bytes
+        .is_some_and(|expected| metadata.len() == expected))
 }
 
 async fn hash_matches_remote(
@@ -2225,21 +2365,90 @@ pub async fn download_hub_model(
     repo_id: Option<String>,
     source_revision: Option<String>,
     file_oid: Option<String>,
+    vision_projector: Option<HubCompanion>,
 ) -> Result<String, String> {
-    download_hub_model_inner(
+    let Some(projector) = vision_projector.filter(|_| supports_vision.unwrap_or(false)) else {
+        return download_hub_model_inner(
+            app,
+            state.inner().clone(),
+            url,
+            filename,
+            supports_vision,
+            repo_id,
+            source_revision,
+            file_oid,
+            None,
+            false,
+            false,
+        )
+        .await;
+    };
+
+    let repo_id = repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Vision bundle download requires a Hugging Face repository ID".to_string())?
+        .to_string();
+    validate_projector_companion(&projector, &repo_id, source_revision.as_deref())?;
+    let scan_dir = {
+        let s = state.read().await;
+        s.config.models.scan_dirs.first().cloned().ok_or_else(|| {
+            "No model directory configured. Add one in Settings > Model Directories.".to_string()
+        })?
+    };
+    let (weight_target, projector_target) =
+        hub_bundle_targets(&scan_dir, &repo_id, &filename, &projector.filename)?;
+    let projector_was_missing = !projector_target.exists();
+    let projector_current = companion_is_current(&projector_target, &projector).await?;
+    let mut activated_companions = Vec::new();
+
+    if !projector_current {
+        download_hub_model_inner(
+            app.clone(),
+            state.inner().clone(),
+            projector.url.clone(),
+            projector.filename.clone(),
+            Some(true),
+            Some(repo_id.clone()),
+            projector
+                .source_revision
+                .clone()
+                .or_else(|| source_revision.clone()),
+            projector.file_oid.clone(),
+            Some(projector_target.clone()),
+            !projector_was_missing,
+            false,
+        )
+        .await?;
+        activated_companions.push((projector_target, projector_was_missing));
+    }
+
+    match download_hub_model_inner(
         app,
         state.inner().clone(),
         url,
         filename,
         supports_vision,
-        repo_id,
+        Some(repo_id),
         source_revision,
         file_oid,
-        None,
+        Some(weight_target),
         false,
         false,
     )
     .await
+    {
+        Ok(path) => Ok(path),
+        Err(error) => {
+            if let Err(rollback_error) = restore_download_bundle(activated_companions) {
+                return Err(format!(
+                    "{error}; vision projector rollback also failed: {rollback_error}"
+                ));
+            }
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -3188,11 +3397,12 @@ pub async fn delete_model_file(
 mod tests {
     use super::{
         build_hf_sync_queries, find_repo_chat_template_path, format_parameter_count, hf_api_to_hub,
-        hf_supports_vision, is_hf_downloadable, load_persisted_downloads_at, manifest_sibling,
-        parse_content_range, partial_path_for, path_is_inside_any_dir, previous_model_path_for,
-        retain_download_after_clear, sanitize_download_subpath, write_download_manifest_atomic_at,
-        DownloadManifest, DownloadProgress, HfApiModel, HfSibling, ParsedContentRange,
-        DOWNLOAD_MANIFEST_VERSION,
+        hf_model_supports_vision, hf_supports_vision, hub_bundle_targets, is_hf_downloadable,
+        load_persisted_downloads_at, manifest_sibling, parse_content_range, partial_path_for,
+        path_is_inside_any_dir, previous_model_path_for, retain_download_after_clear,
+        sanitize_download_subpath, validate_projector_companion, write_download_manifest_atomic_at,
+        DownloadManifest, DownloadProgress, HfApiModel, HfSibling, HubCompanion,
+        ParsedContentRange, DOWNLOAD_MANIFEST_VERSION,
     };
     use std::path::{Path, PathBuf};
 
@@ -3543,7 +3753,11 @@ mod tests {
                 },
                 {
                     "rfilename": "mmproj-model-f16.gguf",
-                    "size": 900000000_u64
+                    "size": 900000000_u64,
+                    "lfs": {
+                        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "size": 900000000_u64
+                    }
                 }
             ]
         }))
@@ -3560,6 +3774,20 @@ mod tests {
         assert_eq!(hub.gguf_context_length, Some(262_144));
         assert_eq!(hub.params, "27.3B");
         assert!(hub.supports_vision);
+        let projector = hub
+            .vision_projector
+            .as_ref()
+            .expect("vision repository should expose its matching projector");
+        assert_eq!(projector.filename, "mmproj-model-f16.gguf");
+        assert_eq!(projector.size_bytes, Some(900_000_000));
+        assert_eq!(
+            projector.source_revision.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(
+            projector.file_oid.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
         assert_eq!(hub.quants.len(), 1, "mmproj files are not model quants");
         assert_eq!(
             hub.quants[0].source_revision.as_deref(),
@@ -3590,6 +3818,112 @@ mod tests {
         assert_eq!(format_parameter_count(27_320_697_856), "27.3B");
         assert_eq!(format_parameter_count(7_500_000_000), "7.5B");
         assert_eq!(format_parameter_count(355_000_000), "355M");
+    }
+
+    #[test]
+    fn draft_gguf_summary_does_not_mislabel_main_model() {
+        let model: HfApiModel = serde_json::from_value(serde_json::json!({
+            "id": "orcarouter/OrcaCyber-Nano-1.0",
+            "sha": "4214beb4c3ee2323d97d19a5c6a3327f25d969c7db26956e2fc917cf297dc289",
+            "pipeline_tag": "image-text-to-text",
+            "gguf": { "total": 1_924_404_480_u64, "architecture": "dflash", "context_length": 262_144 },
+            "siblings": [
+                { "rfilename": "OrcaCyber-Nano-1.0-AI-Defense-DFlash2-Q8_0.gguf", "size": 2_056_414_112_u64 },
+                { "rfilename": "OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf", "size": 15_695_148_832_u64 },
+                {
+                    "rfilename": "mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf",
+                    "size": 812_345_678_u64,
+                    "lfs": {
+                        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                        "size": 812_345_678_u64
+                    }
+                }
+            ]
+        }))
+        .expect("fixture should deserialize");
+        let hub = hf_api_to_hub(model, false, None).expect("main GGUF should remain visible");
+        assert_eq!(
+            hub.quants.len(),
+            2,
+            "draft remains selectable as a companion"
+        );
+        assert!(
+            hub.params.is_empty(),
+            "do not present draft parameters as main parameters"
+        );
+        assert!(hub.gguf_architecture.is_none());
+        assert!(hub.gguf_context_length.is_none());
+        assert!(hub.supports_vision);
+        let projector = hub
+            .vision_projector
+            .expect("OrcaCyber should publish its required projector");
+        assert_eq!(
+            projector.filename,
+            "mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf"
+        );
+        assert_eq!(
+            projector.file_oid.as_deref(),
+            Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        );
+    }
+
+    #[test]
+    fn vision_bundle_targets_are_repo_scoped_and_colocated() {
+        let scan_dir = Path::new("models");
+        let (weight, projector) = hub_bundle_targets(
+            scan_dir,
+            "orcarouter/OrcaCyber-Nano-1.0",
+            "weights/OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf",
+            "projectors/mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf",
+        )
+        .expect("valid bundle paths");
+        let expected_dir = scan_dir.join("orcarouter").join("OrcaCyber-Nano-1.0");
+        assert_eq!(weight.parent(), Some(expected_dir.as_path()));
+        assert_eq!(projector.parent(), Some(expected_dir.as_path()));
+        assert_eq!(
+            weight.file_name().and_then(|name| name.to_str()),
+            Some("OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf")
+        );
+        assert_eq!(
+            projector.file_name().and_then(|name| name.to_str()),
+            Some("mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf")
+        );
+    }
+
+    #[test]
+    fn vision_projector_must_match_repository_and_revision() {
+        let projector = HubCompanion {
+            size_bytes: Some(927_606_848),
+            url: "https://huggingface.co/orcarouter/OrcaCyber-Nano-1.0/resolve/abc123/mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf".to_string(),
+            filename: "mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf".to_string(),
+            source_revision: Some("abc123".to_string()),
+            file_oid: None,
+        };
+
+        assert!(validate_projector_companion(
+            &projector,
+            "orcarouter/OrcaCyber-Nano-1.0",
+            Some("abc123")
+        )
+        .is_ok());
+
+        let mut cross_repo = projector.clone();
+        cross_repo.url = "https://huggingface.co/other/repo/resolve/abc123/mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf".to_string();
+        assert!(validate_projector_companion(
+            &cross_repo,
+            "orcarouter/OrcaCyber-Nano-1.0",
+            Some("abc123")
+        )
+        .is_err());
+
+        let mut mismatched_revision = projector;
+        mismatched_revision.source_revision = Some("def456".to_string());
+        assert!(validate_projector_companion(
+            &mismatched_revision,
+            "orcarouter/OrcaCyber-Nano-1.0",
+            Some("abc123")
+        )
+        .is_err());
     }
 
     #[test]
@@ -3760,6 +4094,34 @@ mod tests {
         };
 
         assert!(hf_supports_vision(&model));
+    }
+
+    #[test]
+    fn detects_vision_from_untagged_qwen_conversion_identity() {
+        let model = HfApiModel {
+            model_id: "converter/Qwen3.5-4B-Q4_K_M-GGUF".to_string(),
+            sha: None,
+            author: None,
+            downloads: 0,
+            created_at: None,
+            pipeline_tag: None,
+            library_name: None,
+            tags: vec!["gguf".to_string()],
+            gguf: None,
+            private: false,
+            disabled: false,
+            gated: None,
+            siblings: vec![HfSibling {
+                rfilename: "Qwen3.5-4B-Q4_K_M.gguf".to_string(),
+                size: Some(3_000_000_000),
+                lfs: None,
+            }],
+            likes: 0,
+            last_modified: None,
+        };
+
+        assert!(!hf_supports_vision(&model));
+        assert!(hf_model_supports_vision(&model));
     }
 
     #[test]

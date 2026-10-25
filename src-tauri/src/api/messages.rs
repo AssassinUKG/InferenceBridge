@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::completions::{
     api_messages_have_images, api_tool_call_value, build_chat_request, build_native_chat_body,
-    compact_native_messages_to_fit, complete_native_chat_with_live_capture,
+    compact_native_messages_to_fit_checked, complete_native_chat_with_live_capture,
     complete_with_live_capture, completion_failure_diagnostics, ensure_runtime_vision_ready,
     extract_runtime_load_overrides, native_fixed_prompt_tokens, native_replay_request,
-    uses_native_chat_api, ApiContentPart, ApiImageUrl, ApiMessage, ApiMessageContent,
-    ChatCompletionRequest, StopParam,
+    normalize_native_tool_choice, uses_native_chat_api, ApiContentPart, ApiImageUrl, ApiMessage,
+    ApiMessageContent, ChatCompletionRequest, StopParam,
 };
 use crate::api::errors::ApiErrorResponse;
 use crate::engine::client::{CompletionResponse, LlamaClient, Timings};
@@ -455,19 +455,7 @@ async fn run_anthropic_chat(
 
     let use_native_chat = uses_native_chat_api(&profile);
     let has_images = api_messages_have_images(&req.messages);
-    let native_compaction = if use_native_chat {
-        Some(compact_native_messages_to_fit(
-            &req.messages,
-            context_limit,
-            req.max_tokens
-                .or(server_defaults.3)
-                .or(profile.default_max_output_tokens),
-            native_fixed_prompt_tokens(&req),
-        )?)
-    } else {
-        None
-    };
-    let native_chat_body = use_native_chat.then(|| {
+    let mut native_chat_body = use_native_chat.then(|| {
         let mut body = build_native_chat_body(
             &original_request_body,
             &req,
@@ -476,14 +464,28 @@ async fn run_anthropic_chat(
             server_defaults,
             &launch_defaults,
         );
-        if let Some((messages, _)) = native_compaction.as_ref() {
-            body["messages"] = crate::api::completions::api_messages_to_native_value(messages);
-        }
         if original_stream {
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
         body
     });
+    if let Some(body) = native_chat_body.as_mut() {
+        normalize_native_tool_choice(body)?;
+    }
+    if let Some(body) = native_chat_body.as_mut() {
+        let result = compact_native_messages_to_fit_checked(
+            &req.messages,
+            context_limit,
+            req.max_tokens
+                .or(server_defaults.3)
+                .or(profile.default_max_output_tokens),
+            native_fixed_prompt_tokens(&req),
+            body,
+            &client,
+        )
+        .await?;
+        body["messages"] = crate::api::completions::api_messages_to_native_value(&result.0);
+    }
 
     let (request, _compaction) = if let Some(body) = native_chat_body.as_ref() {
         (native_replay_request(body), None)
@@ -523,6 +525,14 @@ async fn run_anthropic_chat(
     let generation_started = std::time::Instant::now();
     let gen = begin_api_generation(&state, model_name.clone()).await;
     let request_id = gen.request_id.clone();
+    crate::state::capture_live_stream_request_for_request(
+        &state,
+        &request_id,
+        "POST",
+        "/v1/messages",
+        &original_request_body,
+    )
+    .await;
 
     if original_stream {
         return stream_anthropic_message(

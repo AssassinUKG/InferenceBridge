@@ -324,7 +324,7 @@ export function DesktopToolControls({
               <button type="button" onClick={() => setOpen(false)} className="rounded p-1 text-[var(--text-2)] hover:bg-white/5" aria-label="Close tools"><X size={15} /></button>
             </header>
 
-            <div className="max-h-[min(620px,70vh)] overflow-y-auto p-4">
+            <div className="ib-scroll-region max-h-[min(620px,70vh)] overflow-y-auto p-4">
               {!modelSupportsTools && (
                 <div className="mb-3 rounded-lg border border-amber-400/20 bg-amber-400/[0.06] px-3 py-2 text-[11px] leading-4 text-amber-100/90">
                   The loaded model does not advertise reliable tool calling. Settings are saved, but tools may not be offered to this model.
@@ -568,6 +568,18 @@ export function DesktopToolControls({
                 )}
               </div>
 
+              <div className="mt-4 rounded-lg border border-cyan-300/15 bg-cyan-300/[0.03] p-3">
+                <label className="flex items-center justify-between gap-3 text-[11px] text-[var(--text-1)]" title="Expose only prompt-relevant tool schemas. This improves local-model tool selection without changing permissions.">
+                  <span><strong>Smart tool routing</strong><span className="ml-2 text-[10px] text-[var(--text-3)]">Smaller, prompt-relevant tool menu</span></span>
+                  <input type="checkbox" checked={draft.smart_routing} onChange={(event) => setDraft({ ...draft, smart_routing: event.target.checked })} className="accent-cyan-300" />
+                </label>
+                {draft.smart_routing && (
+                  <label className="mt-2 block text-[10px] text-[var(--text-2)]">Maximum exposed tools
+                    <input type="number" min={1} max={16} value={draft.max_routed_tools} onChange={(event) => setDraft({ ...draft, max_routed_tools: Math.max(1, Math.min(16, Number(event.target.value) || 1)) })} className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
+                  </label>
+                )}
+              </div>
+
               <div className="mt-4 grid gap-2 sm:grid-cols-3">
                 <label className="text-[10px] text-[var(--text-2)]">Maximum calls
                   <input type="number" min={1} max={16} value={draft.max_tool_calls} onChange={(event) => setDraft({ ...draft, max_tool_calls: Number(event.target.value) })} className="ib-field mt-1 h-8 w-full px-2 text-[11px]" />
@@ -610,7 +622,7 @@ export function DesktopToolControls({
                 <div className="mt-1 text-[11px] leading-4 text-[var(--text-2)]">{approval.summary}</div>
               </div>
             </header>
-            <div className="max-h-[60vh] overflow-y-auto p-4">
+            <div className="ib-scroll-region max-h-[60vh] overflow-y-auto p-4">
               {approval.diff_hunks && approval.diff_hunks.length > 0 ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-[10px] text-[var(--text-2)]">

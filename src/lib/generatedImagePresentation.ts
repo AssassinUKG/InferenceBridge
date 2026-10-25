@@ -12,6 +12,7 @@ export interface GeneratedImageMetadata {
   steps?: number;
   cfg_scale?: number;
   sampling_method?: string;
+  reference_image_used?: boolean;
   elapsed_seconds?: number;
   file_size_bytes?: number | null;
   completed_at?: string;
@@ -80,8 +81,12 @@ export function imageModelLabel(metadata: GeneratedImageMetadata | null) {
   if (!name && metadata.bundle_id?.startsWith("qwen-image-2512")) {
     name = "Qwen-Image 2512";
   }
+  if (!name && metadata.bundle_id?.startsWith("qwen-image-2.1")) {
+    name = "Qwen-Image 2.1";
+  }
   name ||= metadata.bundle_id?.trim() || "Qwen-Image";
   name = name.replace(/^Qwen-Image-2512/i, "Qwen-Image 2512");
+  name = name.replace(/^Qwen-Image-2\.1/i, "Qwen-Image 2.1");
   const quantization =
     metadata.quantization?.trim().replace(/_K$/i, "") ||
     metadata.bundle_id?.match(/(?:^|-)q(\d+)(?:-|$)/i)?.[0]?.replace(/^-/, "").toUpperCase();

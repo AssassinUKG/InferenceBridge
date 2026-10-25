@@ -102,6 +102,8 @@ pub struct LiveStreamSnapshot {
     pub raw_output: String,
     pub visible_output: String,
     pub reasoning_output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_data: Option<String>,
     pub events: Vec<LiveStreamEvent>,
 }
 
@@ -133,6 +135,10 @@ pub struct CumulativeMetrics {
 pub struct AppState {
     pub config: AppConfig,
     pub process: LlamaProcess,
+    /// CPU-first auxiliary runtimes used by project knowledge retrieval. They
+    /// have independent ports and lifecycles from the chat model.
+    pub knowledge_embedding_process: Arc<AsyncMutex<LlamaProcess>>,
+    pub knowledge_reranker_process: Arc<AsyncMutex<LlamaProcess>>,
     pub model_registry: ModelRegistry,
     pub session_db: Mutex<SessionDb>,
     pub loaded_model: Option<String>,
@@ -141,6 +147,7 @@ pub struct AppState {
     pub previous_model: Option<String>,
     pub generation_cancel: CancellationToken,
     pub generation_cancels: HashMap<String, CancellationToken>,
+    pub generation_sessions: HashMap<String, String>,
     pub model_load_cancel: CancellationToken,
     pub active_generation: Option<GenerationRequest>,
     pub last_prompt: Option<String>,
@@ -204,12 +211,21 @@ impl AppState {
         if !config.process.llama_diffusion_cli_path.trim().is_empty() {
             process.set_diffusion_cli_path(config.process.llama_diffusion_cli_path.clone().into());
         }
+        let mut knowledge_embedding_process = LlamaProcess::new();
+        let mut knowledge_reranker_process = LlamaProcess::new();
+        if !config.process.llama_server_path.trim().is_empty() {
+            let server_path = std::path::PathBuf::from(&config.process.llama_server_path);
+            knowledge_embedding_process.set_server_path(server_path.clone());
+            knowledge_reranker_process.set_server_path(server_path);
+        }
         let (image_job_events, _) = broadcast::channel(256);
         let (image_job_records, image_job_revision) =
             load_recovered_records(config.image_generation.max_queued_jobs);
         Ok(Self {
             config,
             process,
+            knowledge_embedding_process: Arc::new(AsyncMutex::new(knowledge_embedding_process)),
+            knowledge_reranker_process: Arc::new(AsyncMutex::new(knowledge_reranker_process)),
             model_registry: ModelRegistry::new(),
             session_db: Mutex::new(session_db),
             loaded_model: None,
@@ -218,6 +234,7 @@ impl AppState {
             previous_model: None,
             generation_cancel: CancellationToken::new(),
             generation_cancels: HashMap::new(),
+            generation_sessions: HashMap::new(),
             model_load_cancel: CancellationToken::new(),
             active_generation: None,
             last_prompt: None,
@@ -343,6 +360,7 @@ pub async fn begin_api_generation(state: &SharedState, model: String) -> Generat
         raw_output: String::new(),
         visible_output: String::new(),
         reasoning_output: String::new(),
+        request_data: None,
         events: Vec::new(),
     };
     push_live_stream_locked(&mut s, snapshot.clone());
@@ -380,6 +398,7 @@ pub async fn finish_api_generation_for_request(
 pub async fn finish_generation_for_request(state: &SharedState, request_id: &str, status: &str) {
     let mut s = state.write().await;
     s.generation_cancels.remove(request_id);
+    s.generation_sessions.remove(request_id);
     let effective_status = s
         .live_streams
         .iter()
@@ -428,6 +447,10 @@ pub async fn begin_live_generation(
     let request_id = uuid::Uuid::new_v4().to_string();
     s.generation_cancels
         .insert(request_id.clone(), cancel.clone());
+    if let Some(session_id) = session_id.as_ref() {
+        s.generation_sessions
+            .insert(request_id.clone(), session_id.clone());
+    }
     let started_at = chrono::Utc::now().to_rfc3339();
     s.active_generation = Some(GenerationRequest {
         id: request_id.clone(),
@@ -446,6 +469,7 @@ pub async fn begin_live_generation(
         raw_output: String::new(),
         visible_output: String::new(),
         reasoning_output: String::new(),
+        request_data: None,
         events: Vec::new(),
     };
     push_live_stream_locked(&mut s, snapshot.clone());
@@ -465,6 +489,7 @@ pub async fn cancel_all_generations(state: &SharedState) -> usize {
         }
         s.generation_cancel.cancel();
         s.generation_cancels.clear();
+        s.generation_sessions.clear();
         if count > 0 {
             s.cumulative_metrics.total_cancellations += count as u64;
         }
@@ -486,6 +511,49 @@ pub async fn cancel_all_generations(state: &SharedState) -> usize {
         (s.app_handle.clone(), snapshots, count)
     };
 
+    if let Some(handle) = handle {
+        for snapshot in snapshots {
+            let _ = handle.emit("llm-stream-done", snapshot);
+        }
+    }
+    count
+}
+
+/// Stop only GUI work for this conversation. The Context emergency stop uses
+/// `cancel_all_generations` instead and can still stop API clients deliberately.
+pub async fn cancel_generation_for_session(state: &SharedState, session_id: &str) -> usize {
+    let (handle, snapshots, count) = {
+        let mut s = state.write().await;
+        let request_ids = s
+            .generation_sessions
+            .iter()
+            .filter_map(|(request_id, owner)| (owner == session_id).then_some(request_id.clone()))
+            .collect::<Vec<_>>();
+        let mut snapshots = Vec::with_capacity(request_ids.len());
+        let mut count = 0;
+        for request_id in &request_ids {
+            s.generation_sessions.remove(request_id);
+            if let Some(cancel) = s.generation_cancels.remove(request_id) {
+                cancel.cancel();
+                count += 1;
+            }
+            if let Some(snapshot) = update_live_stream_locked(&mut s, request_id, |stream| {
+                stream.status = "cancelled".to_string();
+            }) {
+                snapshots.push(snapshot);
+            }
+        }
+        if count > 0 {
+            s.cumulative_metrics.total_cancellations += count as u64;
+        }
+        if s.active_generation
+            .as_ref()
+            .is_some_and(|active| request_ids.contains(&active.id))
+        {
+            s.active_generation = None;
+        }
+        (s.app_handle.clone(), snapshots, count)
+    };
     if let Some(handle) = handle {
         for snapshot in snapshots {
             let _ = handle.emit("llm-stream-done", snapshot);
@@ -577,6 +645,107 @@ pub async fn append_live_stream_delta_for_request(
     }
 }
 
+fn trace_request_value(value: &serde_json::Value, key: &str, depth: usize) -> serde_json::Value {
+    if depth > 12 {
+        return serde_json::Value::String("[nested data omitted]".to_string());
+    }
+    let key = key.to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "api_key"
+            | "apikey"
+            | "x-api-key"
+            | "authorization"
+            | "password"
+            | "secret"
+            | "client_secret"
+            | "private_key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "credential"
+            | "credentials"
+    ) || key.ends_with("_password")
+        || key.ends_with("_secret")
+    {
+        return serde_json::Value::String("[redacted credential]".to_string());
+    }
+    match value {
+        serde_json::Value::String(text) => {
+            if text.starts_with("data:") && text.contains(";base64,") {
+                return serde_json::Value::String(format!(
+                    "[base64 media omitted: {} chars]",
+                    text.chars().count()
+                ));
+            }
+            let length = text.chars().count();
+            if length > 16_000 {
+                let preview: String = text.chars().take(16_000).collect();
+                serde_json::Value::String(format!(
+                    "{preview}\n[{} more characters omitted]",
+                    length - 16_000
+                ))
+            } else {
+                value.clone()
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut output = items
+                .iter()
+                .take(100)
+                .map(|item| trace_request_value(item, key.as_str(), depth + 1))
+                .collect::<Vec<_>>();
+            if items.len() > 100 {
+                output.push(serde_json::Value::String(format!(
+                    "[{} more items omitted]",
+                    items.len() - 100
+                )));
+            }
+            serde_json::Value::Array(output)
+        }
+        serde_json::Value::Object(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), trace_request_value(value, name, depth + 1)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+/// Keep a bounded request preview for the local trace inspector. HTTP auth
+/// headers are never included; saved browser archives explicitly discard it.
+pub async fn capture_live_stream_request_for_request(
+    state: &SharedState,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) {
+    let preview = serde_json::json!({
+        "method": method,
+        "path": path,
+        "body": trace_request_value(body, "body", 0),
+    });
+    let serialized = serde_json::to_string_pretty(&preview).unwrap_or_default();
+    let request_data = if serialized.chars().count() > 100_000 {
+        let prefix: String = serialized.chars().take(100_000).collect();
+        format!("{prefix}\n[request preview truncated at 100,000 characters]")
+    } else {
+        serialized
+    };
+    let (handle, snapshot) = {
+        let mut app = state.write().await;
+        let snapshot = update_live_stream_locked(&mut app, request_id, |stream| {
+            stream.request_data = Some(request_data);
+        });
+        (app.app_handle.clone(), snapshot)
+    };
+    if let (Some(handle), Some(snapshot)) = (handle, snapshot) {
+        let _ = handle.emit("llm-stream-update", snapshot);
+    }
+}
+
 fn push_live_stream_locked(s: &mut AppState, snapshot: LiveStreamSnapshot) {
     if let Some(existing) = s
         .live_streams
@@ -646,11 +815,46 @@ pub fn summarize_reasoning_tokens(
 mod tests {
     use super::{
         append_live_stream_delta_for_request, begin_api_generation, begin_live_generation,
-        cancel_all_generations, finish_generation_for_request, AppState, GenerationDropGuard,
+        cancel_all_generations, cancel_generation_for_session,
+        capture_live_stream_request_for_request, finish_generation_for_request, AppState,
+        GenerationDropGuard,
     };
     use crate::config::AppConfig;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    #[tokio::test]
+    async fn request_trace_exposes_prompt_but_not_credentials_or_embedded_media() {
+        let state = Arc::new(RwLock::new(
+            AppState::new(AppConfig::default()).expect("state should initialize"),
+        ));
+        let generation = begin_api_generation(&state, "test-model".into()).await;
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hello trace"}],
+            "api_key": "never-show-this-key",
+            "image_url": "data:image/png;base64,AAAA",
+        });
+        capture_live_stream_request_for_request(
+            &state,
+            &generation.request_id,
+            "POST",
+            "/v1/chat/completions",
+            &body,
+        )
+        .await;
+        let app = state.read().await;
+        let data = app
+            .live_stream
+            .as_ref()
+            .unwrap()
+            .request_data
+            .as_ref()
+            .unwrap();
+        assert!(data.contains("hello trace"));
+        assert!(data.contains("/v1/chat/completions"));
+        assert!(!data.contains("never-show-this-key"));
+        assert!(!data.contains("data:image/png;base64,AAAA"));
+    }
 
     #[tokio::test]
     async fn starting_second_api_generation_does_not_cancel_first() {
@@ -677,6 +881,44 @@ mod tests {
             .live_streams
             .iter()
             .all(|stream| stream.status == "cancelled"));
+    }
+
+    #[tokio::test]
+    async fn stopping_one_chat_does_not_cancel_api_or_other_chat_work() {
+        let state = Arc::new(RwLock::new(
+            AppState::new(AppConfig::default()).expect("state should initialize"),
+        ));
+        let first = begin_live_generation(
+            &state,
+            "gui",
+            Some("chat-a".to_string()),
+            "model-a".to_string(),
+        )
+        .await;
+        let second = begin_live_generation(
+            &state,
+            "gui",
+            Some("chat-b".to_string()),
+            "model-a".to_string(),
+        )
+        .await;
+        let api = begin_api_generation(&state, "model-a".to_string()).await;
+
+        assert_eq!(cancel_generation_for_session(&state, "chat-a").await, 1);
+        assert!(first.cancel.is_cancelled());
+        assert!(!second.cancel.is_cancelled());
+        assert!(!api.cancel.is_cancelled());
+        let s = state.read().await;
+        assert!(!s.generation_cancels.contains_key(&first.request_id));
+        assert!(s.generation_cancels.contains_key(&second.request_id));
+        assert!(s.generation_cancels.contains_key(&api.request_id));
+        assert_eq!(
+            s.live_streams
+                .iter()
+                .find(|stream| stream.request_id == first.request_id)
+                .map(|stream| stream.status.as_str()),
+            Some("cancelled")
+        );
     }
 
     #[tokio::test]

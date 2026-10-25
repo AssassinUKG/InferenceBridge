@@ -80,7 +80,7 @@ export function CanvasPanel({
 
   return (
     <div className="fixed inset-0 z-[110] flex bg-black/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="HTML Canvas preview">
-      <section className="m-3 flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/12 bg-[var(--surface-1)] shadow-2xl sm:m-6">
+      <section className="m-3 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/12 bg-[var(--surface-1)] shadow-2xl sm:m-6">
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-white/8 px-3">
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-white">Canvas preview</div>

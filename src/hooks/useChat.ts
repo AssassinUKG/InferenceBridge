@@ -15,34 +15,44 @@ interface ChatState {
   streamingReasoning: string;
   tokensPerSecond: number | null;
   error: string | null;
+  startedAt: number | null;
 }
+
+const emptyChatState = (): ChatState => ({
+  messages: [],
+  isStreaming: false,
+  streamingText: "",
+  streamingReasoning: "",
+  tokensPerSecond: null,
+  error: null,
+  startedAt: null,
+});
 
 export function useChat(sessionId: string | null) {
   const pendingTextRef = useRef("");
   const pendingReasoningRef = useRef("");
   const flushFrameRef = useRef<number | null>(null);
   const optimisticMessageIdRef = useRef(-1);
-  const [state, setState] = useState<ChatState>({
-    messages: [],
-    isStreaming: false,
-    streamingText: "",
-    streamingReasoning: "",
-    tokensPerSecond: null,
-    error: null,
-  });
+  const activeGenerationSessionRef = useRef<string | null>(null);
+  const [generationSessionId, setGenerationSessionId] = useState<string | null>(null);
+  const [sessionStates, setSessionStates] = useState<Record<string, ChatState>>({});
+  const state = sessionId ? sessionStates[sessionId] ?? emptyChatState() : emptyChatState();
+  const updateSession = useCallback((id: string, update: (current: ChatState) => ChatState) => {
+    setSessionStates((states) => ({
+      ...states,
+      [id]: update(states[id] ?? emptyChatState()),
+    }));
+  }, []);
 
   useEffect(() => {
-    if (!sessionId) {
-      setState((current) => ({ ...current, messages: [] }));
-      return;
-    }
+    if (!sessionId) return;
 
     let cancelled = false;
 
     api.getSessionMessages(sessionId).then(
       (messages) => {
         if (cancelled) return;
-        setState((current) => ({
+        updateSession(sessionId, (current) => ({
           ...current,
           messages: reconcileLoadedSessionMessages(
             current.messages,
@@ -53,14 +63,14 @@ export function useChat(sessionId: string | null) {
         }));
       },
       (error) => {
-        if (!cancelled) setState((current) => ({ ...current, error: String(error) }));
+        if (!cancelled) updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
       }
     );
 
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, updateSession]);
 
   useEffect(() => {
     if (!sessionId) return undefined;
@@ -71,12 +81,16 @@ export function useChat(sessionId: string | null) {
       void api.getSessionMessages(sessionId).then(
         (messages) => {
           if (mounted) {
-            setState((current) => ({ ...current, messages, error: null }));
+            updateSession(sessionId, (current) => ({
+              ...current,
+              messages: reconcileLoadedSessionMessages(current.messages, messages, current.isStreaming),
+              error: null,
+            }));
           }
         },
         (error) => {
           if (mounted) {
-            setState((current) => ({ ...current, error: String(error) }));
+            updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
           }
         },
       );
@@ -88,7 +102,7 @@ export function useChat(sessionId: string | null) {
       mounted = false;
       stopListening?.();
     };
-  }, [sessionId]);
+  }, [sessionId, updateSession]);
 
   const flushStreamingBuffers = useCallback(() => {
     flushFrameRef.current = null;
@@ -98,12 +112,14 @@ export function useChat(sessionId: string | null) {
 
     pendingTextRef.current = "";
     pendingReasoningRef.current = "";
-    setState((current) => ({
+    const requestSessionId = activeGenerationSessionRef.current;
+    if (!requestSessionId) return;
+    updateSession(requestSessionId, (current) => ({
       ...current,
       streamingText: current.streamingText + text,
       streamingReasoning: current.streamingReasoning + reasoning,
     }));
-  }, []);
+  }, [updateSession]);
 
   const scheduleStreamingFlush = useCallback(() => {
     if (flushFrameRef.current !== null) return;
@@ -121,14 +137,19 @@ export function useChat(sessionId: string | null) {
 
   useEffect(() => cancelStreamingFlush, [cancelStreamingFlush]);
 
-  const sendMessage = useCallback(
+  const sendMessageForSession = useCallback(
     async (
+      requestSessionId: string,
       content: string,
       sampling?: SamplingParams,
       imageBase64?: string | null,
       showThinking?: boolean | null
     ) => {
-      if (!sessionId || state.isStreaming) return;
+      if (activeGenerationSessionRef.current) {
+        throw new Error("Another chat generation is already running.");
+      }
+      activeGenerationSessionRef.current = requestSessionId;
+      setGenerationSessionId(requestSessionId);
 
       const optimisticMessageId = optimisticMessageIdRef.current--;
       const optimisticMessage = createOptimisticUserMessage(
@@ -137,7 +158,7 @@ export function useChat(sessionId: string | null) {
         imageBase64,
       );
 
-      setState((current) => ({
+      updateSession(requestSessionId, (current) => ({
         ...current,
         messages: [...current.messages, optimisticMessage],
         isStreaming: true,
@@ -145,9 +166,11 @@ export function useChat(sessionId: string | null) {
         streamingReasoning: "",
         tokensPerSecond: null,
         error: null,
+        startedAt: Date.now(),
       }));
 
       const cleanups: Array<() => void> = [];
+      let generationCompleted = false;
 
       try {
         const tokenUnsub = await listen<string>("stream-token", (event) => {
@@ -164,7 +187,7 @@ export function useChat(sessionId: string | null) {
 
         const doneUnsub = await listen<number>("stream-done", (event) => {
           flushStreamingBuffers();
-          setState((current) => ({
+          updateSession(requestSessionId, (current) => ({
             ...current,
             tokensPerSecond: event.payload,
           }));
@@ -172,73 +195,99 @@ export function useChat(sessionId: string | null) {
         cleanups.push(doneUnsub);
 
         const errorUnsub = await listen<string>("stream-error", (event) => {
+          flushStreamingBuffers();
           cancelStreamingFlush();
-          setState((current) => ({
+          updateSession(requestSessionId, (current) => ({
             ...current,
             isStreaming: false,
             error: event.payload,
-            streamingText: "",
-            streamingReasoning: "",
+            startedAt: null,
           }));
         });
         cleanups.push(errorUnsub);
 
-        await api.sendMessage(sessionId, content, sampling, imageBase64, showThinking);
+        await api.sendMessage(requestSessionId, content, sampling, imageBase64, showThinking);
+        generationCompleted = true;
         flushStreamingBuffers();
-        const messages = await api.getSessionMessages(sessionId);
-        setState((current) => ({
+        const messages = await api.getSessionMessages(requestSessionId);
+        updateSession(requestSessionId, (current) => ({
           ...current,
           messages,
           streamingText: "",
           streamingReasoning: "",
           isStreaming: false,
+          startedAt: null,
         }));
       } catch (error) {
+        flushStreamingBuffers();
         cancelStreamingFlush();
         let persistedMessages: MessageInfo[] | null = null;
         try {
-          persistedMessages = await api.getSessionMessages(sessionId);
+          persistedMessages = await api.getSessionMessages(requestSessionId);
         } catch {
           // Keep the optimistic prompt visible when reconciliation itself fails.
         }
-        setState((current) => ({
+        updateSession(requestSessionId, (current) => ({
           ...current,
           messages: persistedMessages ?? current.messages,
           isStreaming: false,
-          error: String(error),
-          streamingText: "",
-          streamingReasoning: "",
+          error: generationCompleted
+            ? persistedMessages ? null : "Reply completed, but saved messages could not be refreshed. Reopen this chat to reload."
+            : String(error),
+          streamingText: generationCompleted && persistedMessages ? "" : current.streamingText,
+          streamingReasoning: generationCompleted && persistedMessages ? "" : current.streamingReasoning,
+          startedAt: null,
         }));
+        if (!generationCompleted) throw error;
       } finally {
         cleanups.forEach((cleanup) => cleanup());
+        if (activeGenerationSessionRef.current === requestSessionId) {
+          activeGenerationSessionRef.current = null;
+          setGenerationSessionId(null);
+        }
       }
     },
     [
-      sessionId,
-      state.isStreaming,
+      updateSession,
       scheduleStreamingFlush,
       flushStreamingBuffers,
       cancelStreamingFlush,
     ]
   );
 
+  const sendMessage = useCallback(
+    async (
+      content: string,
+      sampling?: SamplingParams,
+      imageBase64?: string | null,
+      showThinking?: boolean | null,
+    ) => {
+      if (!sessionId) throw new Error("Select a conversation before sending.");
+      return sendMessageForSession(sessionId, content, sampling, imageBase64, showThinking);
+    },
+    [sessionId, sendMessageForSession],
+  );
+
   const stopGeneration = useCallback(async () => {
-    await api.stopGeneration();
+    const requestSessionId = activeGenerationSessionRef.current;
+    if (!requestSessionId) return;
+    await api.stopGeneration(requestSessionId);
+    flushStreamingBuffers();
     cancelStreamingFlush();
-    setState((current) => ({
+    updateSession(requestSessionId, (current) => ({
       ...current,
       isStreaming: false,
-      streamingText: "",
-      streamingReasoning: "",
+      error: "Generation stopped. Any visible reply is incomplete.",
+      startedAt: null,
     }));
-  }, [cancelStreamingFlush]);
+  }, [cancelStreamingFlush, flushStreamingBuffers, updateSession]);
 
   const retryFromMessage = useCallback(async (
     messageId: number,
     sampling?: SamplingParams,
     showThinking?: boolean | null,
   ) => {
-    if (!sessionId || state.isStreaming) return;
+    if (!sessionId || activeGenerationSessionRef.current) return;
     const messageIndex = state.messages.findIndex((message) => message.id === messageId);
     if (messageIndex < 0) return;
     const requested = state.messages[messageIndex];
@@ -258,16 +307,16 @@ export function useChat(sessionId: string | null) {
 
     try {
       await api.truncateMessagesFrom(sessionId, userMessage.id);
-      setState((current) => ({
+      updateSession(sessionId, (current) => ({
         ...current,
         messages: current.messages.filter((message) => message.id < userMessage.id),
         error: null,
       }));
       await sendMessage(content, sampling, imageBase64, showThinking);
     } catch (error) {
-      setState((current) => ({ ...current, error: String(error) }));
+      updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
     }
-  }, [sendMessage, sessionId, state.isStreaming, state.messages]);
+  }, [sendMessage, sessionId, state.messages, updateSession]);
 
   const editAndResend = useCallback(async (
     messageId: number,
@@ -275,39 +324,41 @@ export function useChat(sessionId: string | null) {
     sampling?: SamplingParams,
     showThinking?: boolean | null,
   ) => {
-    if (!sessionId || state.isStreaming || !content.trim()) return;
+    if (!sessionId || activeGenerationSessionRef.current || !content.trim()) return;
     const message = state.messages.find((candidate) => candidate.id === messageId);
     if (!message || message.role !== "user") return;
     try {
       await api.truncateMessagesFrom(sessionId, message.id);
-      setState((current) => ({
+      updateSession(sessionId, (current) => ({
         ...current,
         messages: current.messages.filter((candidate) => candidate.id < message.id),
         error: null,
       }));
       await sendMessage(content.trim(), sampling, message.image_base64 ?? null, showThinking);
     } catch (error) {
-      setState((current) => ({ ...current, error: String(error) }));
+      updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
     }
-  }, [sendMessage, sessionId, state.isStreaming, state.messages]);
+  }, [sendMessage, sessionId, state.messages, updateSession]);
 
   const deleteMessage = useCallback(async (messageId: number) => {
-    if (!sessionId || state.isStreaming) return;
+    if (!sessionId || activeGenerationSessionRef.current) return;
     try {
       await api.deleteMessage(sessionId, messageId);
-      setState((current) => ({
+      updateSession(sessionId, (current) => ({
         ...current,
         messages: current.messages.filter((message) => message.id !== messageId),
         error: null,
       }));
     } catch (error) {
-      setState((current) => ({ ...current, error: String(error) }));
+      updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
     }
-  }, [sessionId, state.isStreaming]);
+  }, [sessionId, updateSession]);
 
   return {
     ...state,
+    generationSessionId,
     sendMessage,
+    sendMessageForSession,
     stopGeneration,
     retryFromMessage,
     editAndResend,

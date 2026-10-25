@@ -4,7 +4,26 @@ import test from "node:test";
 import {
   applyBenchmarkDeletion,
   retainExpandedBenchmarkRows,
+  summarizeBenchmarkComparisons,
 } from "../src/lib/benchmarkData.ts";
+
+test("benchmark comparison keeps speed separate and penalizes missing quality results", () => {
+  const row = (modelKey, testId, score, decodeTokensPerSecond = null) => ({
+    modelKey, label: modelKey, cohortKey: "35K::agent::mtp-off", testId, score, decodeTokensPerSecond,
+  });
+  const comparison = summarizeBenchmarkComparisons([
+    row("fast", "coding", 0.8), row("fast", "tool_single", null),
+    row("fast", "decode", 1, 120), row("fast", "chat", 1, 80),
+    row("steady", "coding", 0.8), row("steady", "tool_single", 0.9),
+    row("steady", "decode", 0.2, 40),
+  ]);
+  assert.equal(comparison[0].label, "steady");
+  assert.ok(Math.abs(comparison[0].composite - 0.85) < 1e-10);
+  assert.equal(comparison[1].composite, 0.4);
+  assert.equal(comparison[1].decode, 100);
+  assert.equal(comparison[1].expectedTests, 2);
+  assert.equal(summarizeBenchmarkComparisons([row("speed-only", "decode", 1, 100)])[0].expectedTests, 0);
+});
 
 const state = () => ({
   results: [{ id: "result-1" }, { id: "result-2" }],

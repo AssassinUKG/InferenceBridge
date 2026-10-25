@@ -658,11 +658,25 @@ pub async fn consume_chat_sse_stream(
     tx: mpsc::Sender<StreamEvent>,
     cancel: CancellationToken,
 ) -> anyhow::Result<String> {
+    consume_chat_sse_stream_with_timeouts(response, tx, cancel, 900, 300).await
+}
+
+pub async fn consume_chat_sse_stream_with_timeouts(
+    response: reqwest::Response,
+    tx: mpsc::Sender<StreamEvent>,
+    cancel: CancellationToken,
+    first_token_timeout_secs: u64,
+    inter_token_timeout_secs: u64,
+) -> anyhow::Result<String> {
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut accumulator = NativeChatAccumulator::default();
     let stream_started = std::time::Instant::now();
     let mut first_output_at = None;
+    let mut got_meaningful_output = false;
+    let mut deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(first_token_timeout_secs.max(1));
+    let inter_token_timeout = std::time::Duration::from_secs(inter_token_timeout_secs.max(1));
 
     loop {
         if tx.is_closed() {
@@ -676,7 +690,21 @@ pub async fn consume_chat_sse_stream(
                     .await;
                 return Ok(native_chat_full_text(&accumulator));
             }
-            next = stream.next() => next,
+            next = tokio::time::timeout_at(deadline, stream.next()) => {
+                match next {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        let message = if got_meaningful_output {
+                            "llama-server stopped producing chat tokens (inter-token timeout)"
+                        } else {
+                            "llama-server did not produce a first chat token before the prompt timeout. Try reloading with MTP off and a smaller context."
+                        };
+                        cancel.cancel();
+                        let _ = tx.send(StreamEvent::Error(message.to_string())).await;
+                        return Err(anyhow::anyhow!(message));
+                    }
+                }
+            },
         };
         let Some(chunk) = next_chunk else {
             break;
@@ -734,6 +762,15 @@ pub async fn consume_chat_sse_stream(
                     {
                         first_output_at = Some(std::time::Instant::now());
                     }
+                    if content.as_ref().is_some_and(|text| !text.trim().is_empty())
+                        || reasoning
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                        || tool_call_delta.is_some()
+                    {
+                        got_meaningful_output = true;
+                        deadline = tokio::time::Instant::now() + inter_token_timeout;
+                    }
                     if let Some(content) = content {
                         let _ = tx.send(StreamEvent::RawDelta(content.clone())).await;
                         let _ = tx.send(StreamEvent::Token(content)).await;
@@ -781,10 +818,43 @@ pub async fn consume_chat_sse_stream(
 #[cfg(test)]
 mod tests {
     use super::{
-        emit_parsed_content, longest_partial_suffix, merge_native_chat_chunk,
-        native_chat_full_text, native_decode_rate, NativeChatAccumulator, StreamEvent,
+        consume_chat_sse_stream_with_timeouts, emit_parsed_content, longest_partial_suffix,
+        merge_native_chat_chunk, native_chat_full_text, native_decode_rate, NativeChatAccumulator,
+        StreamEvent,
     };
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn native_chat_stream_reports_a_stalled_first_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        });
+        let response = reqwest::Client::new()
+            .get(format!("http://{address}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let result =
+            consume_chat_sse_stream_with_timeouts(response, tx, CancellationToken::new(), 1, 1)
+                .await;
+        assert!(result.is_err());
+        match rx.recv().await {
+            Some(StreamEvent::Error(message)) => assert!(message.contains("first chat token")),
+            other => panic!("expected a first-token timeout, got {other:?}"),
+        }
+        server.abort();
+    }
 
     #[test]
     fn longest_partial_suffix_handles_multibyte_unicode() {

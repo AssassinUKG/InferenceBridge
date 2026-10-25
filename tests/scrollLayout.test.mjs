@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+const contextSource = await readFile(
+  new URL("../src/components/Context/ContextPanel.tsx", import.meta.url),
+  "utf8",
+);
+const modelBrowserSource = await readFile(
+  new URL("../src/components/Model/ModelBrowser.tsx", import.meta.url),
+  "utf8",
+);
+const imageJobsSource = await readFile(
+  new URL("../src/components/Image/ImageJobsPanel.tsx", import.meta.url),
+  "utf8",
+);
+const globalStyles = await readFile(
+  new URL("../src/styles/globals.css", import.meta.url),
+  "utf8",
+);
+
+test("every app workspace is height-bounded so its panel can own scrolling", () => {
+  for (const tab of ["chat", "browse", "benchmark", "models", "context", "logs", "tools", "images", "debug", "settings"]) {
+    assert.ok(
+      appSource.includes(`className={\`h-full min-h-0 overflow-hidden \${activeTab === "${tab}"`),
+      `${tab} workspace must retain the h-full/min-h-0/overflow-hidden contract`,
+    );
+  }
+});
+
+test("context and long document-style panels expose dedicated vertical scrollers", () => {
+  assert.match(
+    contextSource,
+    /className="flex h-full w-full max-w-none min-h-0[^\"]*overflow-y-auto[^\"]*ib-scroll-region" data-testid="context-scroll-region"/,
+  );
+  assert.match(
+    modelBrowserSource,
+    /className="flex h-full min-h-0 flex-col overflow-hidden"/,
+  );
+  assert.match(
+    modelBrowserSource,
+    /className="ib-scroll-region h-full min-h-0 overflow-y-auto pr-1"/,
+  );
+  assert.match(
+    imageJobsSource,
+    /className="ib-scroll-region h-full min-h-0 overflow-y-auto/,
+  );
+});
+
+test("shared scroll regions reserve a visible, contained scrollbar gutter", () => {
+  assert.match(globalStyles, /\.ib-scroll-region,[\s\S]*scrollbar-gutter:\s*stable/);
+  assert.match(globalStyles, /\.ib-scroll-region::\-webkit-scrollbar,[\s\S]*width:\s*10px/);
+  assert.match(globalStyles, /overscroll-behavior:\s*contain/);
+});

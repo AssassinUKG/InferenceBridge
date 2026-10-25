@@ -288,7 +288,7 @@ export function AppSidebar({
               Conversation update failed. Try again.
             </div>
           )}
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+          <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {sessions.length === 0 ? (
               <div className="px-2 py-3 text-xs leading-5 text-[var(--text-3)]">No chats yet</div>
             ) : searching ? (

@@ -96,6 +96,17 @@ pub async fn list_desktop_tool_audit(
 }
 
 #[tauri::command]
+pub async fn clear_desktop_tool_audit(state: tauri::State<'_, SharedState>) -> Result<u64, String> {
+    let shared = state.read().await;
+    let db = shared
+        .session_db
+        .lock()
+        .map_err(|error| error.to_string())?;
+    db.clear_tool_audit_view()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn inspect_mcp_server_tools(
     server: crate::config::McpServerConfig,
     timeout_seconds: u64,

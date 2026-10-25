@@ -7,11 +7,11 @@ use std::collections::HashMap;
 
 use crate::api::completions::{
     api_messages_have_images, build_chat_request, build_native_chat_body,
-    compact_native_messages_to_fit, complete_native_chat_with_live_capture,
+    compact_native_messages_to_fit_checked, complete_native_chat_with_live_capture,
     complete_with_live_capture, end_to_end_tokens_per_second, ensure_runtime_vision_ready,
     extract_context_size_from_hash_map, extract_runtime_load_overrides, native_fixed_prompt_tokens,
-    native_replay_request, resolve_loaded_model, uses_native_chat_api, ApiMessage,
-    ChatCompletionRequest, StopParam, TopParam,
+    native_replay_request, normalize_native_tool_choice, resolve_loaded_model,
+    uses_native_chat_api, ApiMessage, ChatCompletionRequest, StopParam, TopParam,
 };
 use crate::api::errors::ApiErrorResponse;
 use crate::engine::client::{CompletionResponse, LlamaClient, Timings};
@@ -549,7 +549,7 @@ fn build_usage(
 pub async fn responses(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> Result<Response, ApiErrorResponse> {
     if let Some(upstream) = crate::api::upstream::active_openai_provider(&state).await {
         return crate::api::upstream::proxy_json_to_openai_provider(
@@ -560,6 +560,17 @@ pub async fn responses(
         )
         .await;
     }
+
+    if body
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && headers.get("x-inference-bridge-background-run").is_none()
+    {
+        return crate::api::advanced::create_background_response(state, headers, body).await;
+    }
+
+    crate::api::advanced::augment_response_request_with_knowledge(&state, &mut body).await;
 
     let original_request_body = body.clone();
     let client_request_id =
@@ -617,20 +628,7 @@ pub async fn responses(
 
     let use_native_chat = uses_native_chat_api(&profile);
     let has_images = api_messages_have_images(&chat_request.messages);
-    let native_compaction = if use_native_chat {
-        Some(compact_native_messages_to_fit(
-            &chat_request.messages,
-            context_limit,
-            chat_request
-                .max_tokens
-                .or(server_defaults.3)
-                .or(profile.default_max_output_tokens),
-            native_fixed_prompt_tokens(&chat_request),
-        )?)
-    } else {
-        None
-    };
-    let native_chat_body = use_native_chat.then(|| {
+    let mut native_chat_body = use_native_chat.then(|| {
         let mut body = build_native_chat_body(
             &original_request_body,
             &chat_request,
@@ -639,14 +637,29 @@ pub async fn responses(
             server_defaults,
             &launch_defaults,
         );
-        if let Some((messages, _)) = native_compaction.as_ref() {
-            body["messages"] = crate::api::completions::api_messages_to_native_value(messages);
-        }
         if chat_request.stream {
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
         body
     });
+    if let Some(body) = native_chat_body.as_mut() {
+        normalize_native_tool_choice(body)?;
+    }
+    if let Some(body) = native_chat_body.as_mut() {
+        let result = compact_native_messages_to_fit_checked(
+            &chat_request.messages,
+            context_limit,
+            chat_request
+                .max_tokens
+                .or(server_defaults.3)
+                .or(profile.default_max_output_tokens),
+            native_fixed_prompt_tokens(&chat_request),
+            body,
+            &client,
+        )
+        .await?;
+        body["messages"] = crate::api::completions::api_messages_to_native_value(&result.0);
+    }
 
     let (request, _compaction) = if let Some(body) = native_chat_body.as_ref() {
         (native_replay_request(body), None)
@@ -706,6 +719,14 @@ pub async fn responses(
 
         let gen = begin_api_generation(&state, model_name.clone()).await;
         let request_id = gen.request_id.clone();
+        crate::state::capture_live_stream_request_for_request(
+            &state,
+            &request_id,
+            "POST",
+            "/v1/responses",
+            &original_request_body,
+        )
+        .await;
         let stream_cancel = gen.cancel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
@@ -924,6 +945,14 @@ pub async fn responses(
 
     let gen = begin_api_generation(&state, model_name.clone()).await;
     let request_id = gen.request_id.clone();
+    crate::state::capture_live_stream_request_for_request(
+        &state,
+        &request_id,
+        "POST",
+        "/v1/responses",
+        &original_request_body,
+    )
+    .await;
     let response_result = if let Some(body) = native_chat_body.as_ref() {
         complete_native_chat_with_live_capture(
             &state,

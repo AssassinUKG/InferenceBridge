@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BookOpenText,
   CheckCircle2,
   ChevronRight,
   Clock3,
@@ -46,6 +47,24 @@ function toolResultStatus(value: string | null) {
   }
 }
 
+type KnowledgeSource = {
+  citation: string;
+  name: string;
+  source?: string | null;
+  chunk?: number;
+  text?: string;
+};
+
+function knowledgeResult(value: string | null): { mode?: string; warning?: string | null; sources: KnowledgeSource[] } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as { mode?: string; warning?: string | null; sources?: KnowledgeSource[] };
+    return Array.isArray(parsed.sources) ? { mode: parsed.mode, warning: parsed.warning, sources: parsed.sources } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ToolActivityCard({ call }: { call: ToolCallInfo }) {
   const [open, setOpen] = useState(false);
   const argumentsText = useMemo(() => prettyJson(call.arguments), [call.arguments]);
@@ -58,6 +77,32 @@ export function ToolActivityCard({ call }: { call: ToolCallInfo }) {
   const running = resultStatus === "running";
   const complete = call.result != null && rejection == null && !failed && !requested && !approved && !running;
   const toolName = call.name.toLowerCase();
+  const knowledge = toolName === "search_knowledge" ? knowledgeResult(call.result) : null;
+  if (knowledge) {
+    return (
+      <section className="my-2 overflow-hidden rounded-xl border border-emerald-400/20 bg-emerald-400/[0.035]">
+        <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-emerald-400/[0.04]">
+          <ChevronRight size={13} className={`text-[var(--text-3)] transition-transform ${open ? "rotate-90" : ""}`} />
+          <BookOpenText size={15} className="text-emerald-300" />
+          <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--text-0)]">Project knowledge · {knowledge.sources.length} {knowledge.sources.length === 1 ? "source" : "sources"}</span>
+          <span className="text-[10px] text-[var(--text-3)]">{knowledge.mode?.replace(/_/g, " ")}</span>
+        </button>
+        {open && (
+          <div className="space-y-2 border-t border-white/[0.07] p-3">
+            {knowledge.warning && <p className="text-[11px] text-amber-300">{knowledge.warning}</p>}
+            {knowledge.sources.length === 0 && <p className="text-[11px] text-[var(--text-2)]">No relevant passages found in imported documents.</p>}
+            {knowledge.sources.map((source, index) => (
+              <div key={`${source.citation}-${index}`} className="rounded-lg border border-white/[0.07] bg-black/10 px-3 py-2">
+                <div className="text-[11px] font-medium text-[var(--text-1)]">{source.citation} {source.name} · chunk {(source.chunk ?? 0) + 1}</div>
+                {source.source && source.source !== source.name && <div className="mt-0.5 break-all text-[10px] text-[var(--text-3)]">{source.source}</div>}
+                {source.text && <p className="mt-1.5 max-h-32 overflow-y-auto whitespace-pre-wrap break-words text-[11px] leading-5 text-[var(--text-2)]">{source.text}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  }
   const imageTool = toolName.includes("image") || toolName.includes("text2im");
   const statusLabel = rejection
     ? "Blocked · capability unavailable"

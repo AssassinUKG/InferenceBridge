@@ -29,6 +29,10 @@ test("formats useful image-generation details", () => {
     imageModelLabel({ bundle_id: "qwen-image-2512-q6" }),
     "Qwen-Image 2512 · Q6",
   );
+  assert.equal(
+    imageModelLabel({ bundle_id: "qwen-image-2.1-q4-k-m", quantization: "Q4_K_M" }),
+    "Qwen-Image 2.1 · Q4_K_M",
+  );
 });
 
 test("derives file size from a base64 data URL for older attachments", () => {

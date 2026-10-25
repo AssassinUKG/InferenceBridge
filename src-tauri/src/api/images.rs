@@ -100,7 +100,7 @@ pub async fn image_capabilities(
         "supported_sizes": status.size_presets.iter()
             .map(|preset| format!("{}x{}", preset.width, preset.height))
             .collect::<Vec<_>>(),
-        "supported_steps": [30, 40, 50, 60],
+        "supported_steps": [8, 20, 30, 40, 50, 60],
         "response_formats": ["url", "b64_json"],
         "reference_images": {
             "supported": true,
@@ -136,10 +136,10 @@ pub async fn create_image_generation(
     }
     if request
         .steps
-        .is_some_and(|steps| ![30, 40, 50, 60].contains(&steps))
+        .is_some_and(|steps| ![8, 20, 30, 40, 50, 60].contains(&steps))
     {
         return Err(ApiErrorResponse::bad_request(
-            "steps must be 30, 40, 50, or 60",
+            "steps must be 8, 20, 30, 40, 50, or 60",
         ));
     }
     if request
@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn accepts_supported_image_sizes_and_quality_aliases() {
         assert_eq!(resolve_api_size(Some("1024x1024")).unwrap(), (1024, 1024));
-        assert_eq!(resolve_api_size(Some("widescreen")).unwrap(), (1664, 928));
+        assert_eq!(resolve_api_size(Some("widescreen")).unwrap(), (2048, 1152));
         assert_eq!(resolve_api_quality(Some("hd")).unwrap(), "max_quality");
         assert!(resolve_api_size(Some("1000x1000")).is_err());
     }

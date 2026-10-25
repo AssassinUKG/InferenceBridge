@@ -920,7 +920,7 @@ export function DebugInspector({
               </span>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+            <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto p-3">
               {activeModel ? (
                 <button
                   type="button"
@@ -1015,7 +1015,7 @@ export function DebugInspector({
               Model & runtime
             </div>
             {selectedServerModel ? (
-              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+              <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto px-3 py-2">
                 <div className="border-b py-2" style={{ borderColor: "var(--border)" }}>
                   <p className="break-words text-xs font-semibold leading-5" style={{ color: "var(--text-0)" }}>{selectedServerModel}</p>
                   <p className="mt-1 text-[11px]" style={{ color: selectedServerModelIsActive ? "#34d399" : "var(--text-2)" }}>
@@ -1160,7 +1160,7 @@ export function DebugInspector({
                   style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}
                 />
               </div>
-              <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[10px] leading-[1.65]">
+              <div className="ib-scroll-region min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[10px] leading-[1.65]">
                 {filteredLogs.length === 0 ? (
                   <div style={{ color: "var(--text-3)" }}>No developer logs match the current filter.</div>
                 ) : filteredLogs.map((entry, index) => (
@@ -1180,7 +1180,7 @@ export function DebugInspector({
   }
 
   return (
-    <div ref={workspaceRootRef} className="h-full overflow-y-auto">
+    <div ref={workspaceRootRef} className="ib-scroll-region h-full min-h-0 overflow-y-auto">
       <div className="flex flex-col gap-3 p-3">
         <Panel
           title="Developer Console"
@@ -1771,7 +1771,7 @@ export function DebugInspector({
               </div>
             </div>
             <Divider />
-            <div className="max-h-[620px] overflow-y-auto">
+            <div className="ib-scroll-region max-h-[620px] overflow-y-auto">
               {filteredLogs.length === 0 ? (
                 <div className="px-4 py-4 text-sm" style={{ color: "var(--text-1)" }}>
                   No log entries match the current filter.

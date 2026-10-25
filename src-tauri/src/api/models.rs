@@ -522,6 +522,10 @@ pub struct ModelObject {
     pub template_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_source: Option<String>,
+    /// Static model capability, distinct from whether the currently loaded
+    /// runtime actually attached its projector.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision_runtime_ready: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -530,6 +534,30 @@ pub struct ModelObject {
     pub hf_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hf_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_source_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_active_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_model_type: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hf_architectures: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_base_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_transformers_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_generation_temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_generation_top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_generation_top_k: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_generation_repetition_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_generation_do_sample: Option<bool>,
     pub provider_type: String,
     pub provider_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -566,6 +594,18 @@ pub struct ModelDetailResponse {
     pub hf_repo: Option<String>,
     pub hf_file: Option<String>,
     pub hf_has_repo_template: bool,
+    pub hf_source_repo: Option<String>,
+    pub hf_active_revision: Option<String>,
+    pub hf_model_type: Option<String>,
+    pub hf_architectures: Vec<String>,
+    pub hf_base_model: Option<String>,
+    pub hf_context_window: Option<u32>,
+    pub hf_transformers_version: Option<String>,
+    pub hf_generation_temperature: Option<f32>,
+    pub hf_generation_top_p: Option<f32>,
+    pub hf_generation_top_k: Option<i32>,
+    pub hf_generation_repetition_penalty: Option<f32>,
+    pub hf_generation_do_sample: Option<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -702,10 +742,23 @@ async fn list_active_upstream_models(state: &SharedState) -> Option<ModelsRespon
             },
             template_mode: None,
             template_source: Some(provider_type.to_string()),
+            supports_vision: None,
             vision_runtime_ready: None,
             mmproj_status: None,
             hf_repo: None,
             hf_file: None,
+            hf_source_repo: None,
+            hf_active_revision: None,
+            hf_model_type: None,
+            hf_architectures: Vec::new(),
+            hf_base_model: None,
+            hf_context_window: None,
+            hf_transformers_version: None,
+            hf_generation_temperature: None,
+            hf_generation_top_p: None,
+            hf_generation_top_k: None,
+            hf_generation_repetition_penalty: None,
+            hf_generation_do_sample: None,
             provider_type: provider_type.to_string(),
             provider_name: provider_name.to_string(),
             provider_base_url: Some(crate::providers::normalize_openai_base_url(&base_url)),
@@ -998,6 +1051,7 @@ fn model_object_from_scanned(
         template_source: launch_preview
             .filter(|_| is_active)
             .and_then(|preview| preview.template_source.clone()),
+        supports_vision: Some(model.profile.supports_vision),
         vision_runtime_ready: Some(vision_runtime_ready),
         mmproj_status: Some(mmproj_status),
         hf_repo: model
@@ -1008,6 +1062,55 @@ fn model_object_from_scanned(
             .hf_metadata
             .as_ref()
             .and_then(|metadata| metadata.file.clone()),
+        hf_source_repo: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.source_repo_id.clone()),
+        hf_active_revision: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.active_revision.clone()),
+        hf_model_type: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.model_type.clone()),
+        hf_architectures: model
+            .hf_profile_hints
+            .as_ref()
+            .map(|hints| hints.architectures.clone())
+            .unwrap_or_default(),
+        hf_base_model: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.base_model.clone()),
+        hf_context_window: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.context_length),
+        hf_transformers_version: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.transformers_version.clone()),
+        hf_generation_temperature: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_temperature),
+        hf_generation_top_p: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_top_p),
+        hf_generation_top_k: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_top_k),
+        hf_generation_repetition_penalty: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_repetition_penalty),
+        hf_generation_do_sample: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_do_sample),
         provider_type: "managed_llamacpp".to_string(),
         provider_name: "Managed llama.cpp".to_string(),
         provider_base_url: None,
@@ -1078,6 +1181,55 @@ fn model_detail_from_scanned(
             .as_ref()
             .map(|metadata| metadata.has_repo_template)
             .unwrap_or(false),
+        hf_source_repo: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.source_repo_id.clone()),
+        hf_active_revision: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.active_revision.clone()),
+        hf_model_type: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.model_type.clone()),
+        hf_architectures: model
+            .hf_profile_hints
+            .as_ref()
+            .map(|hints| hints.architectures.clone())
+            .unwrap_or_default(),
+        hf_base_model: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.base_model.clone()),
+        hf_context_window: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.context_length),
+        hf_transformers_version: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.transformers_version.clone()),
+        hf_generation_temperature: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_temperature),
+        hf_generation_top_p: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_top_p),
+        hf_generation_top_k: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_top_k),
+        hf_generation_repetition_penalty: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_repetition_penalty),
+        hf_generation_do_sample: model
+            .hf_profile_hints
+            .as_ref()
+            .and_then(|hints| hints.generation_do_sample),
     }
 }
 

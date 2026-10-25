@@ -99,15 +99,15 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
                 errors.append(f"{label}: {exc}")
 
     for bundle_name, bundle in bundles.items():
-        for key in ("transformer", "text_encoder", "vae"):
+        for key in ("transformer", "text_encoder", "vision_encoder", "vae"):
             if bundle.get(key) not in assets:
                 errors.append(f"{bundle_name}: unknown {key} asset {bundle.get(key)!r}")
 
     for profile_name, profile in profiles.items():
         for dimension in ("width", "height"):
             value = profile.get(dimension)
-            if not isinstance(value, int) or value <= 0 or value % 16 != 0:
-                errors.append(f"{profile_name}: {dimension} must be a positive multiple of 16")
+            if not isinstance(value, int) or value <= 0 or value % 32 != 0:
+                errors.append(f"{profile_name}: {dimension} must be a positive multiple of 32")
         if not isinstance(profile.get("steps"), int) or profile["steps"] <= 0:
             errors.append(f"{profile_name}: steps must be positive")
         if profile.get("sampling_method") not in {"euler", "euler_a", "heun", "dpm++2m"}:
@@ -128,8 +128,10 @@ def runtime_install_root(manifest: dict[str, Any]) -> Path:
     return ARTIFACTS_ROOT / "runtime" / manifest["runtime"]["id"]
 
 
-def find_runtime_executable(manifest: dict[str, Any]) -> Path:
-    install_root = runtime_install_root(manifest)
+def find_runtime_executable(manifest: dict[str, Any], runtime_id: str | None = None) -> Path:
+    if runtime_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,80}", runtime_id):
+        raise LabError(f"Invalid runtime ID: {runtime_id!r}")
+    install_root = ARTIFACTS_ROOT / "runtime" / (runtime_id or manifest["runtime"]["id"])
     candidates = sorted(install_root.rglob("sd-cli.exe")) if install_root.exists() else []
     if not candidates:
         raise LabError("sd-cli.exe is not installed; run install-runtime first")
@@ -259,7 +261,10 @@ def bundle_asset_ids(manifest: dict[str, Any], bundle_name: str) -> list[str]:
         bundle = manifest["bundles"][bundle_name]
     except KeyError as exc:
         raise LabError(f"Unknown bundle: {bundle_name}") from exc
-    return [bundle["transformer"], bundle["text_encoder"], bundle["vae"]]
+    return [
+        bundle[key]
+        for key in ("transformer", "text_encoder", "vision_encoder", "vae")
+    ]
 
 
 def download_models(manifest: dict[str, Any], bundle_name: str) -> None:
@@ -286,7 +291,7 @@ def bundle_paths(manifest: dict[str, Any], bundle_name: str) -> dict[str, Path]:
     bundle = manifest["bundles"][bundle_name]
     return {
         key: manifest_asset_path(manifest["assets"][bundle[key]])
-        for key in ("transformer", "text_encoder", "vae")
+        for key in ("transformer", "text_encoder", "vision_encoder", "vae")
     }
 
 
@@ -319,8 +324,6 @@ def build_sd_arguments(
         str(profile["cfg_scale"]),
         "--sampling-method",
         str(profile["sampling_method"]),
-        "--flow-shift",
-        str(profile["flow_shift"]),
         "-W",
         str(profile["width"]),
         "-H",
@@ -334,12 +337,14 @@ def build_sd_arguments(
         "--output",
         str(output),
     ]
+    if profile.get("flow_shift"):
+        arguments.extend(["--flow-shift", str(profile["flow_shift"])])
     if profile.get("offload_to_cpu"):
         arguments.append("--offload-to-cpu")
     if profile.get("vae_on_cpu"):
         arguments.extend(["--backend", "vae=cpu"])
     if profile.get("auto_fit"):
-        arguments.append("--auto-fit")
+        arguments.extend(["--auto-fit", "on"])
     if profile.get("diffusion_flash_attention"):
         arguments.append("--diffusion-fa")
     if profile.get("max_vram_gib") is not None:
@@ -484,6 +489,26 @@ def analyze_image(path: Path, prompt: dict[str, Any]) -> dict[str, Any]:
         from PIL import Image, ImageFilter, ImageStat
 
         with Image.open(path) as image:
+            if "A" in image.getbands():
+                alpha = image.getchannel("A")
+                alpha_histogram = alpha.histogram()
+                alpha_pixels = max(1, alpha.width * alpha.height)
+                analysis.update(
+                    {
+                        "has_alpha_channel": True,
+                        "alpha_transparent_percent": round(
+                            100 * alpha_histogram[0] / alpha_pixels, 4
+                        ),
+                        "alpha_partial_percent": round(
+                            100 * sum(alpha_histogram[1:255]) / alpha_pixels, 4
+                        ),
+                        "alpha_opaque_percent": round(
+                            100 * alpha_histogram[255] / alpha_pixels, 4
+                        ),
+                    }
+                )
+            else:
+                analysis["has_alpha_channel"] = False
             rgb = image.convert("RGB")
             luma = rgb.convert("L")
             luma_stat = ImageStat.Stat(luma)
@@ -590,6 +615,7 @@ def run_generation(
     prompt_id: str,
     seed: int | None,
     dry_run: bool,
+    runtime_id: str | None = None,
 ) -> dict[str, Any]:
     prompt = get_prompt(prompt_id)
     profile = manifest["profiles"].get(profile_name)
@@ -601,7 +627,7 @@ def run_generation(
         executable = Path("sd-cli.exe")
         output = Path("output.png")
     else:
-        executable = find_runtime_executable(manifest)
+        executable = find_runtime_executable(manifest, runtime_id)
         output = Path("pending.png")
 
     run_directory = None if dry_run else new_run_directory(profile_name, prompt_id, selected_seed)
@@ -620,6 +646,7 @@ def run_generation(
     request = {
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "bundle": bundle_name,
+        "runtime_id": runtime_id or manifest["runtime"]["id"],
         "profile": profile_name,
         "prompt": prompt,
         "seed": selected_seed,
@@ -919,21 +946,22 @@ def parse_args() -> argparse.Namespace:
     subparsers.add_parser("install-runtime", help="Install the pinned CUDA runtime")
 
     download = subparsers.add_parser("download-models", help="Download a model bundle")
-    download.add_argument("--bundle", default="qwen-2512-q6-quality")
+    download.add_argument("--bundle", default="qwen-image-2.1-q4-k-m-quality")
 
     doctor_parser = subparsers.add_parser("doctor", help="Check runtime, models and GPU")
-    doctor_parser.add_argument("--bundle", default="qwen-2512-q6-quality")
+    doctor_parser.add_argument("--bundle", default="qwen-image-2.1-q4-k-m-quality")
     doctor_parser.add_argument("--full-hash", action="store_true")
 
     generate = subparsers.add_parser("generate", help="Run one generation")
-    generate.add_argument("--bundle", default="qwen-2512-q6-quality")
+    generate.add_argument("--bundle", default="qwen-image-2.1-q4-k-m-quality")
     generate.add_argument("--profile", default="smoke")
     generate.add_argument("--prompt-id", default="surfboard-cat")
     generate.add_argument("--seed", type=int)
+    generate.add_argument("--runtime-id", help="Installed runtime directory ID for A/B comparison")
     generate.add_argument("--dry-run", action="store_true")
 
     benchmark = subparsers.add_parser("benchmark", help="Run a prompt suite")
-    benchmark.add_argument("--bundle", default="qwen-2512-q6-quality")
+    benchmark.add_argument("--bundle", default="qwen-image-2.1-q4-k-m-quality")
     benchmark.add_argument("--profile", default="quality-1024")
     benchmark.add_argument("--suite", default="quality-core")
     benchmark.add_argument("--dry-run", action="store_true")
@@ -973,6 +1001,7 @@ def main() -> int:
             prompt_id=args.prompt_id,
             seed=args.seed,
             dry_run=args.dry_run,
+            runtime_id=args.runtime_id,
         )
     elif args.command == "benchmark":
         run_benchmark(

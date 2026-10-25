@@ -30,6 +30,16 @@
       "id": "landscape-fur",
       "category": "natural-detail",
       "prompt": "A red fox standing in frost-covered Scottish heather at sunrise, highly detailed winter fur moving slightly in the wind, visible breath, distant misty hills, physically realistic warm rim light and cool shadows, wildlife documentary photograph"
+    },
+    {
+      "id": "lantern-highlight",
+      "category": "vae-bright-highlight-regression",
+      "prompt": "Photorealistic cozy wine cellar with warm lantern light, wooden barrels and a chalkboard sign reading CELLAR. The lantern flame is a bright point surrounded by detailed glass and metal, with no solid white rectangular patches or broken highlights."
+    },
+    {
+      "id": "transparent-emblem",
+      "category": "rgba-regression",
+      "prompt": "This is an RGBA image with transparency. A single crisp emerald glass compass emblem floats in the center. The background is fully transparent, not white or black. Preserve clean antialiased transparent edges."
     }
   ],
   "suites": {
@@ -51,6 +61,10 @@
         "landscape-fur"
       ],
       "seeds": [424242, 8675309, 314159]
+    },
+    "runtime-regression": {
+      "prompt_ids": ["lantern-highlight", "transparent-emblem"],
+      "seeds": [42]
     }
   }
 }

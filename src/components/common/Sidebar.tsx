@@ -56,7 +56,7 @@ export function Sidebar({ sessions, activeId, onSelect, onCreate, onDelete }: Pr
       </div>
 
       {/* Session list */}
-      <div className="flex-1 overflow-y-auto py-1">
+      <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto py-1">
         {sessions.length === 0 && (
           <p
             className="px-3 py-4 text-center text-xs"

@@ -355,6 +355,8 @@ fn run_desktop(
             commands::model::get_effective_profile,
             commands::model::set_model_vision_override,
             commands::model::reload_last_known_good,
+            commands::model::get_last_used_model,
+            commands::model::load_last_used_model,
             commands::model::check_llama_server,
             commands::model::update_llama_server,
             commands::model::list_llama_processes,
@@ -395,11 +397,18 @@ fn run_desktop(
             commands::settings::list_runtime_packs,
             commands::settings::download_llama_build,
             commands::settings::rollback_llama_build,
+            commands::knowledge::get_knowledge_runtime_status,
+            commands::knowledge::benchmark_knowledge_runtime,
+            commands::knowledge::stop_knowledge_runtime,
+            commands::knowledge::list_chat_knowledge_documents,
+            commands::knowledge::add_chat_knowledge_document,
+            commands::knowledge::delete_chat_knowledge_document,
             commands::tools::get_desktop_tool_settings,
             commands::tools::update_desktop_tool_settings,
             commands::tools::get_session_desktop_tool_settings,
             commands::tools::update_session_desktop_tool_settings,
             commands::tools::list_desktop_tool_audit,
+            commands::tools::clear_desktop_tool_audit,
             commands::tools::respond_desktop_tool_approval,
             commands::tools::inspect_mcp_server_tools,
             commands::benchmark::run_model_test,
@@ -513,7 +522,8 @@ fn run_desktop(
                         scan_api_host,
                         api_port,
                         "headless-tray",
-                    );
+                    )
+                    .await;
                 }
             });
 
@@ -524,12 +534,11 @@ fn run_desktop(
                     port = api_port,
                     "GUI startup scheduling embedded API server"
                 );
-                crate::api::runtime::start_managed(
-                    shared_state.clone(),
-                    api_host.clone(),
-                    api_port,
-                    "gui",
-                );
+                let api_state = shared_state.clone();
+                let api_host = api_host.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::api::runtime::start_managed(api_state, api_host, api_port, "gui").await;
+                });
             } else if !api_autostart {
                 tracing::info!(
                     pid = std::process::id(),
@@ -557,11 +566,14 @@ fn run_desktop(
                     let shared = shared.inner().clone();
                     tauri::async_runtime::block_on(async {
                         let _ = crate::api::runtime::stop_managed(shared.clone()).await;
-                        let mut s = shared.write().await;
-                        tracing::info!("GUI exit — shutting down managed llama-server");
-                        if let Err(e) = s.process.shutdown().await {
-                            tracing::warn!(error = %e, "Error shutting down llama-server");
+                        {
+                            let mut s = shared.write().await;
+                            tracing::info!("GUI exit — shutting down managed llama-server");
+                            if let Err(e) = s.process.shutdown().await {
+                                tracing::warn!(error = %e, "Error shutting down llama-server");
+                            }
                         }
+                        crate::engine::knowledge::shutdown(&shared).await;
                         match crate::engine::process::LlamaProcess::kill_all_managed_processes() {
                             Ok(killed) if killed > 0 => {
                                 tracing::info!(
@@ -836,6 +848,7 @@ pub fn run_headless(
                 tracing::warn!(error = %e, "Error shutting down llama-server");
             }
         }
+        crate::engine::knowledge::shutdown(&shutdown_state).await;
         match crate::engine::process::LlamaProcess::kill_all_managed_processes() {
             Ok(killed) if killed > 0 => {
                 tracing::info!(killed, "Killed stale managed llama-server process(es) on headless shutdown");
@@ -946,6 +959,10 @@ async fn legacy_headless_load_model(
             fit_mode: Some(s.config.process.fit_mode.clone())
                 .filter(|value| !value.trim().is_empty()),
             cache_ram_mb: s.config.process.cache_ram_mb,
+            slot_save_path: s.config.process.slot_save_path.clone(),
+            cache_idle_slots: s.config.process.cache_idle_slots,
+            lora_paths: s.config.process.lora_paths.clone(),
+            lora_init_without_apply: s.config.process.lora_init_without_apply,
             ctxcp: s.config.process.ctxcp,
             use_jinja,
             reasoning_mode: Some(s.config.process.reasoning_mode.clone())
@@ -1432,6 +1449,68 @@ pub fn run_image_swap_certification_cli(model_name: String, ctx_size: Option<u32
     });
     if !certified {
         std::process::exit(2);
+    }
+}
+
+/// Sync the allowlisted small Hugging Face sidecars without launching the GUI.
+/// Model weights are never part of this path.
+pub fn run_hf_sidecar_sync_cli(model_names: Vec<String>, check_only: bool) {
+    #[cfg(windows)]
+    {
+        unsafe {
+            let _ = windows_attach_console();
+        }
+    }
+
+    let app_config = config::AppConfig::load();
+    let requested = model_names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect::<std::collections::HashSet<_>>();
+    let models = models::scanner::scan_all(&app_config.models.scan_dirs);
+    let targets = models
+        .iter()
+        .filter(|model| {
+            requested.is_empty() || requested.contains(&model.filename.to_ascii_lowercase())
+        })
+        .map(|model| models::sidecars::SidecarTarget {
+            filename: model.filename.clone(),
+            repo_id: model
+                .hf_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.repo_id.clone()),
+            preferred_template_path: model
+                .hf_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.template_path.clone()),
+        })
+        .collect::<Vec<_>>();
+
+    if targets.is_empty() {
+        eprintln!("No matching local models were found for sidecar sync.");
+        std::process::exit(2);
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    match rt.block_on(models::sidecars::update_targets(
+        targets,
+        app_config.hub.hf_api_key,
+        !check_only,
+    )) {
+        Ok(report) => {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(error) => eprintln!("Could not format sidecar sync report: {error}"),
+            }
+            if report.files_failed > 0 {
+                std::process::exit(2);
+            }
+        }
+        Err(error) => {
+            eprintln!("Hugging Face sidecar sync failed: {error}");
+            std::process::exit(2);
+        }
     }
 }
 

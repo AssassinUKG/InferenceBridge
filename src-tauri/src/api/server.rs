@@ -103,7 +103,7 @@ async fn serve_api_server(
     host: &str,
     port: u16,
     source: &'static str,
-    shutdown: Option<oneshot::Receiver<()>>,
+    mut shutdown: Option<oneshot::Receiver<()>>,
 ) -> anyhow::Result<()> {
     let attempt = API_SERVER_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
     let pid = std::process::id();
@@ -153,11 +153,39 @@ async fn serve_api_server(
         .with_state(state.clone());
 
     // Attempt to evict any stale process holding our port before binding.
-    evict_port_blocker(host, port, pid).await;
+    let eviction = if let Some(stop_rx) = shutdown.as_mut() {
+        tokio::select! {
+            _ = stop_rx => {
+                tracing::info!(pid, attempt, source, %addr, "API startup cancelled before bind");
+                update_api_status(&state, ApiServerState::Idle, None).await;
+                return Ok(());
+            }
+            result = evict_port_blocker(host, port, pid) => result,
+        }
+    } else {
+        evict_port_blocker(host, port, pid).await
+    };
+    if let Err(message) = eviction {
+        tracing::error!(pid, attempt, source, %addr, %message, "API server cannot replace its own listener");
+        update_api_status(&state, ApiServerState::Error, Some(message.clone())).await;
+        return Err(anyhow::anyhow!(message));
+    }
 
     tracing::info!(pid, attempt, source, %addr, "Binding API listener");
 
-    let listener = match bind_with_retry(host, port).await {
+    let bind_result = if let Some(stop_rx) = shutdown.as_mut() {
+        tokio::select! {
+            _ = stop_rx => {
+                tracing::info!(pid, attempt, source, %addr, "API startup cancelled while waiting for port");
+                update_api_status(&state, ApiServerState::Idle, None).await;
+                return Ok(());
+            }
+            result = bind_with_retry(host, port) => result,
+        }
+    } else {
+        bind_with_retry(host, port).await
+    };
+    let listener = match bind_result {
         Ok(l) => l,
         Err(e) => {
             let msg = format!("API server could not bind {addr}: {e}");
@@ -259,7 +287,7 @@ fn origin_is_loopback(origin: &str) -> bool {
 ///      killed.
 ///   6. Poll for up to 1.5 s for the port to actually free up.
 ///   7. Log the final outcome so every path is visible in logs.
-async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) {
+async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::net::TcpListener;
@@ -269,7 +297,7 @@ async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) {
         // Fast path — nothing to do.
         if TcpListener::bind(&bind_addr).is_ok() {
             tracing::debug!(port, "evict_port_blocker: port is free, nothing to do");
-            return;
+            return Ok(());
         }
 
         tracing::info!(port, "evict_port_blocker: port busy, scanning for owner");
@@ -285,7 +313,7 @@ async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) {
                     "evict_port_blocker: port busy but no LISTENING owner found in netstat \
                      — will attempt bind and let the OS error propagate"
                 );
-                return;
+                return Ok(());
             }
         };
 
@@ -311,8 +339,11 @@ async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) {
                     owner_pid,
                     "evict_port_blocker: previous self-owned listener did not release before bind attempt"
                 );
+                return Err(format!(
+                    "An earlier InferenceBridge API listener in this process still owns {bind_addr}. Stop the API or restart InferenceBridge before retrying."
+                ));
             }
-            return;
+            return Ok(());
         }
 
         if !port_owner_is_killable(owner_pid, owner_name.as_deref(), current_pid) {
@@ -324,7 +355,7 @@ async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) {
                     .unwrap_or("<unknown — tasklist returned nothing>"),
                 "evict_port_blocker: port is owned by an unrecognized process; refusing to kill it"
             );
-            return;
+            return Ok(());
         }
 
         tracing::warn!(
@@ -369,6 +400,7 @@ async fn evict_port_blocker(host: &str, port: u16, current_pid: u32) {
 
     #[cfg(not(windows))]
     let _ = (host, port, current_pid);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -527,41 +559,69 @@ fn force_kill_pid(pid: u32) -> bool {
 /// Bind the public API listener. Retries long enough for Windows to release a
 /// listener that was just stopped during settings-save/API restarts.
 async fn bind_with_retry(host: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    bind_with_retry_for(
+        host,
+        port,
+        Duration::from_secs(60),
+        Duration::from_millis(250),
+    )
+    .await
+}
+
+/// Retry a bind until the listener becomes available or the deadline expires.
+///
+/// Windows can retain an abruptly-terminated process as the reported TCP owner
+/// after `tasklist` can no longer resolve that PID. That stale kernel state is
+/// not safe for IB to kill, but it normally clears on its own. A deadline keeps
+/// startup resilient without ever terminating an unrelated process.
+async fn bind_with_retry_for(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    retry_delay: Duration,
+) -> std::io::Result<tokio::net::TcpListener> {
     let addr = socket_bind_address(host, port);
-    const MAX_ATTEMPTS: u32 = 20;
-    const RETRY_DELAY_MS: u64 = 250;
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
+    let mut attempt = 0_u32;
 
-    let mut last_err: Option<std::io::Error> = None;
-
-    for attempt in 1..=MAX_ATTEMPTS {
+    loop {
+        attempt += 1;
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(listener) => {
                 if attempt > 1 {
                     tracing::info!(
                         %addr,
                         attempt,
+                        waited_ms = started.elapsed().as_millis(),
                         "bind_with_retry: succeeded on retry"
                     );
                 }
                 return Ok(listener);
             }
             Err(e) => {
-                tracing::warn!(
-                    %addr,
-                    attempt,
-                    max_attempts = MAX_ATTEMPTS,
-                    error = %e,
-                    "bind_with_retry: bind failed"
-                );
-                last_err = Some(e);
-                if attempt < MAX_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(RETRY_DELAY_MS)).await;
+                let now = tokio::time::Instant::now();
+                let timed_out = now >= deadline;
+                if attempt == 1 || attempt % 20 == 0 || timed_out {
+                    tracing::warn!(
+                        %addr,
+                        attempt,
+                        waited_ms = started.elapsed().as_millis(),
+                        timeout_ms = timeout.as_millis(),
+                        error = %e,
+                        "bind_with_retry: bind failed"
+                    );
                 }
+
+                if timed_out {
+                    return Err(e);
+                }
+
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(retry_delay.min(remaining)).await;
             }
         }
     }
-
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("bind failed")))
 }
 
 // ---------------------------------------------------------------------------
@@ -809,6 +869,11 @@ fn api_routes() -> Router<SharedState> {
             axum::routing::post(super::responses::responses),
         )
         .route(
+            "/responses/:id",
+            axum::routing::get(super::advanced::get_background_response)
+                .delete(super::advanced::cancel_background_response),
+        )
+        .route(
             "/responses/input_tokens",
             axum::routing::post(backend_proxy_fallback),
         )
@@ -911,6 +976,40 @@ fn api_routes() -> Router<SharedState> {
         )
         .route("/health", axum::routing::get(super::health::health_check))
         .route("/metrics", axum::routing::get(super::metrics::get_metrics))
+        .route(
+            "/metrics/prometheus",
+            axum::routing::get(super::metrics::get_prometheus_metrics),
+        )
+        .route(
+            "/router/status",
+            axum::routing::get(super::advanced::router_status),
+        )
+        .route(
+            "/knowledge/documents",
+            axum::routing::get(super::advanced::list_knowledge_documents)
+                .post(super::advanced::add_knowledge_document)
+                .layer(axum::extract::DefaultBodyLimit::max(9 * 1024 * 1024)),
+        )
+        .route(
+            "/knowledge/documents/:id",
+            axum::routing::delete(super::advanced::delete_knowledge_document),
+        )
+        .route(
+            "/knowledge/search",
+            axum::routing::post(super::advanced::search_knowledge_endpoint),
+        )
+        .route(
+            "/knowledge/runtime",
+            axum::routing::get(super::advanced::knowledge_runtime_status),
+        )
+        .route(
+            "/knowledge/runtime/benchmark",
+            axum::routing::post(super::advanced::benchmark_knowledge_runtime),
+        )
+        .route(
+            "/knowledge/runtime/stop",
+            axum::routing::post(super::advanced::stop_knowledge_runtime),
+        )
         .route(
             "/inference/cancel",
             axum::routing::post(super::metrics::cancel_inference),
@@ -1061,11 +1160,12 @@ impl Drop for ApiServerGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        constant_time_eq, is_api_auth_exempt, origin_is_loopback, port_owner_is_killable,
-        reachable_api_url, socket_bind_address, strip_utf8_bom,
+        bind_with_retry_for, constant_time_eq, is_api_auth_exempt, origin_is_loopback,
+        port_owner_is_killable, reachable_api_url, socket_bind_address, strip_utf8_bom,
     };
     use axum::body::Bytes;
     use axum::http::Method;
+    use std::time::Duration;
 
     #[test]
     fn auth_exempts_only_exact_health_and_options() {
@@ -1134,5 +1234,45 @@ mod tests {
         assert!(origin_is_loopback("http://[::1]:3000"));
         assert!(!origin_is_loopback("https://example.com"));
         assert!(!origin_is_loopback("file://localhost/app"));
+    }
+
+    #[tokio::test]
+    async fn bind_retry_waits_for_a_transient_port_owner() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
+        let port = held.local_addr().expect("read test port").port();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(held);
+        });
+
+        let rebound = bind_with_retry_for(
+            "127.0.0.1",
+            port,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("bind should recover after the old owner releases the port");
+
+        release.await.expect("release task should finish");
+        drop(rebound);
+    }
+
+    #[tokio::test]
+    async fn bind_retry_returns_the_last_error_after_its_deadline() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
+        let port = held.local_addr().expect("read test port").port();
+
+        let error = bind_with_retry_for(
+            "127.0.0.1",
+            port,
+            Duration::from_millis(100),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("bind must fail while the port remains owned");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        drop(held);
     }
 }

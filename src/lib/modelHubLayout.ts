@@ -32,6 +32,12 @@ export interface HubRecommendationCandidate {
   quants: readonly QuantCandidate[];
 }
 
+/** Draft/speculative GGUFs are companions, not standalone chat models. */
+export function isAuxiliaryQuant(candidate: QuantCandidate) {
+  const filename = candidate.filename?.toLowerCase() ?? "";
+  return /(?:^|[\/_-])(?:dflash\d*|draft(?:er)?|eagle\d*)(?:[\/_\.-]|$)/.test(filename);
+}
+
 const BALANCED_QUANT_PREFERENCE = [
   "Q4_K_M",
   "Q4_K",
@@ -120,6 +126,7 @@ export function quantCandidateBytes(candidate: QuantCandidate) {
 
 /** Short, plain-English quality guidance for a GGUF quantization name. */
 export function quantQualityLabel(candidate: QuantCandidate) {
+  if (isAuxiliaryQuant(candidate)) return "Speculative draft companion";
   const quant = normalizedQuant(candidate.quant);
   if (/^(?:BF16|F16|F32)$/.test(quant)) return "Maximum fidelity";
   if (/^Q8/.test(quant)) return "Highest quantized quality";
@@ -172,6 +179,7 @@ export function localLoadPresetEligible(
 }
 
 export function isSmallQuant(candidate: QuantCandidate, limitBytes = 4 * 1_073_741_824) {
+  if (isAuxiliaryQuant(candidate)) return false;
   const bytes = quantCandidateBytes(candidate);
   return bytes > 0 && bytes <= limitBytes;
 }
@@ -180,7 +188,7 @@ export function isSmallQuant(candidate: QuantCandidate, limitBytes = 4 * 1_073_7
 export function modelHubRecommendationScore(model: HubRecommendationCandidate, dedicatedVramMb?: number | null) {
   const identity = `${model.id} ${model.name ?? ""} ${model.author ?? ""}`.toLowerCase();
   const tags = (model.tags ?? []).map((tag) => tag.toLowerCase());
-  const quant = chooseRecommendedQuant(model.quants);
+  const quant = chooseRecommendedQuant(model.quants, dedicatedVramMb);
   let score = Math.log10(Math.max(0, model.downloads ?? 0) + 1) * 28;
   score += Math.log10(Math.max(0, model.likes ?? 0) + 1) * 34;
 
@@ -212,11 +220,23 @@ export function modelHubRecommendationScore(model: HubRecommendationCandidate, d
  * offers. Installation state is intentionally absent: installing a file must
  * not silently change which quant is labelled as recommended.
  */
-export function chooseRecommendedQuant<T extends QuantCandidate>(quants: readonly T[]): T | null {
+export function chooseRecommendedQuant<T extends QuantCandidate>(quants: readonly T[], dedicatedVramMb?: number | null): T | null {
+  const mainModels = quants.filter((candidate) => !isAuxiliaryQuant(candidate));
+  const candidates = mainModels.length ? mainModels : quants;
   for (const preferred of BALANCED_QUANT_PREFERENCE) {
-    const match = quants.find((candidate) => normalizedQuant(candidate.quant) === preferred);
+    const match = candidates.find((candidate) => normalizedQuant(candidate.quant) === preferred);
     if (match) return match;
   }
 
-  return quants[0] ?? null;
+  // Repositories with custom mixed-precision names do not expose a standard
+  // quant rank. On a known GPU, prefer the largest build that leaves at least
+  // useful context headroom; otherwise retain the conservative file order.
+  if (dedicatedVramMb && dedicatedVramMb > 0) {
+    const comfortable = candidates
+      .filter((candidate) => assessQuantFit(candidate, dedicatedVramMb).tone === "good")
+      .sort((left, right) => quantCandidateBytes(right) - quantCandidateBytes(left));
+    if (comfortable.length) return comfortable[0];
+  }
+
+  return candidates[0] ?? null;
 }

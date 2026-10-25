@@ -9,11 +9,35 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub models: ModelsConfig,
     pub process: ProcessConfig,
+    pub knowledge: KnowledgeConfig,
     pub desktop_tools: DesktopToolsConfig,
     pub image_generation: ImageGenerationConfig,
     pub providers: ProvidersConfig,
     pub hub: HubConfig,
     pub ui: UiConfig,
+}
+
+/// Optional auxiliary retrieval runtimes. These stay CPU-first by default so
+/// the primary chat model can keep the RTX 3090 VRAM allocation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct KnowledgeConfig {
+    /// Enable semantic retrieval when a valid embedding GGUF is configured.
+    pub enabled: bool,
+    /// Dedicated embedding model launched with llama-server --embeddings.
+    pub embedding_model_path: String,
+    /// Optional cross-encoder launched separately with --reranking.
+    pub reranker_model_path: String,
+    /// GPU layers for both auxiliary runtimes. Zero keeps them in system RAM.
+    pub gpu_layers: i32,
+    /// CPU threads for auxiliary inference. Zero lets llama.cpp decide.
+    pub threads: u32,
+    pub context_size: u32,
+    pub batch_size: u32,
+    /// Lexical candidates retained before semantic scoring.
+    pub candidate_multiplier: usize,
+    /// Blend applied when a learned reranker is not configured.
+    pub semantic_weight: f32,
 }
 
 /// Permission policy for tools that may be executed by the built-in desktop
@@ -33,6 +57,12 @@ pub struct DesktopToolsConfig {
     pub max_file_bytes: u64,
     pub max_tool_calls: u32,
     pub timeout_seconds: u64,
+    /// Select a small prompt-relevant subset of enabled tools instead of
+    /// exposing every schema on every turn.
+    pub smart_routing: bool,
+    /// Maximum schemas exposed by smart routing (execution call limits remain
+    /// controlled separately by max_tool_calls).
+    pub max_routed_tools: usize,
     pub read_file: bool,
     pub list_directory: bool,
     pub search_files: bool,
@@ -158,6 +188,9 @@ pub struct ImageModelBundleConfig {
     pub quantization: String,
     pub transformer_path: String,
     pub text_encoder_path: String,
+    /// Optional multimodal projector used by Qwen-Image 2.1 image editing.
+    /// Text-to-image generation does not require it.
+    pub vision_encoder_path: String,
     pub vae_path: String,
 }
 
@@ -248,6 +281,15 @@ pub struct ProcessConfig {
     pub fit_mode: String,
     /// Optional KV cache RAM in MiB (--cache-ram).
     pub cache_ram_mb: Option<u32>,
+    /// Directory used by llama.cpp's slot save/restore endpoints.
+    pub slot_save_path: String,
+    /// Persist idle slot KV data through llama.cpp's cache-idle-slots support.
+    pub cache_idle_slots: bool,
+    /// GGUF LoRA adapters registered at launch. They can be selected through
+    /// llama.cpp's live /lora-adapters endpoint without reloading the base.
+    pub lora_paths: Vec<String>,
+    /// Register LoRAs without applying them to every request by default.
+    pub lora_init_without_apply: bool,
     /// Optional context copy checkpoints (-ctk/--ctxc? exposed here as ctxcp).
     pub ctxcp: Option<u32>,
     /// Enable llama.cpp Jinja template mode (--jinja).
@@ -329,11 +371,28 @@ impl Default for AppConfig {
             server: ServerConfig::default(),
             models: ModelsConfig::default(),
             process: ProcessConfig::default(),
+            knowledge: KnowledgeConfig::default(),
             desktop_tools: DesktopToolsConfig::default(),
             image_generation: ImageGenerationConfig::default(),
             providers: ProvidersConfig::default(),
             hub: HubConfig::default(),
             ui: UiConfig::default(),
+        }
+    }
+}
+
+impl Default for KnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            embedding_model_path: String::new(),
+            reranker_model_path: String::new(),
+            gpu_layers: 0,
+            threads: 0,
+            context_size: 2_048,
+            batch_size: 512,
+            candidate_multiplier: 4,
+            semantic_weight: 0.75,
         }
     }
 }
@@ -348,6 +407,8 @@ impl Default for DesktopToolsConfig {
             max_file_bytes: 1_048_576,
             max_tool_calls: 8,
             timeout_seconds: 30,
+            smart_routing: true,
+            max_routed_tools: 6,
             read_file: true,
             list_directory: true,
             search_files: true,
@@ -404,7 +465,7 @@ impl Default for ImageGenerationConfig {
             automatic_model_swap_enabled: false,
             runner_path: String::new(),
             output_dir: String::new(),
-            default_bundle: "qwen-image-2512-q6".to_string(),
+            default_bundle: "qwen-image-2.1-q4-k-m".to_string(),
             default_profile: "quality".to_string(),
             warn_temperature_c: 85.0,
             cooldown_temperature_c: 70.0,
@@ -428,6 +489,7 @@ impl Default for ImageModelBundleConfig {
             quantization: String::new(),
             transformer_path: String::new(),
             text_encoder_path: String::new(),
+            vision_encoder_path: String::new(),
             vae_path: String::new(),
         }
     }
@@ -440,9 +502,9 @@ impl ImageGenerationProfileConfig {
             name: "Preview".to_string(),
             width: 512,
             height: 512,
-            steps: 4,
-            cfg_scale: 2.5,
-            flow_shift: 3.0,
+            steps: 8,
+            cfg_scale: 6.0,
+            flow_shift: 0.0,
             sampling_method: "euler".to_string(),
             max_vram_gib: -1.0,
             auto_fit: true,
@@ -457,9 +519,9 @@ impl ImageGenerationProfileConfig {
             name: "Quality".to_string(),
             width: 1024,
             height: 1024,
-            steps: 50,
-            cfg_scale: 2.5,
-            flow_shift: 3.0,
+            steps: 20,
+            cfg_scale: 6.0,
+            flow_shift: 0.0,
             sampling_method: "euler".to_string(),
             max_vram_gib: -1.0,
             auto_fit: true,
@@ -472,11 +534,11 @@ impl ImageGenerationProfileConfig {
         Self {
             id: "max_quality".to_string(),
             name: "Max Quality".to_string(),
-            width: 1328,
-            height: 1328,
-            steps: 50,
-            cfg_scale: 2.5,
-            flow_shift: 3.0,
+            width: 2048,
+            height: 2048,
+            steps: 40,
+            cfg_scale: 6.0,
+            flow_shift: 0.0,
             sampling_method: "euler".to_string(),
             max_vram_gib: -1.0,
             auto_fit: true,
@@ -571,6 +633,10 @@ impl Default for ProcessConfig {
             rope_freq_scale: 0.0,
             fit_mode: String::new(),
             cache_ram_mb: None,
+            slot_save_path: String::new(),
+            cache_idle_slots: false,
+            lora_paths: Vec::new(),
+            lora_init_without_apply: true,
             ctxcp: None,
             use_jinja: false,
             reasoning_mode: String::new(),
@@ -669,6 +735,94 @@ fn directory_is_writable(path: &PathBuf) -> bool {
 }
 
 impl AppConfig {
+    fn image_setup_files_exist(&self) -> bool {
+        let Some(bundle) = self
+            .image_generation
+            .bundles
+            .iter()
+            .find(|bundle| bundle.id == self.image_generation.default_bundle)
+        else {
+            return false;
+        };
+        PathBuf::from(&self.image_generation.runner_path).is_file()
+            && PathBuf::from(&bundle.transformer_path).is_file()
+            && PathBuf::from(&bundle.text_encoder_path).is_file()
+            && PathBuf::from(&bundle.vae_path).is_file()
+    }
+
+    /// Adopt a complete local Qwen-Image 2.1 lab bundle when the configured
+    /// image stack is missing. A valid custom/legacy setup is never replaced.
+    fn migrate_local_qwen_image_2_1(&mut self) -> bool {
+        if self.image_setup_files_exist() {
+            return false;
+        }
+        let mut search_roots = Vec::new();
+        if let Ok(current_dir) = std::env::current_dir() {
+            search_roots.push(current_dir);
+        }
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(parent) = executable.parent() {
+                search_roots.push(parent.to_path_buf());
+            }
+        }
+        let Some(lab_root) = search_roots
+            .iter()
+            .flat_map(|root| root.ancestors())
+            .map(|ancestor| ancestor.join("image-gen-lab"))
+            .find(|candidate| candidate.is_dir())
+        else {
+            return false;
+        };
+        let models_root = lab_root
+            .join("artifacts")
+            .join("models")
+            .join("qwen-image-2.1");
+        let transformer = models_root.join("qwen-image-2.1-Q4_K_M.gguf");
+        let text_encoder = models_root.join("Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf");
+        let vision_encoder = models_root.join("mmproj-F16.gguf");
+        let vae = models_root
+            .join("vae")
+            .join("qwen_image_2.1_vae_bf16.safetensors");
+        if ![&transformer, &text_encoder, &vision_encoder, &vae]
+            .into_iter()
+            .all(|path| path.is_file())
+        {
+            return false;
+        }
+        let runtime_root = lab_root.join("artifacts").join("runtime");
+        let Some(runner) = crate::image_generation::select_image_runner(
+            &runtime_root,
+            &self.image_generation.runner_path,
+        ) else {
+            return false;
+        };
+
+        let bundle = ImageModelBundleConfig {
+            id: "qwen-image-2.1-q4-k-m".to_string(),
+            name: "Qwen-Image 2.1".to_string(),
+            architecture: "qwen_image_2_1".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            transformer_path: transformer.to_string_lossy().to_string(),
+            text_encoder_path: text_encoder.to_string_lossy().to_string(),
+            vision_encoder_path: vision_encoder.to_string_lossy().to_string(),
+            vae_path: vae.to_string_lossy().to_string(),
+        };
+        self.image_generation.enabled = true;
+        self.image_generation.runner_path = runner.to_string_lossy().to_string();
+        self.image_generation.output_dir = lab_root
+            .join("ib-generated-images")
+            .to_string_lossy()
+            .to_string();
+        self.image_generation.default_bundle = bundle.id.clone();
+        self.image_generation.default_profile = "quality".to_string();
+        self.image_generation.profiles = ImageGenerationConfig::default().profiles;
+        self.image_generation
+            .bundles
+            .retain(|candidate| candidate.id != bundle.id);
+        self.image_generation.bundles.push(bundle);
+        true
+    }
+
     /// Load config from the stable app support location first.
     ///
     /// Working-directory config files are still accepted as legacy fallbacks, but
@@ -697,6 +851,16 @@ impl AppConfig {
                                     tracing::info!(
                                         "Auto-detected model directories: {:?}",
                                         config.models.scan_dirs
+                                    );
+                                }
+                            }
+                            if config.migrate_local_qwen_image_2_1() {
+                                tracing::info!(
+                                    "Migrated missing image setup to local Qwen-Image 2.1 bundle"
+                                );
+                                if let Err(error) = config.save() {
+                                    tracing::warn!(
+                                        "Failed to persist Qwen-Image 2.1 migration: {error}"
                                     );
                                 }
                             }

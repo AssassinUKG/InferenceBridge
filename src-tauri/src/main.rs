@@ -184,6 +184,17 @@ enum Commands {
         #[arg(long, short = 'c')]
         ctx_size: Option<u32>,
     },
+
+    /// Download/check the small Hugging Face metadata sidecars for local models.
+    SyncHfSidecars {
+        /// Limit the sync to one or more exact local GGUF filenames.
+        #[arg(long = "model", short = 'm')]
+        models: Vec<String>,
+
+        /// Check revisions without activating downloaded metadata.
+        #[arg(long)]
+        check_only: bool,
+    },
 }
 
 fn main() {
@@ -280,6 +291,9 @@ fn main() {
         }
         Some(Commands::CertifyImageSwap { model, ctx_size }) => {
             inference_bridge_lib::run_image_swap_certification_cli(model, ctx_size);
+        }
+        Some(Commands::SyncHfSidecars { models, check_only }) => {
+            inference_bridge_lib::run_hf_sidecar_sync_cli(models, check_only);
         }
         None => {
             // Legacy --headless flag support

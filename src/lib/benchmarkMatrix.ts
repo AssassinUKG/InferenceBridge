@@ -1,5 +1,11 @@
 export type BenchmarkSamplingId = "deterministic" | "instruct" | "coding";
-export type BenchmarkRuntimeId = "auto" | "mtp-1" | "mtp-2" | "mtp-3" | "mtp-4";
+export type BenchmarkRuntimeId = "auto" | "off" | "mtp-1" | "mtp-2" | "mtp-3" | "mtp-4";
+
+export interface BenchmarkModelRuntimeInfo {
+  filename: string;
+  supports_mtp: boolean;
+  max_context_window?: number | null;
+}
 
 export interface BenchmarkSamplingCandidate {
   id: BenchmarkSamplingId;
@@ -66,10 +72,18 @@ export const BENCHMARK_RUNTIME_CANDIDATES: BenchmarkRuntimeCandidate[] = [
   {
     id: "auto",
     label: "Runtime auto",
-    description: "Reset speculation and use InferenceBridge's detected per-model defaults.",
+    description: "Use IB's detected defaults; verified self-MTP models may start at MTP x2.",
     mtpOnly: false,
     specType: null,
     specDraftNMax: null,
+  },
+  {
+    id: "off",
+    label: "MTP off",
+    description: "Non-speculative baseline, including for models with embedded MTP heads.",
+    mtpOnly: false,
+    specType: "off",
+    specDraftNMax: 0,
   },
   {
     id: "mtp-1",
@@ -110,28 +124,30 @@ export function selectedSamplingCandidates(ids: BenchmarkSamplingId[]) {
   return BENCHMARK_SAMPLING_CANDIDATES.filter((candidate) => selected.has(candidate.id));
 }
 
-export function selectedRuntimeCandidates(ids: BenchmarkRuntimeId[], modelName: string) {
+export function selectedRuntimeCandidates(ids: BenchmarkRuntimeId[], model: BenchmarkModelRuntimeInfo) {
   const selected = new Set(ids);
-  const supportsMtp = /(?:^|[-_.\s])mtp(?:[-_.\s]|$)/i.test(modelName);
   return BENCHMARK_RUNTIME_CANDIDATES.filter(
-    (candidate) => selected.has(candidate.id) && (!candidate.mtpOnly || supportsMtp),
+    (candidate) => selected.has(candidate.id) && (!candidate.mtpOnly || model.supports_mtp),
   );
 }
 
 export function benchmarkCombinationCount(
-  modelNames: string[],
-  contextCount: number,
+  models: BenchmarkModelRuntimeInfo[],
+  contextSizes: number[],
   testCount: number,
   samplingIds: BenchmarkSamplingId[],
   runtimeIds: BenchmarkRuntimeId[],
 ) {
   const samplingCount = selectedSamplingCandidates(samplingIds).length;
-  return modelNames.reduce(
-    (total, modelName) => total
-      + selectedRuntimeCandidates(runtimeIds, modelName).length
-        * contextCount
+  return models.reduce(
+    (total, model) => {
+      const maxContext = model.max_context_window ?? Math.max(...contextSizes);
+      const effectiveContexts = new Set(contextSizes.map((requested) => Math.max(512, Math.min(requested, maxContext))));
+      return total + selectedRuntimeCandidates(runtimeIds, model).length
+        * effectiveContexts.size
         * testCount
-        * samplingCount,
+        * samplingCount;
+    },
     0,
   );
 }

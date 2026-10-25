@@ -6,30 +6,43 @@ import {
   selectedRuntimeCandidates,
 } from "../src/lib/benchmarkMatrix.ts";
 
-test("MTP runtime candidates are offered only to MTP models", () => {
+test("MTP runtime candidates use detected model metadata, not the filename", () => {
   assert.deepEqual(
-    selectedRuntimeCandidates(["auto", "mtp-1", "mtp-2", "mtp-3"], "Qwen3.6-27B-MTP-Q4_K_XL.gguf").map((item) => item.id),
-    ["auto", "mtp-1", "mtp-2", "mtp-3"],
+    selectedRuntimeCandidates(["auto", "off", "mtp-1", "mtp-2", "mtp-3"], { filename: "Qwen3.8-27B-UD-Q4_K_M.gguf", supports_mtp: true }).map((item) => item.id),
+    ["auto", "off", "mtp-1", "mtp-2", "mtp-3"],
   );
   assert.deepEqual(
-    selectedRuntimeCandidates(["auto", "mtp-1", "mtp-2", "mtp-3"], "Qwen3.6-27B-Q4_K_XL.gguf").map((item) => item.id),
+    selectedRuntimeCandidates(["auto", "off", "mtp-1", "mtp-2", "mtp-3"], { filename: "Gemma-12B-Q4_K_M.gguf", supports_mtp: false }).map((item) => item.id),
+    ["auto", "off"],
+  );
+  assert.deepEqual(
+    selectedRuntimeCandidates(["auto", "mtp-3"], { filename: "Qwen3.8-27B-MTP-Q4_K_M.gguf", supports_mtp: false }).map((item) => item.id),
     ["auto"],
-  );
-  assert.deepEqual(
-    selectedRuntimeCandidates(["auto", "mtp-3"], "Qwen3.6 27B MTP Q4_K_XL.gguf").map((item) => item.id),
-    ["auto", "mtp-3"],
   );
 });
 
 test("combination count reflects model-specific runtime candidates", () => {
   assert.equal(
     benchmarkCombinationCount(
-      ["Qwen3.6-27B-MTP-Q4_K_XL.gguf", "Gemma-12B-Q4_K_M.gguf"],
-      2,
+      [{ filename: "Qwen3.8-27B-UD-Q4_K_M.gguf", supports_mtp: true }, { filename: "Gemma-12B-Q4_K_M.gguf", supports_mtp: false }],
+      [8192, 32768],
       3,
       ["deterministic", "coding"],
       ["auto", "mtp-1", "mtp-2", "mtp-3"],
     ),
     60,
+  );
+});
+
+test("combination count deduplicates contexts capped by model maximum", () => {
+  assert.equal(
+    benchmarkCombinationCount(
+      [{ filename: "small.gguf", supports_mtp: false, max_context_window: 8192 }],
+      [8192, 32768, 65536],
+      2,
+      ["deterministic"],
+      ["auto", "off"],
+    ),
+    4,
   );
 });

@@ -75,6 +75,11 @@ impl SessionDb {
                 result      TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS tool_audit_view_state (
+                singleton         INTEGER PRIMARY KEY CHECK(singleton = 1),
+                hidden_through_id INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS context_snapshots (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id  TEXT NOT NULL REFERENCES sessions(id),
@@ -561,13 +566,14 @@ impl SessionDb {
              FROM tool_calls tc
              JOIN messages m ON m.id = tc.message_id
              JOIN sessions s ON s.id = m.session_id
-             WHERE ?1 IS NULL
-                OR instr(lower(COALESCE(s.name, '')), lower(?1)) > 0
-                OR instr(lower(COALESCE(tc.name, '')), lower(?1)) > 0
-                OR instr(lower(COALESCE(tc.call_id, '')), lower(?1)) > 0
-                OR instr(lower(COALESCE(tc.request_id, '')), lower(?1)) > 0
-                OR instr(lower(COALESCE(tc.arguments, '')), lower(?1)) > 0
-                OR instr(lower(COALESCE(tc.result, '')), lower(?1)) > 0
+             WHERE tc.id > COALESCE((SELECT hidden_through_id FROM tool_audit_view_state WHERE singleton = 1), 0)
+               AND (?1 IS NULL
+                 OR instr(lower(COALESCE(s.name, '')), lower(?1)) > 0
+                 OR instr(lower(COALESCE(tc.name, '')), lower(?1)) > 0
+                 OR instr(lower(COALESCE(tc.call_id, '')), lower(?1)) > 0
+                 OR instr(lower(COALESCE(tc.request_id, '')), lower(?1)) > 0
+                 OR instr(lower(COALESCE(tc.arguments, '')), lower(?1)) > 0
+                 OR instr(lower(COALESCE(tc.result, '')), lower(?1)) > 0)
              ORDER BY tc.id DESC
              LIMIT ?2",
         )?;
@@ -586,6 +592,25 @@ impl SessionDb {
             })
         })?;
         Ok(rows.filter_map(|row| row.ok()).collect())
+    }
+
+    /// Hide existing tool calls from the audit view without removing chat tool cards.
+    pub fn clear_tool_audit_view(&self) -> Result<u64> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let hidden_count: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM tool_calls
+             WHERE id > COALESCE((SELECT hidden_through_id FROM tool_audit_view_state WHERE singleton = 1), 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO tool_audit_view_state (singleton, hidden_through_id)
+             VALUES (1, (SELECT COALESCE(MAX(id), 0) FROM tool_calls))
+             ON CONFLICT(singleton) DO UPDATE SET hidden_through_id = excluded.hidden_through_id",
+            [],
+        )?;
+        transaction.commit()?;
+        Ok(hidden_count as u64)
     }
 
     pub fn list_saved_prompts(&self) -> Result<Vec<SavedPromptInfo>> {
@@ -1133,5 +1158,46 @@ mod tests {
             .remove(0);
         assert_eq!(row.name, "inspect_json");
         assert_eq!(row.request_id.as_deref(), Some("request-audit"));
+    }
+
+    #[test]
+    fn clearing_tool_audit_hides_old_rows_but_preserves_chat_tool_calls() {
+        let db = in_memory_db();
+        let session = db.create_session("Tool chat", None).unwrap();
+        let message = db
+            .add_message(&session, "assistant", "using tools", 1, None)
+            .unwrap();
+        db.add_tool_call_for_request(
+            message,
+            "call-before",
+            "read_file",
+            "{\"path\":\"before.txt\"}",
+            Some("{\"status\":\"completed\"}"),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(db.clear_tool_audit_view().unwrap(), 1);
+        assert!(db.list_tool_audit(None, 20).unwrap().is_empty());
+        assert!(db
+            .list_tool_audit(Some("before.txt"), 20)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.get_messages(&session).unwrap()[0].tool_calls.len(), 1);
+        assert_eq!(db.clear_tool_audit_view().unwrap(), 0);
+
+        db.add_tool_call_for_request(
+            message,
+            "call-after",
+            "read_file",
+            "{\"path\":\"after.txt\"}",
+            Some("{\"status\":\"completed\"}"),
+            None,
+        )
+        .unwrap();
+        let audit = db.list_tool_audit(None, 20).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].call_id.as_deref(), Some("call-after"));
+        assert_eq!(db.get_messages(&session).unwrap()[0].tool_calls.len(), 2);
     }
 }

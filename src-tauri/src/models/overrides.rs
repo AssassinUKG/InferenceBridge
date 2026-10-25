@@ -15,7 +15,15 @@ pub struct ModelProfileOverride {
     /// User-named launch presets shown by the model inspector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_launch_configs: Option<Vec<serde_json::Value>>,
+    /// Capability hint learned from repository metadata. A positive hint may
+    /// promote a model, but a negative hint must not override stronger local
+    /// evidence such as the GGUF architecture, filename family, or mmproj.
     pub supports_vision: Option<bool>,
+    /// Explicit user choice from the model inspector. Kept separate from the
+    /// repository hint so incomplete conversion metadata cannot silently
+    /// demote a multimodal model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision_override: Option<bool>,
     pub hf_repo_id: Option<String>,
     pub hf_file: Option<String>,
     pub hf_source_revision: Option<String>,
@@ -46,6 +54,9 @@ pub struct ModelProfileOverride {
 pub struct ModelOverrideStore {
     #[serde(default)]
     pub models: HashMap<String, ModelProfileOverride>,
+    /// Exact settings from the most recent successful managed model load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_launch: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,8 +73,8 @@ pub struct HfModelMetadata {
 
 impl ModelProfileOverride {
     pub fn apply(&self, profile: &mut ModelProfile) {
-        if let Some(value) = self.supports_vision {
-            profile.supports_vision = value;
+        if self.supports_vision == Some(true) {
+            profile.supports_vision = true;
         }
         if let Some(value) = self.tool_call_format {
             profile.tool_call_format = value;
@@ -115,6 +126,9 @@ impl ModelProfileOverride {
         }
         if let Some(value) = self.disable_thinking_for_tools {
             profile.disable_thinking_for_tools = value;
+        }
+        if let Some(value) = self.supports_vision_override {
+            profile.supports_vision = value;
         }
     }
 }
@@ -223,6 +237,19 @@ pub fn load_overrides() -> ModelOverrideStore {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     load_overrides_unlocked()
+}
+
+pub fn last_used_launch() -> Option<serde_json::Value> {
+    load_overrides().last_used_launch
+}
+
+pub fn set_last_used_launch(config: serde_json::Value) -> Result<(), String> {
+    let _guard = overrides_store_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_overrides_unlocked();
+    store.last_used_launch = Some(config);
+    save_overrides(&store)
 }
 
 pub fn detect_effective_profile(model_name: &str) -> ModelProfile {
@@ -352,7 +379,7 @@ pub fn set_model_supports_vision_override(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_overrides_unlocked();
     let entry = store.models.entry(normalized_name).or_default();
-    entry.supports_vision = Some(supports_vision);
+    entry.supports_vision_override = Some(supports_vision);
     save_overrides(&store)
 }
 
@@ -394,4 +421,49 @@ pub fn set_model_hf_metadata_override(
         entry.supports_vision = Some(supports_vision);
     }
     save_overrides(&store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_repository_hint_does_not_demote_detected_qwen_vision() {
+        let mut profile = ModelProfile::detect("Qwen3.5-4B-Q4_K_M.gguf");
+        assert!(profile.supports_vision);
+
+        ModelProfileOverride {
+            supports_vision: Some(false),
+            ..Default::default()
+        }
+        .apply(&mut profile);
+
+        assert!(profile.supports_vision);
+    }
+
+    #[test]
+    fn positive_repository_hint_promotes_an_ambiguous_model() {
+        let mut profile = ModelProfile::detect("renamed-local-model.gguf");
+        assert!(!profile.supports_vision);
+
+        ModelProfileOverride {
+            supports_vision: Some(true),
+            ..Default::default()
+        }
+        .apply(&mut profile);
+
+        assert!(profile.supports_vision);
+    }
+
+    #[test]
+    fn explicit_user_override_can_disable_detected_vision() {
+        let mut profile = ModelProfile::detect("Qwen3.8-27B-Q4_K_M.gguf");
+        ModelProfileOverride {
+            supports_vision_override: Some(false),
+            ..Default::default()
+        }
+        .apply(&mut profile);
+
+        assert!(!profile.supports_vision);
+    }
 }

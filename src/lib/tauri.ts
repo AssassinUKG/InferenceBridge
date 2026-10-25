@@ -21,6 +21,9 @@ import type {
   ImageQueueSnapshot,
   ImageSwapCertificationReport,
   LlamaServerInfo,
+  KnowledgeBenchmarkReport,
+  KnowledgeRuntimeStatus,
+  LastUsedModelInfo,
   LogEntry,
   MessageInfo,
   ModelInfo,
@@ -96,6 +99,9 @@ export const setModelVisionOverride = (modelName: string, supportsVision: boolea
 
 export const getModelLaunchPreferences = (modelName: string) =>
   invoke<ModelLaunchPreferences>("get_model_launch_preferences", { modelName });
+
+export const getLastUsedModel = () => invoke<LastUsedModelInfo | null>("get_last_used_model");
+export const loadLastUsedModel = () => invoke<string>("load_last_used_model");
 
 export const setModelRememberedLaunchConfig = (modelName: string, config: unknown | null) =>
   invoke<void>("set_model_remembered_launch_config", { modelName, config });
@@ -286,6 +292,24 @@ export const updateSettings = (settings: AppSettings) =>
 export const setApiServerRunning = (running: boolean) =>
   invoke<string>("set_api_server_running", { running });
 
+export const getKnowledgeRuntimeStatus = () =>
+  invoke<KnowledgeRuntimeStatus>("get_knowledge_runtime_status");
+
+export const benchmarkKnowledgeRuntime = () =>
+  invoke<KnowledgeBenchmarkReport>("benchmark_knowledge_runtime");
+
+export const stopKnowledgeRuntime = () =>
+  invoke<void>("stop_knowledge_runtime");
+
+export const listChatKnowledgeDocuments = () =>
+  invoke<import("./types").KnowledgeDocumentInfo[]>("list_chat_knowledge_documents");
+
+export const addChatKnowledgeDocument = (name: string, content: string, source?: string) =>
+  invoke<import("./types").KnowledgeDocumentInfo>("add_chat_knowledge_document", { name, content, source });
+
+export const deleteChatKnowledgeDocument = (id: string) =>
+  invoke<void>("delete_chat_knowledge_document", { id });
+
 // Chat
 
 export interface SamplingParams {
@@ -297,6 +321,8 @@ export interface SamplingParams {
   repeat_penalty?: number;
   max_tokens?: number;
   seed?: number;
+  use_knowledge?: boolean;
+  context_notes?: string;
 }
 
 export const sendMessage = (
@@ -319,9 +345,12 @@ export const sendMessage = (
     seed: sampling?.seed,
     imageBase64,
     showThinking,
+    useKnowledge: sampling?.use_knowledge,
+    contextNotes: sampling?.context_notes,
   });
 
-export const stopGeneration = () => invoke<void>("stop_generation");
+export const stopGeneration = (sessionId?: string | null) =>
+  invoke<void>("stop_generation", { sessionId: sessionId ?? null });
 
 export const getDesktopToolSettings = () =>
   invoke<DesktopToolSettings>("get_desktop_tool_settings");
@@ -345,6 +374,9 @@ export const listDesktopToolAudit = (query?: string, limit = 200) =>
     query: query?.trim() || null,
     limit,
   });
+
+export const clearDesktopToolAudit = () =>
+  invoke<number>("clear_desktop_tool_audit");
 
 export const respondDesktopToolApproval = (
   requestId: string,
@@ -455,6 +487,14 @@ export interface HubQuant {
   file_oid?: string | null;
 }
 
+export interface HubCompanion {
+  size_bytes?: number | null;
+  url: string;
+  filename: string;
+  source_revision?: string | null;
+  file_oid?: string | null;
+}
+
 export interface HubModel {
   id: string;
   name: string;
@@ -477,6 +517,7 @@ export interface HubModel {
   gguf_total: number | null;
   gguf_architecture: string | null;
   gguf_context_length: number | null;
+  vision_projector: HubCompanion | null;
   quants: HubQuant[];
 }
 
@@ -550,6 +591,7 @@ export const downloadHubModel = (
   repoId?: string,
   sourceRevision?: string,
   fileOid?: string,
+  visionProjector?: HubCompanion | null,
 ) => invoke<string>("download_hub_model", {
   url,
   filename,
@@ -557,6 +599,7 @@ export const downloadHubModel = (
   repoId,
   sourceRevision,
   fileOid,
+  visionProjector: visionProjector ?? null,
 });
 
 export const listDownloads = () =>

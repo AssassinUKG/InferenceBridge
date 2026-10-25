@@ -23,6 +23,18 @@ export interface ModelInfo {
   think_tag_style: string;
   hf_repo: string | null;
   hf_file: string | null;
+  hf_source_repo: string | null;
+  hf_active_revision: string | null;
+  hf_model_type: string | null;
+  hf_architectures: string[];
+  hf_base_model: string | null;
+  hf_context_window: number | null;
+  hf_transformers_version: string | null;
+  hf_generation_temperature: number | null;
+  hf_generation_top_p: number | null;
+  hf_generation_top_k: number | null;
+  hf_generation_repetition_penalty: number | null;
+  hf_generation_do_sample: boolean | null;
   template_mode: string | null;
   template_source: string | null;
   vision_runtime_ready: boolean;
@@ -66,6 +78,10 @@ export interface LaunchPreview {
   parallel_slots: number;
   fit_mode: string | null;
   cache_ram_mb: number | null;
+  slot_save_path: string;
+  cache_idle_slots: boolean;
+  lora_paths: string[];
+  lora_init_without_apply: boolean;
   ctxcp: number | null;
   use_mmap?: boolean;
   use_mlock?: boolean;
@@ -136,6 +152,7 @@ export interface LiveStreamSnapshot {
   raw_output: string;
   visible_output: string;
   reasoning_output: string;
+  request_data?: string | null;
   events: LiveStreamEvent[];
 }
 
@@ -170,6 +187,13 @@ export interface ProcessStatusInfo {
   last_generation_metrics: RuntimePerformanceMetrics | null;
   live_stream: LiveStreamSnapshot | null;
   live_streams: LiveStreamSnapshot[];
+}
+
+export interface LastUsedModelInfo {
+  model_name: string;
+  model_path: string;
+  context_size: number | null;
+  spec_type: string | null;
 }
 
 export interface RuntimeModelRef {
@@ -293,6 +317,7 @@ export interface DetectedImageLabSetup {
   runner_path: string;
   transformer_path: string;
   text_encoder_path: string;
+  vision_encoder_path: string;
   vae_path: string;
   output_dir: string;
 }
@@ -443,6 +468,14 @@ export interface MessageInfo {
   tool_calls?: ToolCallInfo[];
 }
 
+export interface KnowledgeDocumentInfo {
+  id: string;
+  name: string;
+  source: string | null;
+  bytes: number;
+  created_at: string;
+}
+
 export interface ToolCallInfo {
   id: number;
   call_id: string | null;
@@ -477,6 +510,8 @@ export interface DesktopToolSettings {
   max_file_bytes: number;
   max_tool_calls: number;
   timeout_seconds: number;
+  smart_routing: boolean;
+  max_routed_tools: number;
   read_file: boolean;
   list_directory: boolean;
   search_files: boolean;
@@ -560,6 +595,10 @@ export interface AppSettings {
   rope_freq_scale: number;
   fit_mode: string;
   cache_ram_mb: number | null;
+  slot_save_path: string;
+  cache_idle_slots: boolean;
+  lora_paths: string[];
+  lora_init_without_apply: boolean;
   ctxcp: number | null;
   use_jinja: boolean;
   reasoning_mode: string;
@@ -589,10 +628,20 @@ export interface AppSettings {
   image_default_profile: string;
   image_transformer_path: string;
   image_text_encoder_path: string;
+  image_vision_encoder_path: string;
   image_vae_path: string;
   image_warn_temperature_c: number;
   image_cooldown_temperature_c: number;
   image_max_queued_jobs: number;
+  knowledge_enabled: boolean;
+  knowledge_embedding_model_path: string;
+  knowledge_reranker_model_path: string;
+  knowledge_gpu_layers: number;
+  knowledge_threads: number;
+  knowledge_context_size: number;
+  knowledge_batch_size: number;
+  knowledge_candidate_multiplier: number;
+  knowledge_semantic_weight: number;
   api_key: string | null;
   active_provider: string;
   lm_studio_enabled: boolean;
@@ -605,6 +654,43 @@ export interface AppSettings {
   openai_base_url: string;
   openai_api_key: string | null;
   hf_api_key: string | null;
+}
+
+export interface KnowledgeRuntimeStatus {
+  enabled: boolean;
+  mode: "lexical_fallback" | "embedding_hybrid" | "embedding_reranker";
+  embedding_model_path: string;
+  embedding_running: boolean;
+  embedding_port: number | null;
+  reranker_model_path: string;
+  reranker_running: boolean;
+  reranker_port: number | null;
+  gpu_layers: number;
+  context_size: number;
+  candidate_multiplier: number;
+  semantic_weight: number;
+}
+
+export interface KnowledgeBenchmarkReport {
+  passed: boolean;
+  model: string;
+  reranker_model: string;
+  backend: string;
+  gpu_layers: number;
+  samples: number;
+  dimensions: number;
+  elapsed_ms: number;
+  vectors_per_second: number;
+  finite_vectors: boolean;
+  embedding_relevance_passed: boolean;
+  embedding_relevant_score: number;
+  embedding_irrelevant_score: number;
+  reranker_tested: boolean;
+  reranker_passed: boolean;
+  reranker_elapsed_ms: number;
+  reranker_relevant_score: number | null;
+  reranker_irrelevant_score: number | null;
+  recommendation: string;
 }
 
 export interface ApiAccessInfo {

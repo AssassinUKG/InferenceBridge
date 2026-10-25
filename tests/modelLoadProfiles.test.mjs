@@ -8,6 +8,7 @@ import {
   describePromptRendering,
   isQwen38FlashNextModel,
   isQwen38Model,
+  isRvnQwen38UnrestrictedQ4,
   isTessQwenModel,
   matchRecommendedLoadPreset,
   modelPreference,
@@ -37,6 +38,12 @@ const tess = (extra = {}) => ({
   has_chat_template: true,
   hf_repo: "migtissera/Tess-4-27B-GGUF",
   ...extra,
+});
+
+test("3090 unrestricted profile is offered only for the validated RVN Q4 file", () => {
+  assert.equal(isRvnQwen38UnrestrictedQ4({ filename: "RVN-Q4_K_M-multilingual-mtp.gguf", hf_repo: "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF" }), true);
+  assert.equal(isRvnQwen38UnrestrictedQ4({ filename: "RVN-Q5_K_M-multilingual-mtp.gguf", hf_repo: null }), false);
+  assert.equal(isRvnQwen38UnrestrictedQ4({ filename: "RVN-Q4_K_M-multilingual-mtp.gguf", hf_repo: "another/repo" }), false);
 });
 
 test("Tess and qwen35 metadata activate the mode-aware profile", () => {
@@ -122,6 +129,9 @@ test("aligned Unsloth Qwen3.8 is the normal default and RVN stays the unrestrict
   assert.equal(modelPreference(unsloth).kind, "aligned-default");
   assert.equal(modelPreference(unsloth).label, "Default");
   assert.equal(modelPreference(alignedFallback).kind, "aligned-fallback");
+  assert.equal(modelPreference(alignedFallback).label, "Standard");
+  assert.doesNotMatch(modelPreference(alignedFallback).detail, /until .*installed/i);
+  assert.match(modelPreference(unsloth).detail, /Unsloth UD-Q4_K_M/);
   assert.equal(modelPreference(unrestricted).kind, "unrestricted");
   assert.ok(modelPreference(unsloth).scoreBoost > modelPreference(alignedFallback).scoreBoost);
   assert.ok(modelPreference(alignedFallback).scoreBoost > modelPreference(unrestricted).scoreBoost);

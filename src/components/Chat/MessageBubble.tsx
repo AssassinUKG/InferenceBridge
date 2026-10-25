@@ -24,6 +24,7 @@ import {
   imageDataUrlByteSize,
   imageModelLabel,
   parseGeneratedImageMetadata,
+  type GeneratedImageMetadata,
 } from "../../lib/generatedImagePresentation";
 import { CopyButton, MarkdownContent } from "./MarkdownContent";
 import { ReasoningPanel } from "./ReasoningPanel";
@@ -37,6 +38,7 @@ interface Props {
   onRetry?: () => void;
   onEditAndResend?: (content: string) => void;
   onDelete?: () => void;
+  onReuseImage?: (metadata: GeneratedImageMetadata, variation: boolean) => void;
 }
 
 function splitLegacyReasoning(content: string) {
@@ -99,6 +101,7 @@ export function MessageBubble({
   onRetry,
   onEditAndResend,
   onDelete,
+  onReuseImage,
 }: Props) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content ?? "");
@@ -187,6 +190,7 @@ export function MessageBubble({
             messageId={message.id}
             metadataJson={message.image_metadata}
             caption={textContent}
+            onReuse={onReuseImage}
           />
         )}
         {reasoning && <ReasoningPanel reasoning={reasoning} storageKey={String(message.id)} />}
@@ -242,11 +246,13 @@ function GeneratedImageAttachment({
   messageId,
   metadataJson,
   caption,
+  onReuse,
 }: {
   path: string;
   messageId: number;
   metadataJson?: string | null;
   caption: string;
+  onReuse?: (metadata: GeneratedImageMetadata, variation: boolean) => void;
 }) {
   const [source, setSource] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -363,6 +369,16 @@ function GeneratedImageAttachment({
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
           <div className="flex flex-wrap items-center gap-2">
+            {onReuse && metadata?.prompt?.trim() && (
+              <>
+                {metadata.seed != null && <button type="button" onClick={() => onReuse(metadata, false)} title="Open image controls with the same prompt, seed and settings" className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-1)] transition hover:bg-white/5 hover:text-white">
+                  <RotateCcw size={12} /> Reuse seed
+                </button>}
+                <button type="button" onClick={() => onReuse(metadata, true)} title="Open image controls with the same prompt and settings, but a new random seed" className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-1)] transition hover:bg-white/5 hover:text-white">
+                  <ImageIcon size={12} /> Generate variation
+                </button>
+              </>
+            )}
             <a
               href={source}
               download={`inferencebridge-image-${messageId}.png`}

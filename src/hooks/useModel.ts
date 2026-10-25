@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { ApiServerAction, ModelInfo, ProcessStatusInfo, LoadProgress } from "../lib/types";
+import type { ApiServerAction, LastUsedModelInfo, ModelInfo, ProcessStatusInfo, LoadProgress } from "../lib/types";
 import * as api from "../lib/tauri";
 import type { LoadModelOptions } from "../lib/tauri";
 
@@ -9,6 +9,7 @@ const STATUS_POLL_MS = 5000;
 interface ModelState {
   models: ModelInfo[];
   processStatus: ProcessStatusInfo | null;
+  lastUsedModel: LastUsedModelInfo | null;
   isLoading: boolean;
   loadProgress: LoadProgress | null;
   apiAction: ApiServerAction;
@@ -96,6 +97,7 @@ export function useModel() {
   const [state, setState] = useState<ModelState>({
     models: [],
     processStatus: null,
+    lastUsedModel: null,
     isLoading: false,
     loadProgress: null,
     apiAction: null,
@@ -104,15 +106,17 @@ export function useModel() {
 
   const refresh = useCallback(async () => {
     try {
-      const [models, status] = await Promise.all([
+      const [models, status, lastUsedModel] = await Promise.all([
         api.listModels(),
         api.getProcessStatus(),
+        api.getLastUsedModel(),
       ]);
       const transition = deriveLoadProgress(status);
       setState((s) => ({
         ...s,
         models,
         processStatus: status,
+        lastUsedModel,
         isLoading: deriveIsLoading(status),
         loadProgress: transition,
         error: transition?.error ?? null,
@@ -262,6 +266,19 @@ export function useModel() {
     }
   }, [refresh]);
 
+  const loadLastUsedModel = useCallback(async () => {
+    setState((s) => ({ ...s, isLoading: true, error: null }));
+    try {
+      const result = await api.loadLastUsedModel();
+      await refresh();
+      setState((s) => ({ ...s, isLoading: false, loadProgress: null }));
+      return result;
+    } catch (err) {
+      setState((s) => ({ ...s, isLoading: false, error: String(err) }));
+      return null;
+    }
+  }, [refresh]);
+
   const swapModel = useCallback(
     async (modelName?: string, options?: LoadModelOptions) => {
       setState((s) => ({
@@ -332,5 +349,5 @@ export function useModel() {
     [refresh]
   );
 
-  return { ...state, scanModels, loadModel, unloadModel, swapModel, setApiServerRunning, refresh };
+  return { ...state, scanModels, loadModel, loadLastUsedModel, unloadModel, swapModel, setApiServerRunning, refresh };
 }

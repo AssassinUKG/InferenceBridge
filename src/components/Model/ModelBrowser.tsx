@@ -32,6 +32,7 @@ import {
   adjustHubListWidthByKeyboard,
   assessQuantFit,
   chooseRecommendedQuant,
+  isAuxiliaryQuant,
   clampHubListWidth,
   defaultHubListWidth,
   isSmallQuant,
@@ -259,12 +260,12 @@ function uniqueHubModels(models: HubModel[]) {
 }
 
 function modelMinSize(model: HubModel) {
-  const sizes = model.quants.map(quantSizeBytes).filter((size) => size > 0);
+  const sizes = model.quants.filter((quant) => !isAuxiliaryQuant(quant)).map(quantSizeBytes).filter((size) => size > 0);
   return sizes.length > 0 ? Math.min(...sizes) : Number.POSITIVE_INFINITY;
 }
 
 function modelMaxSize(model: HubModel) {
-  const sizes = model.quants.map(quantSizeBytes).filter((size) => size > 0);
+  const sizes = model.quants.filter((quant) => !isAuxiliaryQuant(quant)).map(quantSizeBytes).filter((size) => size > 0);
   return sizes.length > 0 ? Math.max(...sizes) : 0;
 }
 
@@ -468,7 +469,7 @@ function HubPreview({
 }) {
   const [selectedQuantUrl, setSelectedQuantUrl] = useState<string | null>(null);
   const [panelTab, setPanelTab] = useState<"overview" | "files" | "readme">("overview");
-  const recommended = model ? chooseRecommendedQuant(model.quants) : null;
+  const recommended = model ? chooseRecommendedQuant(model.quants, gpuStats?.dedicated_mb) : null;
   const selectedQuant =
     model?.quants.find((quant) => quant.url === selectedQuantUrl) ??
     recommended ??
@@ -552,7 +553,7 @@ function HubPreview({
         ))}
       </div>
       {panelTab === "overview" && (
-        <div className="min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
+        <div className="ib-scroll-region min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
           <div className="rounded-lg px-3" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
             <DetailRow label="Repo" value={model.id} />
             <DetailRow label="Publisher" value={model.author || model.family} />
@@ -569,7 +570,7 @@ function HubPreview({
         </div>
       )}
       {panelTab === "files" && (
-        <div className="min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
+        <div className="ib-scroll-region min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
           <div className="overflow-hidden rounded-lg" style={{ border: "1px solid var(--border)", background: "var(--surface-1)" }}>
             {model.quants.map((quant) => {
               const installed = isInstalled(quant);
@@ -585,7 +586,7 @@ function HubPreview({
         </div>
       )}
       {panelTab === "readme" && (
-        <div className="min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
+        <div className="ib-scroll-region min-h-0 overflow-y-auto border-b px-5 py-4" style={{ borderColor: "var(--border)" }}>
           {detailsLoading && !model.readme ? (
             <div className="rounded-lg px-3 py-6 text-sm" style={{ background: "var(--surface-1)", border: "1px solid var(--border)", color: "var(--text-2)" }}>Loading README...</div>
           ) : readmePreview(model.readme) ? (
@@ -635,6 +636,11 @@ function HubPreview({
                 </div>
                 <div className="mt-2 grid gap-1 text-[10px]" style={{ color: "var(--text-2)" }}>
                   <div className="truncate" title={destinationDir ?? undefined}>Saves to <span className="font-mono" style={{ color: "var(--text-1)" }}>{destinationDir ?? "your first configured model folder"}</span></div>
+                  {model.vision_projector && (
+                    <div className="truncate" title={model.vision_projector.filename}>
+                      Includes matching vision projector <span className="font-mono" style={{ color: "var(--text-1)" }}>{basename(model.vision_projector.filename)}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -828,7 +834,7 @@ function HubModelDialog({
                 <span>{filteredModels.length} model{filteredModels.length === 1 ? "" : "s"}</span>
                 <span>Best match</span>
               </div>
-              <div role="listbox" aria-label="Hugging Face models" className="min-h-0 overflow-y-auto p-2">
+              <div role="listbox" aria-label="Hugging Face models" className="ib-scroll-region min-h-0 overflow-y-auto p-2">
                 {filteredModels.length === 0 ? (
                   <div className="flex h-full min-h-40 items-center justify-center px-5 text-center text-xs" style={{ color: "var(--text-2)" }}>No models match this filter.</div>
                 ) : filteredModels.map((model) => {
@@ -1191,6 +1197,7 @@ export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
       model.id,
       quant.source_revision ?? undefined,
       quant.file_oid ?? undefined,
+      model.vision_projector,
     ).catch((downloadError) => {
       const message = String(downloadError);
       if (message.toLowerCase().includes("cancelled") || message.toLowerCase().includes("paused")) return;
@@ -1284,7 +1291,7 @@ export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="relative border-b px-4 py-2.5" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
         <div className="mb-2 flex min-h-9 flex-wrap items-center justify-between gap-2 pr-[168px]">
           <div className="flex min-w-0 items-baseline gap-3">
@@ -1375,7 +1382,7 @@ export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
                 </div>
                 {completedDownloadCount > 0 && <button onClick={() => void api.clearCompletedDownloads().then(() => setDownloads((prev) => Object.fromEntries(Object.entries(prev).filter(([, entry]) => !isClearableDownload(entry)))))} className="rounded px-2 py-1 text-[11px] font-medium transition" style={{ background: "transparent", border: "1px solid var(--border)", color: "var(--text-1)", cursor: "pointer" }}>Clear Done</button>}
               </div>
-              <div className="max-h-[420px] overflow-y-auto">
+              <div className="ib-scroll-region max-h-[420px] overflow-y-auto">
                 {downloadEntries.length === 0 ? (
                   <div className="px-3 py-6 text-sm" style={{ color: "var(--text-2)" }}>Start a model download and it will show up here with progress and cancel controls.</div>
                 ) : downloadEntries.map((entry) => {
@@ -1439,7 +1446,7 @@ export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
 
       <div className="min-h-0 flex-1 overflow-hidden p-4">
         {section === "search" ? (
-          <div className="h-full min-h-0 overflow-y-auto pr-1">
+          <div className="ib-scroll-region h-full min-h-0 overflow-y-auto pr-1">
               {error && <div className="mb-4 rounded px-4 py-3 text-sm" style={{ background: "rgba(248,113,113,0.10)", border: "1px solid rgba(248,113,113,0.25)", color: "#f87171" }}>{error}</div>}
               <div className="mb-3 flex items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold" style={{ color: "var(--text-0)" }}>{resultTitle}</h3>
@@ -1471,7 +1478,7 @@ export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
                     const selected = selectedHubModel?.id === model.id;
                     const topTags = model.tags.slice(0, expandedId === "rows" ? 4 : 5);
                     const detailsLoading = detailLoadingIds.has(model.id);
-                    const recommendedQuant = chooseRecommendedQuant(model.quants);
+                    const recommendedQuant = chooseRecommendedQuant(model.quants, gpuStats?.dedicated_mb);
                     return (
                       <button
                         key={model.id}
@@ -1571,7 +1578,7 @@ export function ModelBrowser({ models, onRefresh, onOpenModels }: Props) {
               )}
           </div>
         ) : (
-          <div>
+          <div className="ib-scroll-region h-full min-h-0 overflow-y-auto pr-1">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs" style={{ color: "var(--text-2)" }}>These are your locally scanned .gguf files. Delete removes the file from disk.</p>
               <button

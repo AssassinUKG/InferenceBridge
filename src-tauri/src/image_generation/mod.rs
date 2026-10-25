@@ -11,6 +11,24 @@ use crate::config::{
 
 pub mod queue;
 
+/// Staging a newer lab binary must never silently promote it to the desktop
+/// runner. An explicitly configured path wins; otherwise use the runner that
+/// completed the existing Qwen-Image 2.1 certification matrix.
+pub(crate) fn select_image_runner(runtime_root: &Path, configured_path: &str) -> Option<PathBuf> {
+    let configured_path = configured_path.trim();
+    if !configured_path.is_empty() {
+        let configured = PathBuf::from(configured_path);
+        if configured.is_file() {
+            return Some(configured);
+        }
+    }
+
+    let certified = runtime_root
+        .join("stable-diffusion-cpp-cuda12-740c7ae")
+        .join("sd-cli.exe");
+    certified.is_file().then_some(certified)
+}
+
 const MAX_PROMPT_CHARS: usize = 8_000;
 const MAX_IMAGE_DIMENSION: u32 = 2_048;
 pub const IMAGE_GENERATION_TOOL_NAME: &str = "generate_image";
@@ -39,8 +57,8 @@ pub struct ImageGenerationRequest {
     /// Desktop chat tools set this flag instead of copying an attachment into
     /// model-generated tool arguments.
     pub use_attached_image: Option<bool>,
-    /// Denoising strength for Qwen image-to-image. Lower preserves more of the
-    /// attached composition; higher permits a larger redraw.
+    /// Legacy img2img denoising strength. Qwen-Image 2.1 performs direct
+    /// instruction-based reference editing and ignores this value.
     pub reference_strength: Option<f32>,
     /// Honest routing hint: image, illustration, infographic, diagram, or chart.
     pub visual_type: Option<String>,
@@ -389,23 +407,23 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
             1024,
             1024,
             "recommended",
-            "Measured Q6 default: best balance of quality, heat, and generation time.",
+            "Recommended Qwen-Image 2.1 Q4_K_M balance of quality, heat, and generation time.",
         ),
         (
             "official_square",
             "Maximum square",
             "1:1",
-            1328,
-            1328,
+            2048,
+            2048,
             "max",
-            "Official Qwen square size; slower and thermally demanding on RTX 3090.",
+            "Native Qwen-Image 2.1 square size; slower and thermally demanding on RTX 3090.",
         ),
         (
             "widescreen",
             "Widescreen",
             "16:9",
-            1664,
-            928,
+            2048,
+            1152,
             "official",
             "Official Qwen landscape preset.",
         ),
@@ -413,8 +431,8 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
             "portrait",
             "Tall portrait",
             "9:16",
-            928,
-            1664,
+            1152,
+            2048,
             "official",
             "Official Qwen portrait preset.",
         ),
@@ -422,8 +440,8 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
             "landscape_4_3",
             "Landscape",
             "4:3",
-            1472,
-            1104,
+            1536,
+            1152,
             "official",
             "Official Qwen landscape preset.",
         ),
@@ -431,8 +449,8 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
             "portrait_3_4",
             "Portrait",
             "3:4",
-            1104,
-            1472,
+            1152,
+            1536,
             "official",
             "Official Qwen portrait preset.",
         ),
@@ -440,8 +458,8 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
             "photo_3_2",
             "Photo landscape",
             "3:2",
-            1584,
-            1056,
+            1536,
+            1024,
             "official",
             "Official Qwen photographic landscape preset.",
         ),
@@ -449,8 +467,8 @@ pub fn image_size_presets() -> Vec<ImageSizePreset> {
             "photo_2_3",
             "Photo portrait",
             "2:3",
-            1056,
-            1584,
+            1024,
+            1536,
             "official",
             "Official Qwen photographic portrait preset.",
         ),
@@ -475,14 +493,14 @@ pub fn image_generation_tool_schema() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": IMAGE_GENERATION_TOOL_NAME,
-            "description": "Render a real image with InferenceBridge's local Qwen-Image-2512 Q6 engine. Use this whenever the user asks to create, draw, illustrate, or render an image. The measured quality defaults are a 1024x1024 canvas, 50 steps, CFG 2.5, and Euler sampling; omit optional fields unless the user requests a different shape, speed, seed, or exclusions.",
+            "description": "Render or edit a real image with InferenceBridge's local Qwen-Image 2.1 Dynamic 2.0 engine. Use this whenever the user asks to create, draw, illustrate, render, or edit an image. The recommended quality defaults are a 1024x1024 canvas, 20 steps, CFG 6, and Euler sampling; omit optional fields unless the user requests a different shape, speed, seed, or exclusions.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "A complete visual prompt for the requested image. Preserve important subjects, composition, text, style, lighting, and constraints from the user."
+                        "description": "A complete visual prompt for the requested image. Preserve the user's subject count and composition: do not turn a requested group or army into one person. Preserve text, style, lighting, and constraints. For a standing person in a portrait canvas, specify head-to-toe framing with the face and feet inside the image unless the user requested a close-up."
                     },
                     "canvas": {
                         "type": "string",
@@ -500,8 +518,8 @@ pub fn image_generation_tool_schema() -> serde_json::Value {
                     },
                     "steps": {
                         "type": "integer",
-                        "enum": [30, 40, 50, 60],
-                        "description": "Diffusion steps. Omit for the tested 50-step quality default."
+                        "enum": [8, 20, 30, 40, 50, 60],
+                        "description": "Diffusion steps. Omit for the recommended 20-step quality default."
                     },
                     "seed": {
                         "type": "integer",
@@ -521,7 +539,7 @@ pub fn image_generation_tool_schema() -> serde_json::Value {
                         "type": "number",
                         "minimum": 0.05,
                         "maximum": 1.0,
-                        "description": "Optional redraw strength for an attached reference. Use about 0.35 to preserve layout, 0.55 for a balanced reinterpretation, or 0.75 for a loose reference."
+                        "description": "Legacy img2img redraw strength. Qwen-Image 2.1 uses direct instruction-based reference editing and does not need this field."
                     },
                     "visual_type": {
                         "type": "string",
@@ -536,7 +554,59 @@ pub fn image_generation_tool_schema() -> serde_json::Value {
 }
 
 pub fn image_generation_tool_instruction() -> &'static str {
-    "InferenceBridge provides a real Qwen image renderer. For artistic images, illustrations, or visual infographics, call generate_image instead of claiming you cannot make images. A direct image request, or an affirmative reply such as yes, go ahead, or generate it after you offered an image, is already authorization: call the tool immediately and never ask for the same confirmation again. If the user attached an image and wants it reused or transformed, inspect it with vision, write a complete generation prompt, and set use_attached_image=true; use reference_strength around 0.35 to preserve layout, 0.55 for a balanced reinterpretation, or 0.75 for a loose reference. Use: <tool_call>{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"complete visual prompt\",\"canvas\":\"square\",\"use_attached_image\":true}}</tool_call>. Omit canvas and steps for the measured Qwen-Image Q6 quality defaults (1024x1024, 50 steps, CFG 2.5, Euler). For exact charts, flowcharts, architecture diagrams, timelines, and visuals with factual labels or numeric data, do not use diffusion: return a fenced mermaid diagram or complete self-contained HTML so InferenceBridge renders it deterministically. Output one image tool call and do not invent a result."
+    "InferenceBridge provides a real Qwen-Image 2.1 renderer. For artistic images, illustrations, or visual infographics, call generate_image instead of claiming you cannot make images. A direct image request, or an affirmative reply such as yes, go ahead, or generate it after you offered an image, is already authorization: call the tool immediately and never ask for the same confirmation again. If the user attached an image and wants it edited or reused, inspect it with vision, write the requested edit as a complete prompt, and set use_attached_image=true. Preserve the user's requested subject count; an army or group scene should not silently become a single-person portrait. When describing a standing person on a portrait canvas, keep the entire main subject, including face and feet, inside the frame unless the user requested a close-up. Use: <tool_call>{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"complete visual prompt\",\"canvas\":\"square\",\"use_attached_image\":true}}</tool_call>. Omit canvas and steps for the Qwen-Image 2.1 defaults (1024x1024, 20 steps, CFG 6, Euler). For a transparent result, explicitly prompt: This is an RGBA image with transparency ... The image has alpha channel and the background is transparent. For exact charts, flowcharts, architecture diagrams, timelines, and visuals with factual labels or numeric data, do not use diffusion: return a fenced mermaid diagram or complete self-contained HTML so InferenceBridge renders it deterministically. Output one image tool call and do not invent a result."
+}
+
+fn chat_image_prompt_with_framing(prompt: &str, canvas: &str, use_reference: bool) -> String {
+    if use_reference || !["portrait", "portrait_3_4", "photo_2_3"].contains(&canvas) {
+        return prompt.to_string();
+    }
+    let lower = prompt.to_ascii_lowercase();
+    let words = lower
+        .split(|character: char| !character.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .collect::<std::collections::HashSet<_>>();
+    let has_person = [
+        "person",
+        "people",
+        "human",
+        "figure",
+        "character",
+        "man",
+        "woman",
+        "boy",
+        "girl",
+        "soldier",
+        "soldiers",
+        "warrior",
+        "warriors",
+    ]
+    .iter()
+    .any(|word| words.contains(word));
+    let standing = ["stand", "stands", "standing"]
+        .iter()
+        .any(|word| words.contains(word))
+        || ["full-body", "full body", "full-length", "head-to-toe"]
+            .iter()
+            .any(|phrase| lower.contains(phrase));
+    let close_crop = [
+        "close-up",
+        "close up",
+        "headshot",
+        "waist-up",
+        "waist up",
+        "upper body",
+        "bust portrait",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    if has_person && standing && !close_crop {
+        format!(
+            "{prompt}\nComposition: Frame the entire main subject from head to toe, with the face, hands, legs, and footwear visible and breathing room above the head and below the feet. Do not crop the person at the head, waist, knees, or ankles."
+        )
+    } else {
+        prompt.to_string()
+    }
 }
 
 pub fn image_request_from_tool_call(
@@ -563,7 +633,7 @@ pub fn image_request_from_tool_call(
         .to_ascii_lowercase();
     let preset_id = match canvas.as_str() {
         "square" | "recommended_square" | "1:1" | "1024x1024" => "recommended_square",
-        "max_square" | "official_square" | "1328x1328" => "official_square",
+        "max_square" | "official_square" | "2048x2048" => "official_square",
         "widescreen" | "16:9" => "widescreen",
         "tall_portrait" | "portrait" | "9:16" => "portrait",
         "landscape_4_3" | "4:3" => "landscape_4_3",
@@ -588,12 +658,12 @@ pub fn image_request_from_tool_call(
                 .ok_or_else(|| "Image steps must be an integer".to_string())?;
             let value =
                 u32::try_from(value).map_err(|_| "Image steps are out of range".to_string())?;
-            if ![30, 40, 50, 60].contains(&value) {
-                return Err("Image steps must be 30, 40, 50, or 60".to_string());
+            if ![8, 20, 30, 40, 50, 60].contains(&value) {
+                return Err("Image steps must be 8, 20, 30, 40, 50, or 60".to_string());
             }
             value
         }
-        None => 50,
+        None => 20,
     };
     let seed = object
         .get("seed")
@@ -644,7 +714,7 @@ pub fn image_request_from_tool_call(
     }
 
     Ok(ImageGenerationRequest {
-        prompt: prompt.to_string(),
+        prompt: chat_image_prompt_with_framing(prompt, preset_id, use_attached_image == Some(true)),
         session_id: Some(session_id.to_string()),
         bundle_id: None,
         profile_id: Some("quality".to_string()),
@@ -652,7 +722,7 @@ pub fn image_request_from_tool_call(
         width: Some(preset.width),
         height: Some(preset.height),
         steps: Some(steps),
-        cfg_scale: Some(2.5),
+        cfg_scale: Some(6.0),
         sampling_method: Some("euler".to_string()),
         negative_prompt,
         reference_image: None,
@@ -711,6 +781,15 @@ pub fn resolve_job_with_reference(
     if !bundle_check.ready {
         return Err(bundle_check.reasons.join("; "));
     }
+    if (reference_image_path.is_some() || request.reference_image.is_some())
+        && bundle.architecture == "qwen_image_2_1"
+        && trimmed_path(&bundle.vision_encoder_path).is_none_or(|path| !path.is_file())
+    {
+        return Err(
+            "Qwen-Image 2.1 reference editing requires a valid vision projector (--llm_vision)"
+                .to_string(),
+        );
+    }
     let mut profile = config
         .profiles
         .iter()
@@ -750,8 +829,9 @@ pub fn resolve_job_with_reference(
     if negative_prompt.is_some_and(|value| value.contains('\0')) {
         return Err("Negative image prompt contains an invalid null character".to_string());
     }
-    let reference_strength = (reference_image_path.is_some() || request.reference_image.is_some())
-        .then(|| request.reference_strength.unwrap_or(0.55));
+    let reference_strength = (bundle.architecture != "qwen_image_2_1"
+        && (reference_image_path.is_some() || request.reference_image.is_some()))
+    .then(|| request.reference_strength.unwrap_or(0.55));
     if reference_strength.is_some_and(|value| !value.is_finite() || !(0.05..=1.0).contains(&value))
     {
         return Err("Reference strength must be between 0.05 and 1.0".to_string());
@@ -946,8 +1026,6 @@ fn build_native_arguments(
         profile.cfg_scale.to_string(),
         "--sampling-method".to_string(),
         profile.sampling_method.clone(),
-        "--flow-shift".to_string(),
-        profile.flow_shift.to_string(),
         "-W".to_string(),
         profile.width.to_string(),
         "-H".to_string(),
@@ -964,8 +1042,15 @@ fn build_native_arguments(
         profile.max_vram_gib.to_string(),
         "--verbose".to_string(),
     ];
+    // Qwen-Image 2.1 selects its resolution-dependent flow schedule itself.
+    // A non-zero value remains available for legacy bundles and manual profiles.
+    if profile.flow_shift != 0.0 {
+        arguments.push("--flow-shift".to_string());
+        arguments.push(profile.flow_shift.to_string());
+    }
     if profile.auto_fit {
         arguments.push("--auto-fit".to_string());
+        arguments.push("on".to_string());
     }
     if profile.diffusion_flash_attention {
         arguments.push("--diffusion-fa".to_string());
@@ -975,10 +1060,17 @@ fn build_native_arguments(
         arguments.push(negative_prompt.to_string());
     }
     if let Some(reference_image_path) = reference_image_path {
-        arguments.push("--init-img".to_string());
-        arguments.push(reference_image_path.to_string_lossy().to_string());
-        arguments.push("--strength".to_string());
-        arguments.push(reference_strength.unwrap_or(0.55).to_string());
+        if bundle.architecture == "qwen_image_2_1" {
+            arguments.push("--llm_vision".to_string());
+            arguments.push(bundle.vision_encoder_path.clone());
+            arguments.push("-r".to_string());
+            arguments.push(reference_image_path.to_string_lossy().to_string());
+        } else {
+            arguments.push("--init-img".to_string());
+            arguments.push(reference_image_path.to_string_lossy().to_string());
+            arguments.push("--strength".to_string());
+            arguments.push(reference_strength.unwrap_or(0.55).to_string());
+        }
     }
     arguments
 }
@@ -993,7 +1085,7 @@ fn bundle_status(bundle: &ImageModelBundleConfig) -> ImageBundleStatus {
     if bundle.id.trim().is_empty() {
         reasons.push("Bundle id is empty".to_string());
     }
-    if bundle.architecture.trim() != "qwen_image" {
+    if !["qwen_image", "qwen_image_2_1"].contains(&bundle.architecture.trim()) {
         reasons.push(format!(
             "Unsupported image architecture: {}",
             bundle.architecture
@@ -1065,11 +1157,11 @@ fn validate_profile(profile: &ImageGenerationProfileConfig) -> Result<(), String
     }
     if !(64..=MAX_IMAGE_DIMENSION).contains(&profile.width)
         || !(64..=MAX_IMAGE_DIMENSION).contains(&profile.height)
-        || profile.width % 16 != 0
-        || profile.height % 16 != 0
+        || profile.width % 32 != 0
+        || profile.height % 32 != 0
     {
         return Err(format!(
-            "Image dimensions must be multiples of 16 between 64 and {MAX_IMAGE_DIMENSION}"
+            "Image dimensions must be multiples of 32 between 64 and {MAX_IMAGE_DIMENSION}"
         ));
     }
     if !(1..=150).contains(&profile.steps) {
@@ -1101,11 +1193,44 @@ fn validate_profile(profile: &ImageGenerationProfileConfig) -> Result<(), String
 mod tests {
     use super::{
         build_native_arguments, image_generation_tool_schema, image_request_from_tool_call,
-        image_size_presets, output_png_dimensions, ImageGenerationProfileConfig,
-        ImageModelBundleConfig, NativeProgressParser,
+        image_size_presets, output_png_dimensions, select_image_runner,
+        ImageGenerationProfileConfig, ImageModelBundleConfig, NativeProgressParser,
     };
     use crate::config::ImageGenerationConfig;
     use std::path::Path;
+
+    #[test]
+    fn staged_image_runtime_does_not_auto_replace_certified_runner() {
+        let root = std::env::temp_dir().join(format!(
+            "ib-image-runtime-selection-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let certified_dir = root.join("stable-diffusion-cpp-cuda12-740c7ae");
+        let staged_dir = root.join("stable-diffusion-cpp-cuda12-95b3090");
+        std::fs::create_dir_all(&certified_dir).expect("certified fixture directory");
+        std::fs::create_dir_all(&staged_dir).expect("staged fixture directory");
+        let certified = certified_dir.join("sd-cli.exe");
+        let staged = staged_dir.join("sd-cli.exe");
+        std::fs::write(&certified, b"certified").expect("certified fixture");
+        std::fs::write(&staged, b"staged").expect("staged fixture");
+
+        assert_eq!(select_image_runner(&root, ""), Some(certified.clone()));
+        assert_eq!(
+            select_image_runner(&root, "C:\\missing\\sd-cli.exe"),
+            Some(certified.clone())
+        );
+        assert_eq!(
+            select_image_runner(&root, staged.to_str().expect("fixture path")),
+            Some(staged.clone()),
+            "only an explicit configured path may select the staged runner"
+        );
+
+        std::fs::remove_file(staged).expect("remove staged fixture");
+        std::fs::remove_file(certified).expect("remove certified fixture");
+        std::fs::remove_dir(staged_dir).expect("remove staged fixture directory");
+        std::fs::remove_dir(certified_dir).expect("remove certified fixture directory");
+        std::fs::remove_dir(root).expect("remove fixture root");
+    }
 
     fn bundle() -> ImageModelBundleConfig {
         ImageModelBundleConfig {
@@ -1115,6 +1240,7 @@ mod tests {
             quantization: "Q6_K".to_string(),
             transformer_path: "C:\\models\\transformer.gguf".to_string(),
             text_encoder_path: "C:\\models\\encoder.gguf".to_string(),
+            vision_encoder_path: String::new(),
             vae_path: "C:\\models\\vae.safetensors".to_string(),
         }
     }
@@ -1138,6 +1264,14 @@ mod tests {
             prompt
         );
         assert!(arguments.contains(&"--auto-fit".to_string()));
+        assert_eq!(
+            arguments[arguments
+                .iter()
+                .position(|argument| argument == "--auto-fit")
+                .expect("auto-fit flag")
+                + 1],
+            "on"
+        );
         assert!(arguments.contains(&"--diffusion-fa".to_string()));
         assert!(!arguments.contains(&"--taesd".to_string()));
         assert_eq!(
@@ -1146,14 +1280,38 @@ mod tests {
         );
         assert_eq!(
             arguments[arguments.iter().position(|arg| arg == "--steps").unwrap() + 1],
-            "50"
+            "20"
         );
+        assert!(!arguments.contains(&"--flow-shift".to_string()));
+    }
+
+    #[test]
+    fn qwen_image_2_1_edit_uses_reference_and_vision_projector_flags() {
+        let mut qwen_2_1 = bundle();
+        qwen_2_1.architecture = "qwen_image_2_1".to_string();
+        qwen_2_1.vision_encoder_path = "C:\\models\\mmproj-F16.gguf".to_string();
+        let arguments = build_native_arguments(
+            &qwen_2_1,
+            &ImageGenerationProfileConfig::default(),
+            "Replace the background",
+            None,
+            42,
+            Path::new("output.png"),
+            Some(Path::new("reference.png")),
+            Some(0.55),
+        );
+        assert!(arguments.contains(&"--llm_vision".to_string()));
+        assert!(arguments.contains(&"C:\\models\\mmproj-F16.gguf".to_string()));
+        assert!(arguments.contains(&"-r".to_string()));
+        assert!(arguments.contains(&"reference.png".to_string()));
+        assert!(!arguments.contains(&"--init-img".to_string()));
+        assert!(!arguments.contains(&"--strength".to_string()));
     }
 
     #[test]
     fn quality_defaults_and_official_sizes_are_stable() {
         let config = ImageGenerationConfig::default();
-        assert_eq!(config.default_bundle, "qwen-image-2512-q6");
+        assert_eq!(config.default_bundle, "qwen-image-2.1-q4-k-m");
         assert_eq!(config.default_profile, "quality");
         let quality = config
             .profiles
@@ -1162,10 +1320,10 @@ mod tests {
             .expect("quality profile should exist");
         assert_eq!(
             (quality.width, quality.height, quality.steps),
-            (1024, 1024, 50)
+            (1024, 1024, 20)
         );
         assert_eq!(quality.sampling_method, "euler");
-        assert!((quality.cfg_scale - 2.5).abs() < f32::EPSILON);
+        assert!((quality.cfg_scale - 6.0).abs() < f32::EPSILON);
 
         let presets = image_size_presets();
         let recommended = presets
@@ -1188,6 +1346,12 @@ mod tests {
         let schema = image_generation_tool_schema();
         assert_eq!(schema["function"]["name"], "generate_image");
         assert_eq!(schema["function"]["parameters"]["required"][0], "prompt");
+        assert!(
+            schema["function"]["parameters"]["properties"]["prompt"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("subject count")
+        );
 
         let request = image_request_from_tool_call(
             &serde_json::json!({
@@ -1197,9 +1361,9 @@ mod tests {
             "session-1",
         )
         .expect("valid image tool call");
-        assert_eq!((request.width, request.height), (Some(1664), Some(928)));
-        assert_eq!(request.steps, Some(50));
-        assert_eq!(request.cfg_scale, Some(2.5));
+        assert_eq!((request.width, request.height), (Some(2048), Some(1152)));
+        assert_eq!(request.steps, Some(20));
+        assert_eq!(request.cfg_scale, Some(6.0));
         assert_eq!(request.sampling_method.as_deref(), Some("euler"));
         assert_eq!(request.session_id.as_deref(), Some("session-1"));
 
@@ -1208,6 +1372,46 @@ mod tests {
             "session-1",
         );
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn portrait_standing_person_keeps_head_and_feet_in_frame() {
+        let request = image_request_from_tool_call(
+            &serde_json::json!({
+                "prompt": "A USA Army soldier in combat boots stands in a heroic pose",
+                "canvas": "portrait_3_4"
+            }),
+            "session-1",
+        )
+        .expect("valid standing-person image request");
+        assert!(request
+            .prompt
+            .contains("Frame the entire main subject from head to toe"));
+        assert!(request.prompt.contains("Do not crop"));
+    }
+
+    #[test]
+    fn framing_safeguard_preserves_closeups_references_and_landscapes() {
+        for arguments in [
+            serde_json::json!({
+                "prompt": "Close-up of a soldier standing under a streetlight",
+                "canvas": "portrait_3_4"
+            }),
+            serde_json::json!({
+                "prompt": "A soldier standing under a streetlight",
+                "canvas": "portrait_3_4",
+                "use_attached_image": true
+            }),
+            serde_json::json!({
+                "prompt": "A soldier standing under a streetlight",
+                "canvas": "widescreen"
+            }),
+        ] {
+            let original = arguments["prompt"].as_str().unwrap();
+            let request =
+                image_request_from_tool_call(&arguments, "session-1").expect("valid image request");
+            assert_eq!(request.prompt, original);
+        }
     }
 
     #[test]

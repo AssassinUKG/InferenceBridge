@@ -19,6 +19,10 @@ pub struct ScannedModel {
     pub size_bytes: u64,
     pub profile: ModelProfile,
     pub hf_metadata: Option<HfModelMetadata>,
+    /// Cached repository facts parsed during the scan. This is deliberately
+    /// separate from the effective runtime profile so the UI can distinguish
+    /// author metadata from IB defaults and GGUF ground truth.
+    pub hf_profile_hints: Option<super::sidecars::HfProfileHints>,
     /// Architecture metadata read directly from the GGUF header.
     /// `None` if the file could not be parsed (e.g. during a fast rescan).
     pub gguf_meta: Option<GgufMeta>,
@@ -98,11 +102,37 @@ fn parse_model_file(path: &Path) -> Option<ScannedModel> {
     let architecture = gguf_meta
         .as_ref()
         .and_then(|meta| meta.architecture.as_deref());
-    let profile = super::overrides::detect_effective_profile_with_arch(&filename, architecture);
     let hf_metadata = super::overrides::effective_hf_metadata(&filename)
         .or_else(|| infer_hf_metadata_from_model_path(path));
-    let supports_mtp = super::gguf::has_mtp_tensors(path);
+    let hf_profile_hints = hf_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.repo_id.as_deref())
+        .and_then(super::sidecars::cached_profile_hints);
+    let explicit_vision_override = super::overrides::effective_override(&filename)
+        .and_then(|override_entry| override_entry.supports_vision_override);
+    let mut profile = super::overrides::detect_effective_profile_with_arch(&filename, architecture);
+    // A cached vision_config can safely promote a filename-ambiguous model to
+    // vision-capable. Never demote a GGUF/profile capability from sidecars.
+    if hf_profile_hints
+        .as_ref()
+        .is_some_and(|hints| hints.supports_vision)
+    {
+        profile.supports_vision = true;
+    }
     let mmproj_candidate = crate::engine::process::find_mmproj_for_model(path);
+    // A safely matched local projector is direct capability evidence. This
+    // also rescues derivative/renamed models whose repository omitted vision
+    // tags or whose filename is not yet in the family heuristics.
+    if mmproj_candidate.is_some() {
+        profile.supports_vision = true;
+    }
+    // Repository and sidecar evidence are automatic hints. An explicit user
+    // override remains the final authority when a model was deliberately
+    // forced into vision or text-only mode.
+    if let Some(value) = explicit_vision_override {
+        profile.supports_vision = value;
+    }
+    let supports_mtp = super::gguf::has_mtp_tensors(path);
     let mtp_companion_candidate = find_mtp_companion_for_model(path);
     let template_candidate = hf_metadata.as_ref().and_then(|metadata| {
         let repo_id = metadata.repo_id.as_deref()?;
@@ -120,6 +150,7 @@ fn parse_model_file(path: &Path) -> Option<ScannedModel> {
         size_bytes: metadata.len(),
         profile,
         hf_metadata,
+        hf_profile_hints,
         gguf_meta,
         supports_mtp,
         mmproj_candidate,
@@ -188,6 +219,16 @@ fn is_auxiliary_file(filename: &str) -> bool {
     }
     // Control vectors / LoRA adapters
     if lower.contains("control-vector") || lower.contains("control_vector") {
+        return true;
+    }
+    // Dedicated retrieval models have incompatible pooling/classifier output
+    // and must never be offered as conversational models. They remain
+    // selectable through Settings > Knowledge & RAG.
+    if lower.contains("embedding")
+        || lower.contains("embed-text")
+        || lower.contains("reranker")
+        || lower.contains("rerank")
+    {
         return true;
     }
     // Standalone MTP prediction heads are draft companions, not chat models.
@@ -279,6 +320,7 @@ pub fn find_mtp_companion_for_model(model_path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::{
         find_mtp_companion_for_model, infer_hf_metadata_from_model_path, is_auxiliary_file,
+        scan_directory,
     };
     use std::path::Path;
 
@@ -315,9 +357,36 @@ mod tests {
     }
 
     #[test]
+    fn matching_mmproj_promotes_an_unknown_model_to_vision_capable() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-scanner-vision-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create model directory");
+        let model = dir.join("Mystery-Model-7B-Q4_K_M.gguf");
+        let projector = dir.join("mmproj-Mystery-Model-7B-F16.gguf");
+        std::fs::write(&model, b"model").expect("write model placeholder");
+        std::fs::write(&projector, b"projector").expect("write projector placeholder");
+
+        let scanned = scan_directory(&dir);
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].profile.supports_vision);
+        assert_eq!(scanned[0].mmproj_candidate.as_ref(), Some(&projector));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn hides_official_qwen38_mtp_companions_from_the_model_list() {
         assert!(is_auxiliary_file("mtp-Qwen3.8-27B-Q4_0.gguf"));
         assert!(is_auxiliary_file("draft-mtp-Qwen3.8-27B-Q8_0.gguf"));
+    }
+
+    #[test]
+    fn hides_embedding_and_reranker_ggufs_from_the_chat_model_list() {
+        assert!(is_auxiliary_file("Qwen3-Embedding-0.6B-Q8_0.gguf"));
+        assert!(is_auxiliary_file("Qwen3-Reranker-4B-Q4_K_M.gguf"));
+        assert!(!is_auxiliary_file("Qwen3.8-27B-UD-Q4_K_M.gguf"));
     }
 
     #[test]

@@ -27,6 +27,15 @@ impl ModelRegistry {
     /// Handles path-style names like "qwen/qwen3.5-4b" by extracting the
     /// last segment after `/` for matching.
     pub fn find_by_name(&self, name: &str) -> Option<&ScannedModel> {
+        // A restored launch must resolve the exact file, even when another
+        // scanned directory contains a GGUF with the same basename.
+        let path = std::path::Path::new(name);
+        if path.is_absolute() {
+            return self
+                .models
+                .iter()
+                .find(|model| model.path.to_string_lossy().eq_ignore_ascii_case(name));
+        }
         let lower = name.to_lowercase();
         // 1. Exact match (with or without .gguf extension)
         if let Some(m) = self.models.iter().find(|m| {
@@ -58,18 +67,17 @@ impl ModelRegistry {
     }
 
     /// Resolve the effective runtime profile for a model name using the same
-    /// GGUF architecture metadata captured by the scanner.
+    /// capability evidence captured by the scanner.
     ///
     /// Request-time callers must use this instead of filename-only detection;
     /// author names such as `Tess-4-27B` do not contain the underlying Qwen
     /// family even though their GGUF advertises `general.architecture=qwen35`.
     pub fn effective_profile_for_name(&self, name: &str) -> ModelProfile {
         if let Some(model) = self.find_by_name(name) {
-            let architecture = model
-                .gguf_meta
-                .as_ref()
-                .and_then(|meta| meta.architecture.as_deref());
-            return detect_effective_profile_with_arch(&model.filename, architecture);
+            // The scanned profile includes GGUF architecture, cached HF
+            // vision_config, and a safely matched local mmproj. Recomputing it
+            // here used to discard the latter two and created API/UI drift.
+            return model.profile.clone();
         }
 
         detect_effective_profile_with_arch(name, None)
@@ -93,6 +101,7 @@ mod tests {
             size_bytes: 1,
             profile: detect_effective_profile_with_arch(filename, Some("qwen35")),
             hf_metadata: None,
+            hf_profile_hints: None,
             gguf_meta: Some(meta),
             supports_mtp: false,
             mmproj_candidate: None,
@@ -116,6 +125,34 @@ mod tests {
                 .effective_profile_for_name("Qwen3-8B-Q4_K_M.gguf")
                 .family,
             ModelFamily::Qwen3
+        );
+    }
+
+    #[test]
+    fn exact_path_selects_the_right_model_when_filenames_match() {
+        let filename = "same-model.gguf";
+        let first = std::env::temp_dir().join("first").join(filename);
+        let second = std::env::temp_dir().join("second").join(filename);
+        let scanned = |path| ScannedModel {
+            path,
+            filename: filename.to_string(),
+            size_bytes: 1,
+            profile: detect_effective_profile_with_arch(filename, None),
+            hf_metadata: None,
+            hf_profile_hints: None,
+            gguf_meta: None,
+            supports_mtp: false,
+            mmproj_candidate: None,
+            mtp_companion_candidate: None,
+            template_candidate: None,
+        };
+        let mut registry = ModelRegistry::new();
+        registry.update(vec![scanned(first), scanned(second.clone())]);
+        assert_eq!(
+            registry
+                .find_by_name(&second.to_string_lossy())
+                .map(|model| &model.path),
+            Some(&second)
         );
     }
 }

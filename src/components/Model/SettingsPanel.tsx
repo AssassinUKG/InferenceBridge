@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { emit } from "@tauri-apps/api/event";
-import { Cpu, FolderOpen, Image as ImageIcon, Network, Plug, Power, Search, SlidersHorizontal } from "lucide-react";
-import type { ApiAccessInfo, ApiServerAction, AppSettings, ImageGenerationCapabilityStatus, ImageSwapCertificationReport, LlamaServerInfo, LoadProgress, ProcessStatusInfo, RuntimeDoctorReport, RuntimePackInfo, TemplateDryRunReport } from "../../lib/types";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { Cpu, Database, FolderOpen, Image as ImageIcon, Network, Plug, Power, Search, SlidersHorizontal } from "lucide-react";
+import type { ApiAccessInfo, ApiServerAction, AppSettings, ImageGenerationCapabilityStatus, ImageSwapCertificationReport, KnowledgeBenchmarkReport, KnowledgeRuntimeStatus, LlamaServerInfo, LoadProgress, ProcessStatusInfo, RuntimeDoctorReport, RuntimePackInfo, TemplateDryRunReport } from "../../lib/types";
 import * as api from "../../lib/tauri";
 import { formatCliArgs, parseCliArgs } from "../../lib/args";
 import { stripStaleThinkingKwargs } from "../../lib/modelLoadProfiles";
@@ -20,6 +21,7 @@ const SETTINGS_SECTIONS = [
   { id: "providers", label: "Providers", icon: Plug, keywords: "openai lm studio sglang hugging face provider" },
   { id: "runtime", label: "Runtime", icon: Cpu, keywords: "llama cpp cuda cpu install update backend" },
   { id: "images", label: "Image generation", icon: ImageIcon, keywords: "qwen image picture diffusion size quality aspect" },
+  { id: "knowledge", label: "Knowledge & RAG", icon: Database, keywords: "documents rag embedding reranker retrieval memory" },
   { id: "inference", label: "Inference", icon: SlidersHorizontal, keywords: "batch context template jinja reasoning speculative gpu threads" },
   { id: "storage", label: "Model folders", icon: FolderOpen, keywords: "directory folder scan gguf models" },
   { id: "lifecycle", label: "Lifecycle", icon: Power, keywords: "close exit unload stop" },
@@ -712,6 +714,9 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
   const [imageSetupMessage, setImageSetupMessage] = useState<string | null>(null);
   const [imageCertification, setImageCertification] = useState<ImageSwapCertificationReport | null>(null);
   const [imageCertifying, setImageCertifying] = useState(false);
+  const [knowledgeStatus, setKnowledgeStatus] = useState<KnowledgeRuntimeStatus | null>(null);
+  const [knowledgeBenchmark, setKnowledgeBenchmark] = useState<KnowledgeBenchmarkReport | null>(null);
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -745,6 +750,14 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
       setImageStatus(await api.getImageGenerationStatus());
     } catch {
       setImageStatus(null);
+    }
+  }, []);
+
+  const loadKnowledgeStatus = useCallback(async () => {
+    try {
+      setKnowledgeStatus(await api.getKnowledgeRuntimeStatus());
+    } catch {
+      setKnowledgeStatus(null);
     }
   }, []);
 
@@ -782,7 +795,8 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
     loadLlamaInfo();
     loadRuntimePacks();
     loadImageStatus();
-  }, [loadSettings, loadApiAccessInfo, loadConfigPath, loadLlamaInfo, loadRuntimePacks, loadImageStatus]);
+    loadKnowledgeStatus();
+  }, [loadSettings, loadApiAccessInfo, loadConfigPath, loadLlamaInfo, loadRuntimePacks, loadImageStatus, loadKnowledgeStatus]);
 
   useEffect(() => {
     if (runtimeFocusRequest <= 0) return;
@@ -824,6 +838,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
       setPersistedSettings(settingsToSave);
       await loadApiAccessInfo();
       await loadImageStatus();
+      await loadKnowledgeStatus();
       window.dispatchEvent(new CustomEvent("ib-image-settings-updated"));
       onSaved?.(settingsToSave);
       setTimeout(() => setSaved(false), 2000);
@@ -834,23 +849,29 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
     } finally {
       setSaving(false);
     }
-  }, [settings, loadApiAccessInfo, loadImageStatus, onSaved]);
+  }, [settings, loadApiAccessInfo, loadImageStatus, loadKnowledgeStatus, onSaved]);
 
   const detectTestedImageSetup = async () => {
-    setImageSetupMessage("Looking for the tested Qwen-Image lab files...");
+    if (!settings) return;
+    setImageSetupMessage("Looking for the tested Qwen-Image 2.1 lab files...");
     try {
       const detected = await api.detectImageLabSetup();
-      setSettings((current) => current ? {
-        ...current,
+      const nextSettings: AppSettings = {
+        ...settings,
         image_generation_enabled: true,
         image_runner_path: detected.runner_path,
         image_output_dir: detected.output_dir,
         image_transformer_path: detected.transformer_path,
         image_text_encoder_path: detected.text_encoder_path,
+        image_vision_encoder_path: detected.vision_encoder_path,
         image_vae_path: detected.vae_path,
         image_default_profile: "quality",
-      } : current);
-      setImageSetupMessage("Tested Qwen-Image Q6 files found. Save settings to enable image generation.");
+      };
+      setSettings(nextSettings);
+      const savedSetup = await saveSettings(nextSettings);
+      setImageSetupMessage(savedSetup
+        ? "Qwen-Image 2.1 Q4_K_M is installed, selected, and ready for generation and reference editing."
+        : "Qwen-Image 2.1 files were found, but IB could not save the setup.");
     } catch (imageError) {
       setImageSetupMessage(String(imageError));
     }
@@ -876,6 +897,52 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
       setImageSetupMessage(String(certificationError));
     } finally {
       setImageCertifying(false);
+    }
+  };
+
+  const chooseKnowledgeModel = async (
+    field: "knowledge_embedding_model_path" | "knowledge_reranker_model_path",
+  ) => {
+    if (!settings) return;
+    const selected = await openDialog({
+      multiple: false,
+      directory: false,
+      title: field === "knowledge_embedding_model_path"
+        ? "Select embedding GGUF"
+        : "Select reranker GGUF",
+      filters: [{ name: "GGUF model", extensions: ["gguf"] }],
+    });
+    if (typeof selected === "string") {
+      setSettings({ ...settings, [field]: selected });
+      setKnowledgeBenchmark(null);
+    }
+  };
+
+  const runKnowledgeBenchmark = async () => {
+    if (!settings) return;
+    setKnowledgeBusy(true);
+    setKnowledgeBenchmark(null);
+    try {
+      const savedSettings = await saveSettings(settings);
+      if (!savedSettings) return;
+      setKnowledgeBenchmark(await api.benchmarkKnowledgeRuntime());
+      await loadKnowledgeStatus();
+    } catch (benchmarkError) {
+      setError(String(benchmarkError));
+    } finally {
+      setKnowledgeBusy(false);
+    }
+  };
+
+  const stopKnowledgeLane = async () => {
+    setKnowledgeBusy(true);
+    try {
+      await api.stopKnowledgeRuntime();
+      await loadKnowledgeStatus();
+    } catch (stopError) {
+      setError(String(stopError));
+    } finally {
+      setKnowledgeBusy(false);
     }
   };
 
@@ -1169,7 +1236,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
         </nav>
       </aside>
 
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-smooth">
+      <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto scroll-smooth">
         <div className="mx-auto flex max-w-[980px] flex-col gap-4 px-5 py-8 lg:px-10">
           <div className="mb-2">
             <h1 className="text-2xl font-semibold text-[var(--text-0)]">
@@ -1611,7 +1678,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
                 {imageStatus?.ready ? "Image runtime ready" : "Image runtime needs setup"}
               </div>
               <div className="mt-1 text-xs text-[var(--text-2)]">
-                Default: Qwen-Image-2512 Q6, 1024×1024, 50 steps.
+                Default: Qwen-Image 2.1 Q4_K_M, 1024×1024, 20 steps, CFG 6.
               </div>
               <div className={`mt-1 text-xs ${
                 imageStatus?.automatic_model_swap_enabled ? "text-emerald-300" : "text-amber-200"
@@ -1695,27 +1762,35 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
             />
           </FieldRow>
           <Divider />
-          <FieldRow label="Qwen transformer" hint="Qwen-Image-2512 Q6 GGUF">
+          <FieldRow label="Qwen transformer" hint="Qwen-Image 2.1 Q4_K_M Dynamic 2.0 GGUF">
             <FlatInput
               value={settings.image_transformer_path}
               onChange={(value) => setSettings({ ...settings, image_transformer_path: value })}
-              placeholder="C:\path\to\qwen-image-2512-Q6_K.gguf"
+              placeholder="C:\path\to\qwen-image-2.1-Q4_K_M.gguf"
             />
           </FieldRow>
           <Divider />
-          <FieldRow label="Text encoder" hint="Qwen2.5-VL-7B Q8 GGUF">
+          <FieldRow label="Text encoder" hint="Qwen3-VL-8B UD-Q4_K_XL Dynamic 2.0 GGUF">
             <FlatInput
               value={settings.image_text_encoder_path}
               onChange={(value) => setSettings({ ...settings, image_text_encoder_path: value })}
-              placeholder="C:\path\to\Qwen2.5-VL-7B-Instruct.Q8_0.gguf"
+              placeholder="C:\path\to\Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf"
             />
           </FieldRow>
           <Divider />
-          <FieldRow label="Image VAE">
+          <FieldRow label="Vision projector" hint="Required for reference-image editing; text-only generation works without it.">
+            <FlatInput
+              value={settings.image_vision_encoder_path}
+              onChange={(value) => setSettings({ ...settings, image_vision_encoder_path: value })}
+              placeholder="C:\path\to\mmproj-F16.gguf"
+            />
+          </FieldRow>
+          <Divider />
+          <FieldRow label="Image VAE" hint="Qwen-Image 2.1 VAE; older Qwen Image VAEs are incompatible.">
             <FlatInput
               value={settings.image_vae_path}
               onChange={(value) => setSettings({ ...settings, image_vae_path: value })}
-              placeholder="C:\path\to\qwen_image_vae.safetensors"
+              placeholder="C:\path\to\qwen_image_2.1_vae_bf16.safetensors"
             />
           </FieldRow>
           <Divider />
@@ -1732,9 +1807,9 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
               value={settings.image_default_profile}
               onChange={(value) => setSettings({ ...settings, image_default_profile: value })}
             >
-              <option value="quality">Quality — 1024×1024, 50 steps</option>
-              <option value="max_quality">Maximum square — 1328×1328, 50 steps</option>
-              <option value="preview">Diagnostic preview — 512×512, 4 steps</option>
+              <option value="quality">Quality — 1024×1024, 20 steps</option>
+              <option value="max_quality">Maximum square — 2048×2048, 40 steps</option>
+              <option value="preview">Fast preview — 512×512, 8 steps</option>
             </FlatSelect>
           </FieldRow>
           <Divider />
@@ -1777,6 +1852,155 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
               })}
             />
           </FieldRow>
+        </SectionPanel>
+        </div>
+
+        <div id="settings-knowledge" className="scroll-mt-5">
+        <SectionPanel>
+          <SectionHeader
+            title="Project knowledge runtime"
+            description="Optional dedicated embedding and reranker servers for document RAG. The default CPU/system-RAM lane protects Qwen3.8's RTX 3090 VRAM; lexical retrieval remains available if this lane is off or unhealthy."
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--text-0)]">
+                {knowledgeStatus?.mode === "embedding_reranker"
+                  ? "Embedding + learned reranker"
+                  : knowledgeStatus?.mode === "embedding_hybrid"
+                    ? "Embedding + hybrid reranker"
+                    : "Lexical fallback"}
+              </div>
+              <div className="mt-1 text-xs text-[var(--text-2)]">
+                Embedding {knowledgeStatus?.embedding_running ? `running on port ${knowledgeStatus.embedding_port}` : "idle"}
+                {settings.knowledge_reranker_model_path.trim()
+                  ? ` · Reranker ${knowledgeStatus?.reranker_running ? `running on port ${knowledgeStatus.reranker_port}` : "idle"}`
+                  : " · Learned reranker optional"}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <FlatBtn
+                label={knowledgeBusy ? "Working..." : "Benchmark lane"}
+                onClick={() => { void runKnowledgeBenchmark(); }}
+                disabled={knowledgeBusy || !settings.knowledge_enabled || !settings.knowledge_embedding_model_path.trim()}
+                primary
+              />
+              <FlatBtn
+                label="Stop lane"
+                onClick={() => { void stopKnowledgeLane(); }}
+                disabled={knowledgeBusy || !(knowledgeStatus?.embedding_running || knowledgeStatus?.reranker_running)}
+              />
+            </div>
+          </div>
+          {knowledgeBenchmark && (
+            <>
+              <Divider />
+              <div
+                className="px-4 py-3 text-xs"
+                style={{
+                  background: knowledgeBenchmark.passed ? "rgba(52,211,153,0.06)" : "rgba(251,191,36,0.06)",
+                  color: knowledgeBenchmark.passed ? "#34d399" : "#fbbf24",
+                }}
+              >
+                {knowledgeBenchmark.passed ? "Accepted" : "Not accepted"} · {knowledgeBenchmark.vectors_per_second.toFixed(1)} vectors/s · {knowledgeBenchmark.dimensions} dimensions · embedding separation {(knowledgeBenchmark.embedding_relevant_score - knowledgeBenchmark.embedding_irrelevant_score).toFixed(3)}
+                {knowledgeBenchmark.reranker_tested
+                  ? ` · reranker ${knowledgeBenchmark.reranker_passed ? "passed" : "failed"} in ${knowledgeBenchmark.reranker_elapsed_ms} ms`
+                  : " · embedding only"}
+                {` · ${knowledgeBenchmark.backend}. ${knowledgeBenchmark.recommendation}`}
+              </div>
+            </>
+          )}
+          <Divider />
+          <FieldRow label="Semantic retrieval" hint="Opt in; lexical fallback is always retained.">
+            <Toggle
+              checked={settings.knowledge_enabled}
+              onChange={() => setSettings({ ...settings, knowledge_enabled: !settings.knowledge_enabled })}
+            />
+          </FieldRow>
+          <Divider />
+          <FieldRow label="Embedding GGUF" hint="Qwen3 Embedding 0.6B Q8_0 is the certified CPU-first default; BGE, Nomic and GTE remain supported alternatives.">
+            <div className="flex gap-2">
+              <FlatInput
+                value={settings.knowledge_embedding_model_path}
+                onChange={(value) => setSettings({ ...settings, knowledge_embedding_model_path: value })}
+                placeholder="C:\\AI\\models\\embedding-model.gguf"
+              />
+              <FlatBtn label="Browse" onClick={() => { void chooseKnowledgeModel("knowledge_embedding_model_path"); }} />
+            </div>
+          </FieldRow>
+          <Divider />
+          <FieldRow label="Reranker GGUF" hint="Optional classifier-head cross-encoder. The benchmark rejects broken conversions; blank keeps cosine + lexical hybrid ranking.">
+            <div className="flex gap-2">
+              <FlatInput
+                value={settings.knowledge_reranker_model_path}
+                onChange={(value) => setSettings({ ...settings, knowledge_reranker_model_path: value })}
+                placeholder="C:\\AI\\models\\reranker-model.gguf"
+              />
+              <FlatBtn label="Browse" onClick={() => { void chooseKnowledgeModel("knowledge_reranker_model_path"); }} />
+            </div>
+          </FieldRow>
+          <Divider />
+          <div className="grid gap-0 xl:grid-cols-2 xl:divide-x xl:divide-[var(--border)]">
+            <div>
+              <FieldRow label="GPU layers" hint="0 keeps the lane in RAM and protects Qwen3.8 VRAM.">
+                <FlatInput
+                  type="number"
+                  min={0}
+                  value={settings.knowledge_gpu_layers}
+                  onChange={(value) => setSettings({ ...settings, knowledge_gpu_layers: Math.max(0, Number(value) || 0) })}
+                />
+              </FieldRow>
+              <Divider />
+              <FieldRow label="CPU threads" hint="0 lets llama.cpp choose.">
+                <FlatInput
+                  type="number"
+                  min={0}
+                  value={settings.knowledge_threads}
+                  onChange={(value) => setSettings({ ...settings, knowledge_threads: Math.max(0, Number(value) || 0) })}
+                />
+              </FieldRow>
+              <Divider />
+              <FieldRow label="Context" hint="Auxiliary context, independent of chat context.">
+                <FlatInput
+                  type="number"
+                  min={512}
+                  max={32768}
+                  value={settings.knowledge_context_size}
+                  onChange={(value) => setSettings({ ...settings, knowledge_context_size: Math.max(512, Number(value) || 2048) })}
+                />
+              </FieldRow>
+            </div>
+            <div>
+              <FieldRow label="Batch" hint="Embedding prompt batch size.">
+                <FlatInput
+                  type="number"
+                  min={32}
+                  max={4096}
+                  value={settings.knowledge_batch_size}
+                  onChange={(value) => setSettings({ ...settings, knowledge_batch_size: Math.max(32, Number(value) || 512) })}
+                />
+              </FieldRow>
+              <Divider />
+              <FieldRow label="Candidate depth" hint="Lexical candidates per requested result.">
+                <FlatInput
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={settings.knowledge_candidate_multiplier}
+                  onChange={(value) => setSettings({ ...settings, knowledge_candidate_multiplier: Math.max(1, Math.min(10, Number(value) || 4)) })}
+                />
+              </FieldRow>
+              <Divider />
+              <FieldRow label="Semantic weight" hint="0 = lexical, 1 = embeddings only.">
+                <FlatInput
+                  type="number"
+                  min={0}
+                  max={1}
+                  value={settings.knowledge_semantic_weight}
+                  onChange={(value) => setSettings({ ...settings, knowledge_semantic_weight: Math.max(0, Math.min(1, Number(value))) })}
+                />
+              </FieldRow>
+            </div>
+          </div>
         </SectionPanel>
         </div>
 
@@ -1986,6 +2210,25 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
                 />
               </FieldRow>
               <Divider />
+              <FieldRow label="Slot Save Folder" hint="--slot-save-path: reusable prompt/KV sessions (blank = disabled)">
+                <FlatInput
+                  value={settings.slot_save_path}
+                  onChange={(v) => setSettings({ ...settings, slot_save_path: v })}
+                  placeholder="C:\\AI\\ib-slots"
+                />
+              </FieldRow>
+              <Divider />
+              <FieldRow label="LoRA Adapters" hint="One GGUF adapter path per line; registered on next load">
+                <textarea
+                  value={settings.lora_paths.join("\n")}
+                  onChange={(event) => setSettings({ ...settings, lora_paths: event.target.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean) })}
+                  rows={3}
+                  className="w-full rounded-lg px-3 py-2 font-mono text-xs outline-none"
+                  style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text-1)" }}
+                  placeholder="C:\\AI\\adapters\\coding-lora.gguf"
+                />
+              </FieldRow>
+              <Divider />
               <FieldRow label="Ctx Copy" hint="-ctxcp: context copy checkpoints (blank = unset)">
                 <FlatInput
                   type="number"
@@ -2028,6 +2271,16 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
                   label: "Use Jinja",
                   hint: "--jinja: render the embedded GGUF, repo, or custom chat template",
                   key: "use_jinja" as const,
+                },
+                {
+                  label: "Cache Idle Slots",
+                  hint: "Persist reusable idle-slot KV state when supported by llama.cpp",
+                  key: "cache_idle_slots" as const,
+                },
+                {
+                  label: "LoRAs Opt-in",
+                  hint: "Register adapters without applying them globally; select scales through /lora-adapters",
+                  key: "lora_init_without_apply" as const,
                 },
               ].map((item, i) => (
                 <div key={item.key}>

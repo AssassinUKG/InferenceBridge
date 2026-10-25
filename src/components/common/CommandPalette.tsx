@@ -190,7 +190,7 @@ export function CommandPalette({
           />
           <kbd className="rounded-md border border-white/10 bg-black/15 px-1.5 py-0.5 text-[10px] text-[var(--text-3)]">ESC</kbd>
         </label>
-        <div className="max-h-[55vh] overflow-y-auto p-2" role="listbox">
+        <div className="ib-scroll-region max-h-[55vh] overflow-y-auto p-2" role="listbox">
           {matches.length === 0 ? (
             <div className="px-3 py-10 text-center text-sm text-[var(--text-3)]">No matching action</div>
           ) : matches.map((action, index) => (

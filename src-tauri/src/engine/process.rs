@@ -568,7 +568,15 @@ fn model_family_token(path: &Path) -> Option<&'static str> {
         .unwrap_or_default();
 
     [
-        "tess", "gemma", "qwen", "llava", "mistral", "phi", "internvl", "minicpm",
+        "orcacyber",
+        "tess",
+        "gemma",
+        "qwen",
+        "llava",
+        "mistral",
+        "phi",
+        "internvl",
+        "minicpm",
     ]
     .into_iter()
     .find(|family| name.contains(family))
@@ -613,6 +621,7 @@ fn best_mmproj_candidate(model_path: &Path, candidates: &[PathBuf]) -> Option<Pa
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let is_rvn_qwen38 = model_name.starts_with("rvn-");
+    let colocated_is_unambiguous = colocated_mmproj_is_unambiguous(model_path);
     let cross_repository_min_score = if model_family == Some("tess") {
         2
     } else if crate::models::identity::is_qwen38(&model_name) {
@@ -640,11 +649,15 @@ fn best_mmproj_candidate(model_path: &Path, candidates: &[PathBuf]) -> Option<Pa
                 return Some((usize::MAX, candidate.clone()));
             }
             let score = shared_token_score(model_path, candidate);
-            // A named projector beside its model only needs a stable family
-            // and size match (for example Gemma 4 12B). Candidates found by
-            // the wider model-cache walk keep the stricter threshold so a
-            // neighbouring repository cannot donate the wrong projector.
-            let min_score = if candidate.parent() == model_path.parent() && model_family.is_some() {
+            // A named projector beside its model only needs a stable identity
+            // match when that directory contains one unambiguous main model.
+            // This supports newly published vision families without requiring
+            // a hard-coded family list. Candidates found by the wider
+            // model-cache walk keep the stricter threshold so a neighbouring
+            // repository cannot donate the wrong projector.
+            let min_score = if candidate.parent() == model_path.parent()
+                && (model_family.is_some() || colocated_is_unambiguous)
+            {
                 2
             } else {
                 cross_repository_min_score
@@ -700,7 +713,7 @@ fn is_generic_mmproj_candidate(path: &Path) -> bool {
     matches!(format, "bf16" | "f16" | "f32") || is_q_quant || is_iq_quant
 }
 
-fn colocated_generic_mmproj_is_unambiguous(model_path: &Path) -> bool {
+fn colocated_mmproj_is_unambiguous(model_path: &Path) -> bool {
     let Some(parent) = model_path.parent() else {
         return false;
     };
@@ -738,7 +751,7 @@ fn colocated_generic_mmproj_is_unambiguous(model_path: &Path) -> bool {
 }
 
 fn best_colocated_generic_mmproj(model_path: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
-    if !colocated_generic_mmproj_is_unambiguous(model_path) {
+    if !colocated_mmproj_is_unambiguous(model_path) {
         return None;
     }
 
@@ -1028,6 +1041,25 @@ mod tests {
     }
 
     #[test]
+    fn finds_orcacyber_mmproj_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-orcacyber-mmproj-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create OrcaCyber model dir");
+        let model = dir.join("OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf");
+        let mmproj = dir.join("mmproj-OrcaCyber-Nano-1.0-AI-Defense-F16.gguf");
+        let unrelated_model = dir.join("unrelated-model-Q4_K_M.gguf");
+        std::fs::write(&model, b"").expect("write OrcaCyber model placeholder");
+        std::fs::write(&mmproj, b"").expect("write OrcaCyber mmproj placeholder");
+        std::fs::write(&unrelated_model, b"").expect("write unrelated model placeholder");
+
+        assert_eq!(find_mmproj_for_model(&model), Some(mmproj));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn finds_official_tess_4_27b_mmproj_sidecar() {
         let dir = std::env::temp_dir().join(format!(
             "inference-bridge-tess-mmproj-test-{}",
@@ -1290,6 +1322,10 @@ mod tests {
                 rope_freq_scale: 0.0,
                 fit_mode: None,
                 cache_ram_mb: None,
+                slot_save_path: String::new(),
+                cache_idle_slots: false,
+                lora_paths: Vec::new(),
+                lora_init_without_apply: true,
                 ctxcp: None,
                 use_jinja: false,
                 reasoning_mode: None,
@@ -1373,6 +1409,10 @@ mod tests {
             rope_freq_scale: 0.0,
             fit_mode: None,
             cache_ram_mb: None,
+            slot_save_path: String::new(),
+            cache_idle_slots: false,
+            lora_paths: Vec::new(),
+            lora_init_without_apply: true,
             ctxcp: None,
             use_jinja: false,
             reasoning_mode: None,
@@ -1786,6 +1826,43 @@ mod tests {
     }
 
     #[test]
+    fn persistent_slots_and_loras_emit_current_llama_server_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-slot-lora-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let model = dir.join("Qwen3.8-27B-Q4_K_M.gguf");
+        let adapter = dir.join("coding-lora.gguf");
+        let slots = dir.join("slots");
+        let server = dir.join("llama-server.exe");
+        std::fs::write(&model, b"").expect("write model placeholder");
+        std::fs::write(&adapter, b"").expect("write adapter placeholder");
+        std::fs::write(&server, b"").expect("write server placeholder");
+
+        let mut process = LlamaProcess::new();
+        process.set_server_path(server);
+        let mut config = test_launch_config(model);
+        config.slot_save_path = slots.to_string_lossy().to_string();
+        config.cache_idle_slots = true;
+        config.lora_paths = vec![adapter.to_string_lossy().to_string()];
+        config.lora_init_without_apply = true;
+
+        let preview = process
+            .build_args_preview(&config)
+            .expect("build persistent-session preview");
+        assert!(preview.args.contains(&"--slot-save-path".to_string()));
+        assert!(preview.args.contains(&"--cache-idle-slots".to_string()));
+        assert!(preview.args.contains(&"--lora".to_string()));
+        assert!(preview
+            .args
+            .contains(&"--lora-init-without-apply".to_string()));
+        assert_eq!(preview.slot_save_path, slots.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fresh_reasoning_emits_negative_preserve_flag() {
         let dir = std::env::temp_dir().join(format!(
             "inference-bridge-no-reasoning-preserve-test-{}",
@@ -1931,6 +2008,10 @@ pub struct LaunchConfig {
     pub rope_freq_scale: f32,
     pub fit_mode: Option<String>,
     pub cache_ram_mb: Option<u32>,
+    pub slot_save_path: String,
+    pub cache_idle_slots: bool,
+    pub lora_paths: Vec<String>,
+    pub lora_init_without_apply: bool,
     pub ctxcp: Option<u32>,
     pub use_jinja: bool,
     pub reasoning_mode: Option<String>,
@@ -1977,6 +2058,10 @@ pub struct LaunchPreview {
     pub parallel_slots: u32,
     pub fit_mode: Option<String>,
     pub cache_ram_mb: Option<u32>,
+    pub slot_save_path: String,
+    pub cache_idle_slots: bool,
+    pub lora_paths: Vec<String>,
+    pub lora_init_without_apply: bool,
     pub ctxcp: Option<u32>,
     pub use_mmap: bool,
     pub use_mlock: bool,
@@ -2415,6 +2500,24 @@ impl LlamaProcess {
             args.push("--cache-ram".to_string());
             args.push(cache_ram_mb.to_string());
         }
+        if !config.slot_save_path.trim().is_empty() {
+            args.push("--slot-save-path".to_string());
+            args.push(config.slot_save_path.trim().to_string());
+        }
+        if config.cache_idle_slots {
+            args.push("--cache-idle-slots".to_string());
+        }
+        for lora_path in config
+            .lora_paths
+            .iter()
+            .filter(|path| !path.trim().is_empty())
+        {
+            args.push("--lora".to_string());
+            args.push(lora_path.trim().to_string());
+        }
+        if !config.lora_paths.is_empty() && config.lora_init_without_apply {
+            args.push("--lora-init-without-apply".to_string());
+        }
         if let Some(ctxcp) = config.ctxcp {
             args.push("-ctxcp".to_string());
             args.push(ctxcp.to_string());
@@ -2585,6 +2688,10 @@ impl LlamaProcess {
             parallel_slots: config.parallel_slots.max(1),
             fit_mode: config.fit_mode.clone(),
             cache_ram_mb: config.cache_ram_mb,
+            slot_save_path: config.slot_save_path.clone(),
+            cache_idle_slots: config.cache_idle_slots,
+            lora_paths: config.lora_paths.clone(),
+            lora_init_without_apply: config.lora_init_without_apply,
             ctxcp: config.ctxcp,
             use_mmap: config.use_mmap,
             use_mlock: config.use_mlock,
@@ -2667,6 +2774,10 @@ impl LlamaProcess {
             parallel_slots: 1,
             fit_mode: config.fit_mode.clone(),
             cache_ram_mb: config.cache_ram_mb,
+            slot_save_path: String::new(),
+            cache_idle_slots: false,
+            lora_paths: Vec::new(),
+            lora_init_without_apply: true,
             ctxcp: config.ctxcp,
             use_mmap: config.use_mmap,
             use_mlock: config.use_mlock,

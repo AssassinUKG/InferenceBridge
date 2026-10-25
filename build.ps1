@@ -46,16 +46,32 @@ function Stop-RunningReleaseBinary {
     if ($locked) {
         $wasRunning = $true
         Step "Stopping running release binary before build"
+        $managedChildren = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -ieq "llama-server.exe" -and
+                ($locked.ProcessId -contains $_.ParentProcessId)
+            })
         foreach ($proc in $locked) {
-            Write-Host "    stopping inference-bridge.exe pid=$($proc.ProcessId)" -ForegroundColor DarkGray
-            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+            $running = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+            if ($running) {
+                Write-Host "    requesting close for inference-bridge.exe pid=$($proc.ProcessId)" -ForegroundColor DarkGray
+                if ($running.CloseMainWindow()) {
+                    Wait-Process -Id $proc.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+                }
+                if (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) {
+                    Write-Host "    stopping inference-bridge.exe pid=$($proc.ProcessId)" -ForegroundColor DarkGray
+                    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        foreach ($child in $managedChildren) {
+            if (Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue) {
+                Write-Host "    stopping managed llama-server.exe pid=$($child.ProcessId)" -ForegroundColor DarkGray
+                Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue
+            }
         }
         Start-Sleep -Milliseconds 500
     }
-
-    # The managed llama-server is usually a child/runtime companion of the bridge.
-    # Stop it too so a fresh post-build launch does not keep stale model/runtime args.
-    Get-Process llama-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     return $wasRunning
 }
 

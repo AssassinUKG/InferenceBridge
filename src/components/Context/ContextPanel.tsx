@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Square } from "lucide-react";
+import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from "react";
+import { Activity, BarChart3, ChevronLeft, ChevronRight, GripVertical, LayoutDashboard, RotateCcw, Rows3, Square } from "lucide-react";
 import type {
   ContextStatus,
   GenerationRequest,
@@ -22,6 +22,60 @@ interface Props {
   onConfigureModel?: (trigger: HTMLElement | null) => void;
   onOpenBenchmarks?: () => void;
   onStopGeneration?: () => Promise<void> | void;
+}
+
+type ContextView = "overview" | "telemetry" | "compact";
+
+interface TelemetrySample {
+  capturedAt: number;
+  context: number;
+  gpu: number;
+  scheduler: number;
+  decode: number;
+  prefill: number;
+}
+
+const CONTEXT_VIEW_STORAGE_KEY = "inference-bridge.context-view";
+const TELEMETRY_LAYOUT_STORAGE_KEY = "inference-bridge.telemetry-layout";
+
+const DEFAULT_TELEMETRY_PANEL_ORDER = [
+  "gauges",
+  "throughput",
+  "pressure",
+  "tokens",
+  "kv",
+  "mtp",
+  "scheduler",
+  "output",
+  "activity",
+] as const;
+
+type TelemetryPanelId = (typeof DEFAULT_TELEMETRY_PANEL_ORDER)[number];
+
+function initialContextView(): ContextView {
+  try {
+    const stored = window.localStorage.getItem(CONTEXT_VIEW_STORAGE_KEY);
+    if (stored === "overview" || stored === "telemetry" || stored === "compact") return stored;
+  } catch {
+    // A blocked storage API should not prevent the diagnostics page from opening.
+  }
+  return "telemetry";
+}
+
+function initialTelemetryPanelOrder(): TelemetryPanelId[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(TELEMETRY_LAYOUT_STORAGE_KEY) ?? "null");
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === DEFAULT_TELEMETRY_PANEL_ORDER.length &&
+      DEFAULT_TELEMETRY_PANEL_ORDER.every((panel) => parsed.includes(panel))
+    ) {
+      return parsed as TelemetryPanelId[];
+    }
+  } catch {
+    // Invalid or blocked storage falls back to the curated telemetry layout.
+  }
+  return [...DEFAULT_TELEMETRY_PANEL_ORDER];
 }
 
 function formatNumber(value: number | null | undefined, digits = 0) {
@@ -86,11 +140,13 @@ function StatCard({
   value,
   detail,
   tone = "neutral",
+  help,
 }: {
   label: string;
   value: string;
   detail?: string;
   tone?: "neutral" | "good" | "warn" | "bad" | "info";
+  help?: string;
 }) {
   const color =
     tone === "good"
@@ -107,6 +163,7 @@ function StatCard({
     <div
       className="min-w-0 rounded px-3 py-2"
       style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+      title={help ?? `${label}: ${detail ?? value}`}
     >
       <div className="text-[10px] uppercase tracking-[0.12em]" style={{ color: "var(--text-2)" }}>
         {label}
@@ -144,6 +201,7 @@ function LiveActivityPanel({
     <section
       className="rounded px-3 py-3"
       style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+      title="Shows the active generation, elapsed time, output count, speed, request source, and request identifier."
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -231,7 +289,7 @@ function Meter({
   color: string;
 }) {
   return (
-    <div>
+    <div title={`${label}: ${detail}`}>
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="text-xs" style={{ color: "var(--text-1)" }}>
           {label}
@@ -250,6 +308,682 @@ function Meter({
   );
 }
 
+function ContextViewSwitcher({
+  value,
+  onChange,
+}: {
+  value: ContextView;
+  onChange: (view: ContextView) => void;
+}) {
+  const views: Array<{
+    id: ContextView;
+    label: string;
+    detail: string;
+    icon: typeof LayoutDashboard;
+  }> = [
+    { id: "telemetry", label: "Telemetry", detail: "Charts and pressure", icon: Activity },
+    { id: "overview", label: "Overview", detail: "Cards and health", icon: LayoutDashboard },
+    { id: "compact", label: "Compact", detail: "Dense diagnostics", icon: Rows3 },
+  ];
+
+  return (
+    <div
+      className="flex flex-wrap items-center justify-between gap-2 rounded px-2 py-2"
+      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+    >
+      <div className="flex items-center gap-2 px-1">
+        <BarChart3 size={14} style={{ color: "#38bdf8" }} />
+        <div>
+          <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
+            Context view
+          </div>
+          <div className="text-[11px]" style={{ color: "var(--text-1)" }}>
+            Switch layouts without interrupting the runtime
+          </div>
+        </div>
+      </div>
+      <div
+        className="grid min-w-[390px] grid-cols-3 gap-1 rounded p-1 max-sm:min-w-0 max-sm:w-full"
+        style={{ background: "var(--surface-0)" }}
+        role="group"
+        aria-label="Context dashboard view"
+        data-testid="context-view-switcher"
+      >
+        {views.map(({ id, label, detail, icon: Icon }) => {
+          const selected = value === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onChange(id)}
+              title={`${label}: ${detail}. Switching views does not interrupt the loaded model or active request.`}
+              className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 text-left transition-colors"
+              style={{
+                color: selected ? "#e0f2fe" : "var(--text-1)",
+                background: selected ? "rgba(56, 189, 248, 0.12)" : "transparent",
+                border: selected ? "1px solid rgba(56, 189, 248, 0.28)" : "1px solid transparent",
+              }}
+            >
+              <Icon size={14} aria-hidden="true" />
+              <span className="min-w-0">
+                <span className="block truncate text-xs font-semibold">{label}</span>
+                <span className="block truncate text-[9px] max-sm:hidden" style={{ color: "var(--text-2)" }}>
+                  {detail}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function RadialGauge({
+  label,
+  value,
+  detail,
+  color,
+}: {
+  label: string;
+  value: number;
+  detail: string;
+  color: string;
+}) {
+  const bounded = Math.max(0, Math.min(value, 100));
+  const radius = 52;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference * (1 - bounded / 100);
+
+  return (
+    <div className="ib-context-radial-card" title={`${label} occupancy: ${detail}`}>
+      <div className="relative h-[148px] w-[148px] shrink-0">
+        <svg
+          className="h-full w-full -rotate-90"
+          viewBox="0 0 128 128"
+          role="img"
+          aria-label={`${label}: ${Math.round(bounded)} percent`}
+        >
+          <circle cx="64" cy="64" r={radius} fill="none" stroke="rgba(255,255,255,0.055)" strokeWidth="9" />
+          <circle
+            className="ib-context-radial-value"
+            cx="64"
+            cy="64"
+            r={radius}
+            fill="none"
+            stroke={color}
+            strokeWidth="9"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={offset}
+          />
+          <circle cx="64" cy="64" r="40" fill="var(--surface-0)" stroke="var(--border)" />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+          <span className="text-2xl font-semibold tabular-nums" style={{ color }}>
+            {Math.round(bounded)}%
+          </span>
+          <span className="mt-1 text-[9px] uppercase tracking-[0.2em]" style={{ color: "var(--text-2)" }}>
+            {label}
+          </span>
+        </div>
+      </div>
+      <div className="min-w-0 text-center">
+        <div className="truncate text-xs" style={{ color: "var(--text-1)" }} title={detail}>
+          {detail}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function chartPoints(values: number[], width: number, height: number, maximum: number) {
+  if (values.length === 0) return "";
+  const safeMaximum = Math.max(maximum, 1);
+  const lastIndex = Math.max(values.length - 1, 1);
+  return values
+    .map((value, index) => {
+      const x = (index / lastIndex) * width;
+      const y = height - (Math.max(0, Math.min(value, safeMaximum)) / safeMaximum) * height;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+}
+
+function TelemetryChart({
+  title,
+  subtitle,
+  series,
+  fixedMaximum,
+}: {
+  title: string;
+  subtitle: string;
+  series: Array<{ label: string; color: string; values: number[]; current: string }>;
+  fixedMaximum?: number;
+}) {
+  const values = series.flatMap((item) => item.values);
+  const maximum = fixedMaximum ?? Math.max(1, ...values) * 1.12;
+
+  return (
+    <div className="ib-context-chart-card" title={`${title}: ${subtitle}`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
+            {title}
+          </div>
+          <div className="mt-1 text-xs" style={{ color: "var(--text-1)" }}>
+            {subtitle}
+          </div>
+        </div>
+        <div className="flex flex-wrap justify-end gap-3">
+          {series.map((item) => (
+            <div key={item.label} className="text-right">
+              <div className="flex items-center justify-end gap-1.5 text-[10px]" style={{ color: "var(--text-2)" }}>
+                <span className="h-1.5 w-1.5 rounded-full" style={{ background: item.color, boxShadow: `0 0 8px ${item.color}` }} />
+                {item.label}
+              </div>
+              <div className="mt-0.5 text-sm font-semibold tabular-nums" style={{ color: item.color }}>
+                {item.current}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="mt-4 h-[176px] w-full">
+        <svg
+          className="h-full w-full overflow-visible"
+          viewBox="0 0 600 160"
+          preserveAspectRatio="none"
+          role="img"
+          aria-label={`${title} history`}
+        >
+          <defs>
+            <linearGradient id={`chart-fade-${title.replace(/\W/g, "-")}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.16" />
+              <stop offset="100%" stopColor="#38bdf8" stopOpacity="0" />
+            </linearGradient>
+          </defs>
+          {[0, 1, 2, 3, 4].map((line) => (
+            <line
+              key={line}
+              x1="0"
+              x2="600"
+              y1={line * 40}
+              y2={line * 40}
+              stroke="rgba(255,255,255,0.055)"
+              strokeWidth="1"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+          {[0, 1, 2, 3, 4, 5, 6].map((line) => (
+            <line
+              key={line}
+              x1={line * 100}
+              x2={line * 100}
+              y1="0"
+              y2="160"
+              stroke="rgba(255,255,255,0.035)"
+              strokeWidth="1"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+          {series.map((item) => (
+            <polyline
+              key={item.label}
+              points={chartPoints(item.values, 600, 160, maximum)}
+              fill="none"
+              stroke={item.color}
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+        </svg>
+      </div>
+      <div className="mt-2 flex justify-between text-[9px] uppercase tracking-[0.14em]" style={{ color: "var(--text-3)" }}>
+        <span>Older</span>
+        <span>{values.length > 1 ? `${Math.min(values.length, 72)} samples` : "Waiting for live samples"}</span>
+        <span>Now</span>
+      </div>
+    </div>
+  );
+}
+
+function TokenMap({ status }: { status: ContextStatus }) {
+  const total = Math.max(status.total_tokens, 1);
+  const activeTokens = Math.max(status.used_tokens - status.pinned_tokens - status.rolling_tokens, 0);
+  const freeTokens = Math.max(status.total_tokens - status.used_tokens, 0);
+  const segments = [
+    { label: "Pinned", value: status.pinned_tokens, color: "#a78bfa" },
+    { label: "Rolling", value: status.rolling_tokens, color: "#38bdf8" },
+    { label: "Active", value: activeTokens, color: "#34d399" },
+    { label: "Free", value: freeTokens, color: "rgba(255,255,255,0.08)" },
+  ];
+
+  return (
+    <div className="ib-context-chart-card" title="Shows how pinned, rolling, active, and free tokens divide the current context window.">
+      <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
+        Token topology
+      </div>
+      <div className="mt-1 text-xs" style={{ color: "var(--text-1)" }}>
+        How the active context window is allocated
+      </div>
+      <div className="mt-6 flex h-5 overflow-hidden rounded-full" style={{ background: "var(--surface-0)" }}>
+        {segments.map((segment) => (
+          <div
+            key={segment.label}
+            className="ib-context-token-segment h-full"
+            style={{ width: `${(segment.value / total) * 100}%`, background: segment.color }}
+            title={`${segment.label}: ${segment.value.toLocaleString()} tokens`}
+          />
+        ))}
+      </div>
+      <div className="mt-5 grid grid-cols-2 gap-x-5 gap-y-4 sm:grid-cols-4">
+        {segments.map((segment) => (
+          <div key={segment.label}>
+            <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.12em]" style={{ color: "var(--text-2)" }}>
+              <span className="h-2 w-2 rounded-sm" style={{ background: segment.color }} />
+              {segment.label}
+            </div>
+            <div className="mt-1 text-base font-semibold tabular-nums" style={{ color: "var(--text-0)" }}>
+              {formatNumber(segment.value)}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const telemetryPanelClasses: Record<TelemetryPanelId, string> = {
+  gauges: "col-span-12 xl:col-span-4",
+  throughput: "col-span-12 xl:col-span-8",
+  pressure: "col-span-12 xl:col-span-6",
+  tokens: "col-span-12 xl:col-span-6",
+  kv: "col-span-12 sm:col-span-6 xl:col-span-3",
+  mtp: "col-span-12 sm:col-span-6 xl:col-span-3",
+  scheduler: "col-span-12 sm:col-span-6 xl:col-span-3",
+  output: "col-span-12 sm:col-span-6 xl:col-span-3",
+  activity: "col-span-12",
+};
+
+const telemetryPanelHints: Record<TelemetryPanelId, string> = {
+  gauges: "Live context-window and dedicated GPU-memory occupancy. Colours shift as pressure increases.",
+  throughput: "Recent decode and prompt-processing speed reported by the llama.cpp runtime.",
+  pressure: "Recent context, VRAM, and request-scheduler occupancy on the same percentage scale.",
+  tokens: "Breakdown of pinned, rolling, actively used, and free positions in the context window.",
+  kv: "The active key/value cache precision. Lower precision saves VRAM; FP16 prioritises quality.",
+  mtp: "Current speculative-decoding state, including native self-MTP when supported by the model.",
+  scheduler: "Active and queued requests compared with the runtime's parallel request limit.",
+  output: "Token count, elapsed time, and source of the most recently completed response.",
+  activity: "The currently generating request, or the most recent request when the runtime is idle.",
+};
+
+function TelemetryPanelFrame({
+  id,
+  index,
+  total,
+  arranging,
+  dragging,
+  dropTarget,
+  onMove,
+  onDragStart,
+  onDragOver,
+  onDrop,
+  onDragEnd,
+  children,
+}: {
+  id: TelemetryPanelId;
+  index: number;
+  total: number;
+  arranging: boolean;
+  dragging: boolean;
+  dropTarget: boolean;
+  onMove: (offset: -1 | 1) => void;
+  onDragStart: (event: DragEvent<HTMLDivElement>) => void;
+  onDragOver: (event: DragEvent<HTMLDivElement>) => void;
+  onDrop: (event: DragEvent<HTMLDivElement>) => void;
+  onDragEnd: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={`ib-context-layout-panel relative min-w-0 ${telemetryPanelClasses[id]} ${dragging ? "is-dragging" : ""} ${dropTarget ? "is-drop-target" : ""}`}
+      draggable={arranging}
+      onDragStart={onDragStart}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+      onDragEnd={onDragEnd}
+      data-panel-id={id}
+      title={telemetryPanelHints[id]}
+    >
+      {arranging && (
+        <div className="ib-context-arrange-controls" role="toolbar" aria-label={`Arrange ${id} panel`}>
+          <GripVertical size={13} aria-hidden="true" />
+          <span className="max-sm:hidden">Drag</span>
+          <button
+            type="button"
+            onClick={() => onMove(-1)}
+            disabled={index === 0}
+            aria-label={`Move ${id} panel earlier`}
+            title={`Move ${id} panel one position earlier`}
+          >
+            <ChevronLeft size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onMove(1)}
+            disabled={index === total - 1}
+            aria-label={`Move ${id} panel later`}
+            title={`Move ${id} panel one position later`}
+          >
+            <ChevronRight size={13} />
+          </button>
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
+function TelemetryView({
+  status,
+  processStatus,
+  gpuStats,
+  activeGeneration,
+  activeAgeMs,
+  last,
+  kvPct,
+  kvColor,
+  gpuPct,
+  gpuColor,
+  requestPressure,
+  kvCachePrecision,
+  mtpStatus,
+  history,
+}: {
+  status: ContextStatus;
+  processStatus: ProcessStatusInfo | null;
+  gpuStats: GpuStats | null;
+  activeGeneration: GenerationRequest | null;
+  activeAgeMs: number | null;
+  last: RuntimePerformanceMetrics | null;
+  kvPct: number;
+  kvColor: string;
+  gpuPct: number;
+  gpuColor: string;
+  requestPressure: number;
+  kvCachePrecision: string | null;
+  mtpStatus: string;
+  history: TelemetrySample[];
+}) {
+  const decodeValues = history.map((sample) => sample.decode);
+  const prefillValues = history.map((sample) => sample.prefill);
+  const contextValues = history.map((sample) => sample.context);
+  const gpuValues = history.map((sample) => sample.gpu);
+  const schedulerValues = history.map((sample) => sample.scheduler);
+  const [panelOrder, setPanelOrder] = useState<TelemetryPanelId[]>(initialTelemetryPanelOrder);
+  const [arranging, setArranging] = useState(false);
+  const [draggedPanel, setDraggedPanel] = useState<TelemetryPanelId | null>(null);
+  const [dropTarget, setDropTarget] = useState<TelemetryPanelId | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TELEMETRY_LAYOUT_STORAGE_KEY, JSON.stringify(panelOrder));
+    } catch {
+      // The active arrangement still works when persistent storage is unavailable.
+    }
+  }, [panelOrder]);
+
+  const movePanel = (panel: TelemetryPanelId, offset: -1 | 1) => {
+    setPanelOrder((current) => {
+      const sourceIndex = current.indexOf(panel);
+      const targetIndex = sourceIndex + offset;
+      if (sourceIndex < 0 || targetIndex < 0 || targetIndex >= current.length) return current;
+      const next = [...current];
+      [next[sourceIndex], next[targetIndex]] = [next[targetIndex], next[sourceIndex]];
+      return next;
+    });
+  };
+
+  const placePanelBefore = (source: TelemetryPanelId, target: TelemetryPanelId) => {
+    if (source === target) return;
+    setPanelOrder((current) => {
+      const withoutSource = current.filter((panel) => panel !== source);
+      const targetIndex = withoutSource.indexOf(target);
+      if (targetIndex < 0) return current;
+      withoutSource.splice(targetIndex, 0, source);
+      return withoutSource;
+    });
+  };
+
+  const handlePanelDragStart = (panel: TelemetryPanelId, event: DragEvent<HTMLDivElement>) => {
+    if (!arranging) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", panel);
+    setDraggedPanel(panel);
+  };
+
+  const handlePanelDragOver = (panel: TelemetryPanelId, event: DragEvent<HTMLDivElement>) => {
+    if (!arranging || !draggedPanel || draggedPanel === panel) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    setDropTarget(panel);
+  };
+
+  const handlePanelDrop = (panel: TelemetryPanelId, event: DragEvent<HTMLDivElement>) => {
+    if (!arranging) return;
+    event.preventDefault();
+    const source = (draggedPanel ?? event.dataTransfer.getData("text/plain")) as TelemetryPanelId;
+    if (DEFAULT_TELEMETRY_PANEL_ORDER.includes(source)) placePanelBefore(source, panel);
+    setDraggedPanel(null);
+    setDropTarget(null);
+  };
+
+  const finishPanelDrag = () => {
+    setDraggedPanel(null);
+    setDropTarget(null);
+  };
+
+  const renderPanel = (panel: TelemetryPanelId) => {
+    switch (panel) {
+      case "gauges":
+        return (
+          <div className="ib-context-chart-card flex items-center justify-around gap-1 max-sm:flex-col">
+            <RadialGauge
+              label="Context"
+              value={kvPct}
+              detail={`${formatNumber(status.used_tokens)} / ${formatNumber(status.total_tokens)} tokens`}
+              color={kvColor}
+            />
+            <RadialGauge
+              label="VRAM"
+              value={gpuPct}
+              detail={gpuStats ? `${formatNumber(gpuStats.used_mb)} / ${formatNumber(gpuStats.dedicated_mb)} MB` : "GPU stats unavailable"}
+              color={gpuColor}
+            />
+          </div>
+        );
+      case "throughput":
+        return (
+          <TelemetryChart
+            title="Throughput trace"
+            subtitle="Recent decode and prompt-processing speed"
+            series={[
+              { label: "Decode", color: "#34d399", values: decodeValues, current: formatRate(last?.decode_tokens_per_second) },
+              { label: "Prefill", color: "#38bdf8", values: prefillValues, current: formatRate(last?.prompt_tokens_per_second) },
+            ]}
+          />
+        );
+      case "pressure":
+        return (
+          <TelemetryChart
+            title="Resource pressure"
+            subtitle="Context, VRAM and scheduler occupancy"
+            fixedMaximum={100}
+            series={[
+              { label: "Context", color: kvColor, values: contextValues, current: `${kvPct}%` },
+              { label: "VRAM", color: gpuColor, values: gpuValues, current: `${Math.round(gpuPct)}%` },
+              { label: "Scheduler", color: "#a78bfa", values: schedulerValues, current: `${requestPressure}%` },
+            ]}
+          />
+        );
+      case "tokens":
+        return <TokenMap status={status} />;
+      case "kv":
+        return <StatCard label="KV precision" value={kvCachePrecision ?? "Unknown"} detail="Active key/value cache" tone="info" />;
+      case "mtp":
+        return <StatCard label="MTP / speculation" value={mtpStatus} detail="Current launch state" tone={mtpStatus.includes("off") ? "warn" : "good"} />;
+      case "scheduler":
+        return <StatCard label="Scheduler" value={`${processStatus?.active_requests ?? 0} active`} detail={`${processStatus?.queued_requests ?? 0} queued · ${processStatus?.scheduler_limit ?? 0} slots`} tone={requestPressure > 80 ? "warn" : "good"} />;
+      case "output":
+        return <StatCard label="Last output" value={`${formatNumber(last?.completion_tokens)} tokens`} detail={`${formatDuration(last?.elapsed_ms)} · ${last?.source ?? "n/a"}`} />;
+      case "activity":
+        return <LiveActivityPanel activeGeneration={activeGeneration} last={last} activeAgeMs={activeAgeMs} />;
+    }
+  };
+
+  return (
+    <div className="ib-context-telemetry-shell" data-testid="context-telemetry-view">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+        <div>
+          <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.22em]" style={{ color: "#7dd3fc" }}>
+            <span className={`h-2 w-2 rounded-full ${activeGeneration ? "ib-context-live-beacon" : ""}`} style={{ background: activeGeneration ? "#34d399" : "#64748b" }} />
+            Live telemetry
+          </div>
+          <div className="mt-1 text-xs" style={{ color: "var(--text-1)" }}>
+            Vector-rendered runtime signals · no canvas or heavy chart dependency
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2 text-[10px] uppercase tracking-[0.14em]" style={{ color: "var(--text-2)" }}>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1.5 rounded px-2 py-1.5 font-semibold normal-case tracking-normal transition-colors"
+            style={{
+              color: arranging ? "#e0f2fe" : "var(--text-1)",
+              background: arranging ? "rgba(56,189,248,0.13)" : "rgba(255,255,255,0.035)",
+              border: arranging ? "1px solid rgba(56,189,248,0.3)" : "1px solid var(--border)",
+            }}
+            onClick={() => setArranging((current) => !current)}
+            aria-pressed={arranging}
+            title="Rearrange telemetry panels by dragging them or using their arrow controls"
+            data-testid="context-arrange-panels"
+          >
+            <GripVertical size={13} />
+            {arranging ? "Done arranging" : "Arrange panels"}
+          </button>
+          {arranging && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 rounded px-2 py-1.5 font-semibold normal-case tracking-normal"
+              style={{ color: "var(--text-1)", background: "rgba(255,255,255,0.035)", border: "1px solid var(--border)" }}
+              onClick={() => setPanelOrder([...DEFAULT_TELEMETRY_PANEL_ORDER])}
+              title="Restore the original telemetry panel order"
+            >
+              <RotateCcw size={12} />
+              Reset layout
+            </button>
+          )}
+          <span title="Current generation state and elapsed time">{activeGeneration ? `Active · ${formatDuration(activeAgeMs)}` : "Runtime idle"}</span>
+          <span className="rounded-full px-2 py-1" title="Number of retained telemetry samples; history is capped at 72" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+            {history.length}/72 samples
+          </span>
+        </div>
+      </div>
+
+      <section className={`mt-3 grid grid-cols-12 gap-3 ${arranging ? "is-arranging" : ""}`} aria-label="Arrangeable telemetry panels">
+        {panelOrder.map((panel, index) => (
+          <TelemetryPanelFrame
+            key={panel}
+            id={panel}
+            index={index}
+            total={panelOrder.length}
+            arranging={arranging}
+            dragging={draggedPanel === panel}
+            dropTarget={dropTarget === panel}
+            onMove={(offset) => movePanel(panel, offset)}
+            onDragStart={(event) => handlePanelDragStart(panel, event)}
+            onDragOver={(event) => handlePanelDragOver(panel, event)}
+            onDrop={(event) => handlePanelDrop(panel, event)}
+            onDragEnd={finishPanelDrag}
+          >
+            {renderPanel(panel)}
+          </TelemetryPanelFrame>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function CompactView({
+  status,
+  processStatus,
+  gpuStats,
+  activeGeneration,
+  activeAgeMs,
+  last,
+  kvPct,
+  kvColor,
+  gpuPct,
+  gpuColor,
+  requestPressure,
+  kvCachePrecision,
+  mtpStatus,
+  reasoningContinuity,
+}: {
+  status: ContextStatus;
+  processStatus: ProcessStatusInfo | null;
+  gpuStats: GpuStats | null;
+  activeGeneration: GenerationRequest | null;
+  activeAgeMs: number | null;
+  last: RuntimePerformanceMetrics | null;
+  kvPct: number;
+  kvColor: string;
+  gpuPct: number;
+  gpuColor: string;
+  requestPressure: number;
+  kvCachePrecision: string | null;
+  mtpStatus: string;
+  reasoningContinuity: string;
+}) {
+  const rows = [
+    ["Context", `${formatNumber(status.used_tokens)} / ${formatNumber(status.total_tokens)}`, `${kvPct}% fill`, kvColor],
+    ["GPU memory", gpuStats ? `${formatNumber(gpuStats.used_mb)} / ${formatNumber(gpuStats.dedicated_mb)} MB` : "Unavailable", `${Math.round(gpuPct)}% used`, gpuColor],
+    ["Decode", formatRate(last?.decode_tokens_per_second), `${formatNumber(last?.completion_tokens)} output tokens`, "#34d399"],
+    ["Prefill", formatRate(last?.prompt_tokens_per_second), `${formatNumber(last?.prompt_tokens)} prompt tokens`, "#38bdf8"],
+    ["Scheduler", `${processStatus?.active_requests ?? 0} active · ${processStatus?.queued_requests ?? 0} queued`, `${requestPressure}% pressure`, requestPressure > 80 ? "#fbbf24" : "#34d399"],
+    ["KV cache", kvCachePrecision ?? "Unknown", `${formatNumber(status.pinned_tokens)} pinned · ${formatNumber(status.rolling_tokens)} rolling`, "#7dd3fc"],
+    ["MTP", mtpStatus, reasoningContinuity, mtpStatus.includes("off") ? "#fbbf24" : "#34d399"],
+    ["Activity", activeGeneration ? "Generating" : "Idle", activeGeneration ? `${activeGeneration.source} · ${formatDuration(activeAgeMs)}` : `Last ${formatTime(last?.finished_at)}`, activeGeneration ? "#34d399" : "#94a3b8"],
+  ] as const;
+
+  return (
+    <section
+      className="overflow-hidden rounded"
+      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+      data-testid="context-compact-view"
+    >
+      <div className="grid grid-cols-[minmax(110px,0.6fr)_minmax(190px,1fr)_minmax(180px,1fr)] gap-4 border-b px-3 py-2 text-[9px] uppercase tracking-[0.16em] max-sm:grid-cols-[100px_1fr]" style={{ borderColor: "var(--border)", color: "var(--text-2)" }}>
+        <span>Signal</span>
+        <span>Current</span>
+        <span className="max-sm:hidden">Detail</span>
+      </div>
+      {rows.map(([label, value, detail, color]) => (
+        <div key={label} className="ib-context-compact-row grid grid-cols-[minmax(110px,0.6fr)_minmax(190px,1fr)_minmax(180px,1fr)] gap-4 px-3 py-2 max-sm:grid-cols-[100px_1fr]" title={`${label}: ${value}. ${detail}`}>
+          <span className="text-xs" style={{ color: "var(--text-2)" }}>{label}</span>
+          <span className="truncate text-xs font-semibold tabular-nums" style={{ color }} title={value}>{value}</span>
+          <span className="truncate text-xs max-sm:hidden" style={{ color: "var(--text-1)" }} title={detail}>{detail}</span>
+        </div>
+      ))}
+    </section>
+  );
+}
+
 export function ContextPanel({
   status,
   processStatus,
@@ -263,6 +997,8 @@ export function ContextPanel({
   const [stoppingRequestId, setStoppingRequestId] = useState<string | null>(null);
   const [stopInFlight, setStopInFlight] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
+  const [contextView, setContextView] = useState<ContextView>(initialContextView);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetrySample[]>([]);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 500);
@@ -315,6 +1051,41 @@ export function ContextPanel({
     processStatus?.scheduler_limit && processStatus.scheduler_limit > 0
       ? Math.round(((processStatus.active_requests ?? 0) / processStatus.scheduler_limit) * 100)
       : 0;
+
+  useEffect(() => {
+    const next: TelemetrySample = {
+      capturedAt: Date.now(),
+      context: kvPct,
+      gpu: gpuPct,
+      scheduler: requestPressure,
+      decode: last?.decode_tokens_per_second ?? 0,
+      prefill: last?.prompt_tokens_per_second ?? 0,
+    };
+    setTelemetryHistory((current) => {
+      const previous = current[current.length - 1];
+      if (
+        previous &&
+        previous.context === next.context &&
+        previous.gpu === next.gpu &&
+        previous.scheduler === next.scheduler &&
+        previous.decode === next.decode &&
+        previous.prefill === next.prefill &&
+        next.capturedAt - previous.capturedAt < 250
+      ) {
+        return current;
+      }
+      return [...current.slice(-71), next];
+    });
+  }, [gpuPct, kvPct, last?.decode_tokens_per_second, last?.prompt_tokens_per_second, requestPressure]);
+
+  const selectContextView = (view: ContextView) => {
+    setContextView(view);
+    try {
+      window.localStorage.setItem(CONTEXT_VIEW_STORAGE_KEY, view);
+    } catch {
+      // The view remains usable for this session even when storage is blocked.
+    }
+  };
   const reasoningContinuity = !model?.supports_reasoning
     ? "Not required"
     : launchPreview?.reasoning_preserve
@@ -332,7 +1103,7 @@ export function ContextPanel({
 
   if (status.total_tokens === 0 && !processStatus?.model) {
     return (
-      <div className="flex h-full items-center justify-center" style={{ color: "var(--text-1)" }}>
+      <div className="flex h-full min-h-0 items-center justify-center" style={{ color: "var(--text-1)" }}>
         <div className="text-center">
           <p className="text-xl font-semibold" style={{ color: "var(--text-0)" }}>
             Runtime Stats
@@ -344,10 +1115,11 @@ export function ContextPanel({
   }
 
   return (
-    <div className="mx-auto flex h-full max-w-none flex-col gap-2 overflow-y-auto p-3 xl:max-w-7xl">
+    <div className="flex h-full w-full max-w-none min-h-0 flex-col gap-2 overflow-y-auto p-3 pb-5 ib-scroll-region" data-testid="context-scroll-region">
       <section
         className="rounded px-3 py-3"
         style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+        title="Active model runtime, backend version, runtime state, and direct runtime actions."
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
@@ -369,6 +1141,7 @@ export function ContextPanel({
                 onClick={(event) => onConfigureModel(event.currentTarget)}
                 className="rounded px-3 py-1 text-xs font-semibold"
                 style={{ background: "#f4f4f4", color: "#171717", border: "none" }}
+                title="Open load options and apply the recommended profile for this model"
               >
                 Official settings
               </button>
@@ -379,6 +1152,7 @@ export function ContextPanel({
                 onClick={onOpenBenchmarks}
                 className="rounded px-3 py-1 text-xs font-semibold"
                 style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}
+                title="Open Benchmarks and run a measured performance test with the loaded model"
               >
                 Benchmark now
               </button>
@@ -408,6 +1182,7 @@ export function ContextPanel({
             )}
             <span
               className="rounded px-2 py-1 text-xs"
+              title="Model runtime process state"
               style={{
                 background:
                   processStatus?.state === "Running"
@@ -421,6 +1196,7 @@ export function ContextPanel({
             </span>
             <span
               className="rounded px-2 py-1 text-xs"
+              title="OpenAI-compatible API server state"
               style={{
                 background:
                   processStatus?.api_state === "Running"
@@ -435,6 +1211,7 @@ export function ContextPanel({
             {activeGeneration && (
               <span
                 className="rounded px-2 py-1 text-xs"
+                title="Elapsed time for the currently active generation"
                 style={{
                   background: "rgba(52,211,153,0.1)",
                   border: "1px solid rgba(52,211,153,0.22)",
@@ -453,6 +1230,10 @@ export function ContextPanel({
         )}
       </section>
 
+      <ContextViewSwitcher value={contextView} onChange={selectContextView} />
+
+      {contextView === "overview" && (
+        <>
       <section
         className="rounded px-3 py-3"
         style={{ background: "linear-gradient(135deg, rgba(59,130,246,0.07), rgba(139,92,246,0.04))", border: "1px solid rgba(96,165,250,0.20)" }}
@@ -665,10 +1446,51 @@ export function ContextPanel({
         last={last}
         activeAgeMs={activeAgeMs}
       />
+        </>
+      )}
+
+      {contextView === "telemetry" && (
+        <TelemetryView
+          status={status}
+          processStatus={processStatus}
+          gpuStats={gpuStats}
+          activeGeneration={activeGeneration}
+          activeAgeMs={activeAgeMs}
+          last={last}
+          kvPct={kvPct}
+          kvColor={kvColor}
+          gpuPct={gpuPct}
+          gpuColor={gpuColor}
+          requestPressure={requestPressure}
+          kvCachePrecision={kvCachePrecision}
+          mtpStatus={mtpStatus}
+          history={telemetryHistory}
+        />
+      )}
+
+      {contextView === "compact" && (
+        <CompactView
+          status={status}
+          processStatus={processStatus}
+          gpuStats={gpuStats}
+          activeGeneration={activeGeneration}
+          activeAgeMs={activeAgeMs}
+          last={last}
+          kvPct={kvPct}
+          kvColor={kvColor}
+          gpuPct={gpuPct}
+          gpuColor={gpuColor}
+          requestPressure={requestPressure}
+          kvCachePrecision={kvCachePrecision}
+          mtpStatus={mtpStatus}
+          reasoningContinuity={reasoningContinuity}
+        />
+      )}
 
       <section
         className="rounded px-3 py-3"
         style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+        title="Reports context compaction or pressure-management actions taken by the runtime."
       >
         <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: "var(--text-2)" }}>
           Compaction And Pressure

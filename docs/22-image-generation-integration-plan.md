@@ -1,5 +1,26 @@
 # Image Generation Integration Plan
 
+## Current production default (24 September 2026)
+
+InferenceBridge now targets Qwen-Image 2.1 through the current
+`stable-diffusion.cpp` runtime. The RTX 3090-balanced bundle is:
+
+- Unsloth Dynamic 2.0 `qwen-image-2.1-Q4_K_M.gguf` denoiser;
+- `Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf` text encoder;
+- `qwen_image_2.1_vae_bf16.safetensors` (the older Qwen Image VAE is not compatible);
+- `mmproj-F16.gguf` for reference-image editing.
+
+The normal quality profile follows the published local recommendation:
+1024x1024, 20 steps, CFG 6, Euler sampling, automatic resolution-dependent
+flow scheduling, and diffusion Flash Attention. Maximum quality is an explicit
+2048x2048 / 40-step choice. Qwen-Image 2.1 reference editing uses `-r` plus
+`--llm_vision`; the older generic `--init-img` path is retained only for legacy
+bundles. The application auto-adopts this complete lab bundle when the previous
+configured image stack is missing, while preserving any valid custom setup.
+
+The sections below retain the original Qwen-Image-2512 measurements as
+historical acceptance evidence rather than current defaults.
+
 ## Decision
 
 Image generation is a worthwhile InferenceBridge capability when it is a native, code-owned tool rather than a prompt that lets every chat model pretend it can draw.
@@ -13,7 +34,10 @@ The separate `image-gen-lab` proved the proposed local stack on the target RTX 3
 
 All eight real lab generations completed. Repeated generation with the same seed was deterministic. The tested image set included a surfing cat, exact text on a cafe sign, and hands shaping pottery; visual inspection found all three coherent. See [`image-gen-lab/reports/ASSESSMENT.md`](../image-gen-lab/reports/ASSESSMENT.md) for the full evidence.
 
-The production quality default is therefore Q6 at 1024x1024 and 50 steps. Q8 is not justified yet: it would consume more disk and VRAM before demonstrating a visible quality improvement. The 1328 square profile remains an explicit maximum-quality choice with a temperature warning.
+That Q6/50-step conclusion was the historical Qwen-Image-2512 default. The
+current production choice is the Qwen-Image 2.1 Q4_K_M bundle documented above:
+1024x1024, 20 steps, CFG 6, Euler, and automatic flow scheduling. The legacy
+measurements remain useful recovery evidence but no longer define new jobs.
 
 ## Integrated test evidence
 
@@ -104,11 +128,14 @@ The direct image action exposes:
 
 - the measured 1024x1024 square default;
 - official Qwen aspect presets for 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, and 2:3;
-- 30, 40, 50, or 60 steps;
+- 8, 20, 30, 40, 50, or 60 steps;
 - random or fixed seed;
 - advanced CFG scale, sampler, and negative-prompt controls.
 
-The default remains Q6, 1024x1024, 50 steps, CFG 2.5, and Euler sampling because that is the tested quality point. The 1328 square and other large official sizes are opt-in.
+The current default is Qwen-Image 2.1 Q4_K_M at 1024x1024, 20 steps, CFG 6,
+Euler sampling, and automatic resolution-dependent flow scheduling. The legacy
+Qwen-Image-2512 profiles remain available only when a user deliberately selects
+that older bundle.
 
 ## Thermal policy
 
@@ -137,10 +164,11 @@ The default remains Q6, 1024x1024, 50 steps, CFG 2.5, and Euler sampling because
 - [x] Settings UI for runner, bundle files, output, and default profile.
 - [x] One-click detection of the tested `image-gen-lab` installation.
 - [x] Direct image action with size/aspect, steps, seed, CFG, sampler, and negative prompt controls.
-- [x] Q6 at 1024x1024 and 50 steps selected as the quality default.
+- [x] Qwen-Image 2.1 Q4_K_M at 1024x1024, 20 steps, and CFG 6 selected as the
+  production quality default.
 
 Direct generation is available when no chat model is loaded. The chat composer remains available in that state so the user can generate without loading a language model.
-In that mode, the primary composer button and Enter key immediately generate with the Q6 1024x1024 / 50-step quality defaults; the separate image-options button remains available for custom sizes, steps, seeds, samplers, CFG, and negative prompts.
+In that mode, the primary composer button and Enter key immediately generate with the Qwen-Image 2.1 Q4_K_M 1024x1024 / 20-step quality defaults; the separate image-options button remains available for custom sizes, steps, seeds, samplers, CFG, and negative prompts.
 
 ### Phase 2 - exact swap and recovery
 
@@ -162,9 +190,9 @@ The production safety gate `automatic_model_swap_enabled` defaults to `false` on
 - [x] Store direct generated images as session attachments with prompt, seed, profile, and bundle provenance.
 - [x] Render generated images in the conversation with save and reveal-in-folder actions.
 - [x] Present generated images as result cards with model/quantization, dimensions/aspect, steps, CFG, sampler, seed, render time, file size, completion time, and expandable prompt provenance.
-- [ ] Add a reuse-seed action.
+- [x] Add reuse-seed and random-seed variation actions to completed image cards.
 - [x] Store a concise structured tool result after the original model is restored.
-- [ ] Feed that tool result into an automatic second assistant turn; the restored model is currently ready for the user's next message without an extra completion.
+- [x] Feed completed image-tool results into a bounded final assistant response after restoration. When a queued image owns the GPU next, keep the attachment and use an honest fallback instead of racing the queue.
 - [x] Add a direct UI action so image generation does not depend on a model making a tool call.
 
 Any competent chat model with a compatible tool-call format can now use IB to make images through the validated tool. The chat model plans and describes; Qwen-Image renders.
@@ -182,9 +210,11 @@ specified separately in
 - [x] Apply the thermal cooldown gate between unattended jobs.
 - [x] Keep image capability metadata separate from chat-model metadata.
 - [x] Add the dedicated desktop Image Jobs/history view.
-- [ ] Finish Mauler's client-side integration.
-- [ ] Rebuild and run the concurrent API/reference-image/restoration
-  certification matrix.
+- [x] Finish Mauler's client-side integration.
+- [x] Finish the remaining native-process fault matrix and ten-cycle swap soak
+  through the production lifecycle. The fault runner is deterministic rather
+  than a live GPU allocation; see
+  [30-qwen-image-21-phase5-certification.md](30-qwen-image-21-phase5-certification.md).
 
 ## Acceptance tests
 

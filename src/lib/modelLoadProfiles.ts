@@ -35,6 +35,14 @@ export interface RecommendedLoadPreset {
   parallelSlots: number | null;
 }
 
+// This profile is deliberately restricted to the locally validated RVN Q4
+// build. Other "uncensored" filenames do not imply equivalent weights or
+// memory headroom on a 24 GB card.
+export function isRvnQwen38UnrestrictedQ4(model: Pick<LoadProfileModel, "filename" | "hf_repo">) {
+  return model.filename.toLowerCase() === "rvn-q4_k_m-multilingual-mtp.gguf"
+    && (!model.hf_repo || model.hf_repo.toLowerCase() === "0bserverx/qwen3.8-27b-heretic-abliterated-uncensored-gguf");
+}
+
 export type ReasoningDepthId = "deep" | "balanced" | "direct" | "agent";
 
 export interface OfficialSettingOption {
@@ -304,15 +312,15 @@ export function modelPreference(model: Pick<LoadProfileModel, "filename" | "hf_r
     return {
       kind: "aligned-default",
       label: "Default",
-      detail: "Preferred aligned Unsloth Qwen3.8 build",
+      detail: "Preferred general-purpose Qwen3.8 build (Unsloth UD-Q4_K_M)",
       scoreBoost: preferredQuant ? 140 : 120,
     };
   }
   if (!unrestricted) {
     return {
       kind: "aligned-fallback",
-      label: "Aligned",
-      detail: "Aligned Qwen3.8 fallback until the Unsloth UD-Q4_K_M build is installed",
+      label: "Standard",
+      detail: "Original instruction-tuned Qwen3.8; Unsloth UD-Q4_K_M is the preferred general-purpose build where available",
       scoreBoost: 90,
     };
   }

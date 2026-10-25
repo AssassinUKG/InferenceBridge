@@ -1,6 +1,7 @@
 use crate::state::{cancel_all_generations, SharedState};
 use axum::extract::State;
-use axum::response::Json;
+use axum::http::header;
+use axum::response::{IntoResponse, Json, Response};
 
 #[derive(serde::Serialize)]
 pub struct MetricsResponse {
@@ -45,6 +46,98 @@ pub async fn get_metrics(State(state): State<SharedState>) -> Json<MetricsRespon
             .unwrap_or_default()
             .as_secs(),
     })
+}
+
+fn prometheus_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Prometheus-compatible metrics for Grafana, VictoriaMetrics, or a local
+/// OpenTelemetry Collector Prometheus receiver. This deliberately uses a
+/// stable low-cardinality model label and keeps per-request IDs out of labels.
+pub async fn get_prometheus_metrics(State(state): State<SharedState>) -> Response {
+    let s = state.read().await;
+    let model = prometheus_escape(s.loaded_model.as_deref().unwrap_or("none"));
+    let process_running = u8::from(matches!(
+        s.process.state(),
+        crate::engine::process::ProcessState::Running
+    ));
+    let active = u8::from(s.active_generation.is_some());
+    let context_size = s
+        .model_stats
+        .as_ref()
+        .map(|stats| stats.context_size)
+        .or_else(|| {
+            s.last_launch_preview
+                .as_ref()
+                .and_then(|preview| preview.context_size)
+        })
+        .unwrap_or(0);
+    let last = s.last_generation_metrics.as_ref();
+    let decode_rate = last
+        .and_then(|metrics| metrics.decode_tokens_per_second)
+        .unwrap_or(0.0);
+    let prompt_rate = last
+        .and_then(|metrics| metrics.prompt_tokens_per_second)
+        .unwrap_or(0.0);
+    let latency = last
+        .map(|metrics| metrics.elapsed_ms as f64 / 1_000.0)
+        .unwrap_or(0.0);
+    let body = format!(
+        "# HELP inference_bridge_up Whether the managed llama.cpp runtime is running.\n\
+# TYPE inference_bridge_up gauge\n\
+inference_bridge_up{{model=\"{model}\"}} {process_running}\n\
+# HELP inference_bridge_generation_active Whether an inference request is active.\n\
+# TYPE inference_bridge_generation_active gauge\n\
+inference_bridge_generation_active{{model=\"{model}\"}} {active}\n\
+# HELP inference_bridge_context_capacity_tokens Active launch context capacity.\n\
+# TYPE inference_bridge_context_capacity_tokens gauge\n\
+inference_bridge_context_capacity_tokens{{model=\"{model}\"}} {context_size}\n\
+# HELP inference_bridge_requests_total Requests accepted by InferenceBridge.\n\
+# TYPE inference_bridge_requests_total counter\n\
+inference_bridge_requests_total {}\n\
+# HELP inference_bridge_errors_total Requests ending in error.\n\
+# TYPE inference_bridge_errors_total counter\n\
+inference_bridge_errors_total {}\n\
+# HELP inference_bridge_cancellations_total Cancelled requests.\n\
+# TYPE inference_bridge_cancellations_total counter\n\
+inference_bridge_cancellations_total {}\n\
+# HELP inference_bridge_model_loads_total Managed model loads.\n\
+# TYPE inference_bridge_model_loads_total counter\n\
+inference_bridge_model_loads_total {}\n\
+# HELP inference_bridge_model_unloads_total Managed model unloads.\n\
+# TYPE inference_bridge_model_unloads_total counter\n\
+inference_bridge_model_unloads_total {}\n\
+# HELP inference_bridge_backend_restarts_total Managed backend restarts.\n\
+# TYPE inference_bridge_backend_restarts_total counter\n\
+inference_bridge_backend_restarts_total {}\n\
+# HELP inference_bridge_last_decode_tokens_per_second Decode throughput for the last completed request.\n\
+# TYPE inference_bridge_last_decode_tokens_per_second gauge\n\
+inference_bridge_last_decode_tokens_per_second{{model=\"{model}\"}} {decode_rate}\n\
+# HELP inference_bridge_last_prompt_tokens_per_second Prompt processing throughput for the last completed request.\n\
+# TYPE inference_bridge_last_prompt_tokens_per_second gauge\n\
+inference_bridge_last_prompt_tokens_per_second{{model=\"{model}\"}} {prompt_rate}\n\
+# HELP inference_bridge_last_request_duration_seconds End-to-end duration of the last completed request.\n\
+# TYPE inference_bridge_last_request_duration_seconds gauge\n\
+inference_bridge_last_request_duration_seconds{{model=\"{model}\"}} {latency}\n",
+        s.cumulative_metrics.total_requests,
+        s.cumulative_metrics.total_errors,
+        s.cumulative_metrics.total_cancellations,
+        s.cumulative_metrics.total_model_loads,
+        s.cumulative_metrics.total_model_unloads,
+        s.cumulative_metrics.backend_restart_count,
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 #[derive(serde::Serialize)]

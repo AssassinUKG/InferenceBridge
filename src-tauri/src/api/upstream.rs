@@ -73,6 +73,14 @@ pub async fn proxy_json_to_openai_provider(
         .to_string();
     let generation = crate::state::begin_api_generation(&state, model).await;
     let request_id = generation.request_id.clone();
+    crate::state::capture_live_stream_request_for_request(
+        &state,
+        &request_id,
+        "POST",
+        &format!("/v1{}", endpoint),
+        &body,
+    )
+    .await;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))

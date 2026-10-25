@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Bell, LoaderCircle, Play, Square, X } from "lucide-react";
+import { Activity, AlertTriangle, Archive, Bell, Brain, CheckCircle2, CircleDot, Columns3, Copy, Download, FileText, GitBranch, ListTree, LoaderCircle, MessageSquare, Network, Play, Search, ShieldCheck, Square, Terminal, Wrench, X } from "lucide-react";
 import { useModel } from "./hooks/useModel";
 import { useSession } from "./hooks/useSession";
 import { useChat } from "./hooks/useChat";
@@ -14,7 +14,7 @@ import { Button, IconButton } from "./components/ui/Controls";
 import { ChatPanel } from "./components/Chat/ChatPanel";
 import { ModelLoadDialog, ModelSelector, type LoadDialogMode } from "./components/Model/ModelSelector";
 import { RichModelPicker } from "./components/Model/RichModelPicker";
-import { ModelArtwork, modelDisplayName } from "./components/Model/modelPresentation";
+import { ModelArtwork } from "./components/Model/modelPresentation";
 import { SettingsPanel } from "./components/Model/SettingsPanel";
 import { ContextPanel } from "./components/Context/ContextPanel";
 import { DebugInspector } from "./components/Debug/DebugInspector";
@@ -31,12 +31,24 @@ import {
   activeLiveStream,
   applyLiveStreamDelta,
   appendLiveStreamDelta,
+  compareLiveStreams,
   isLiveStreamRunningStatus,
+  isRedactedLiveStreamArchive,
   formatLiveStreamTranscript,
   liveStreamInputText,
   liveStreamLogLevel,
   liveStreamLogSource,
+  liveStreamSummary,
   liveStreamTerminalRows,
+  liveStreamToolCalls,
+  liveStreamTraceNodes,
+  mergeLiveStreamArchive,
+  parseLiveStreamArchive,
+  redactLiveStreamForArchive,
+  LIVE_STREAM_ARCHIVE_LIMIT,
+  LIVE_STREAM_ARCHIVE_VERSION,
+  type LiveStreamTraceKind,
+  type LiveStreamTraceNode,
   reconcileLiveStreams,
   tailLiveStream,
   upsertLiveStream,
@@ -93,6 +105,7 @@ interface ModelLoadRequest {
   model: ModelInfo;
   mode: LoadDialogMode;
   returnFocus: HTMLElement | null;
+  safeMode?: boolean;
 }
 
 type UiNoticeInput = Omit<UiNotice, "id">;
@@ -317,7 +330,7 @@ function NotificationCenter({
               </button>
             )}
           </div>
-          <div className="max-h-[420px] overflow-y-auto">
+          <div className="ib-scroll-region max-h-[420px] overflow-y-auto">
             {notices.length === 0 ? (
               <div className="px-3 py-8 text-sm" style={{ color: "var(--text-2)" }}>Downloads, API actions, and runtime events will collect here.</div>
             ) : (
@@ -463,7 +476,7 @@ function LiveStreamFeed({ snapshot }: { snapshot: LiveStreamSnapshot | null }) {
       </div>
       <pre
         ref={outputRef}
-        className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words px-3 py-3 font-mono text-xs leading-5"
+        className="ib-scroll-region min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words px-3 py-3 font-mono text-xs leading-5"
         style={{ color: output ? "var(--text-0)" : "var(--text-2)", background: "var(--bg)" }}
       >
         {output || "No stream output captured yet. Start a chat/API completion and this pane will fill live."}
@@ -475,6 +488,18 @@ function LiveStreamFeed({ snapshot }: { snapshot: LiveStreamSnapshot | null }) {
 void LiveStreamFeed;
 
 type LiveStreamViewMode = "log" | "visible" | "reasoning" | "events" | "full" | "json";
+type LogsWorkspaceView = "trace" | "timeline" | "compare" | "terminal";
+
+const LOGS_ARCHIVE_ENABLED_KEY = "inferencebridge.logs.archive.enabled.v1";
+const LOGS_ARCHIVE_STORAGE_KEY = "inferencebridge.logs.archive.v1";
+
+function readLogsArchive() {
+  try {
+    return parseLiveStreamArchive(window.localStorage.getItem(LOGS_ARCHIVE_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
 
 function LiveStreamFeedV2({
   snapshot,
@@ -483,14 +508,27 @@ function LiveStreamFeedV2({
   snapshot: LiveStreamSnapshot | null;
   snapshots?: LiveStreamSnapshot[];
 }) {
-  const [streams, setStreams] = useState<LiveStreamSnapshot[]>(() =>
-    snapshots.length > 0 ? snapshots : snapshot ? [snapshot] : []
-  );
+  const [streams, setStreams] = useState<LiveStreamSnapshot[]>(() => {
+    const live = snapshots.length > 0 ? snapshots : snapshot ? [snapshot] : [];
+    return mergeLiveStreamArchive(readLogsArchive(), live);
+  });
+  const [workspaceView, setWorkspaceView] = useState<LogsWorkspaceView>("trace");
   const [mode, setMode] = useState<LiveStreamViewMode>("log");
   const [showHistory, setShowHistory] = useState(true);
   const [query, setQuery] = useState("");
   const [expandOverride, setExpandOverride] = useState<Record<string, boolean>>({});
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(
+    snapshot?.request_id ?? snapshots[snapshots.length - 1]?.request_id ?? null,
+  );
   const [followLive, setFollowLive] = useState(true);
+  const [archiveEnabled, setArchiveEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem(LOGS_ARCHIVE_ENABLED_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [archiveError, setArchiveError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const outputRef = useRef<HTMLDivElement | null>(null);
 
@@ -511,6 +549,11 @@ function LiveStreamFeedV2({
       })
     );
     cleanups.push(
+      listen<LiveStreamSnapshot>("llm-stream-update", (event) => {
+        setStreams((current) => upsertLiveStream(current, event.payload));
+      })
+    );
+    cleanups.push(
       listen<LiveStreamDelta>("llm-stream-delta", (event) => {
         setStreams((current) => applyLiveStreamDelta(current, event.payload));
       })
@@ -525,9 +568,43 @@ function LiveStreamFeedV2({
     };
   }, []);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LOGS_ARCHIVE_ENABLED_KEY, String(archiveEnabled));
+      if (!archiveEnabled) {
+        setArchiveError("");
+        return;
+      }
+      const archived = streams
+        .filter((stream) => !isLiveStreamRunningStatus(stream.status) || isRedactedLiveStreamArchive(stream))
+        .map(redactLiveStreamForArchive)
+        .slice(-LIVE_STREAM_ARCHIVE_LIMIT);
+      window.localStorage.setItem(LOGS_ARCHIVE_STORAGE_KEY, JSON.stringify({
+        version: LIVE_STREAM_ARCHIVE_VERSION,
+        streams: archived,
+      }));
+      setArchiveError("");
+    } catch (error) {
+      setArchiveError(error instanceof Error ? error.message : String(error));
+    }
+  }, [archiveEnabled, streams]);
+
   const active = activeLiveStream(streams);
   const latestCompletedOrActive = active ?? streams[streams.length - 1] ?? null;
   const isRunning = !!active;
+
+  useEffect(() => {
+    if (active?.request_id) setSelectedRequestId(active.request_id);
+  }, [active?.request_id]);
+
+  useEffect(() => {
+    if (active) return;
+    setSelectedRequestId((current) =>
+      current && streams.some((stream) => stream.request_id === current)
+        ? current
+        : streams[streams.length - 1]?.request_id ?? null,
+    );
+  }, [active, streams.length, streams[streams.length - 1]?.request_id]);
 
   useEffect(() => {
     if (!active) return;
@@ -588,168 +665,594 @@ function LiveStreamFeedV2({
       ...current,
       [stream.request_id]: !isExpanded(stream),
     }));
+  const selectedStream = visibleStreams.find((stream) => stream.request_id === selectedRequestId)
+    ?? visibleStreams[visibleStreams.length - 1]
+    ?? null;
+  const aggregate = visibleStreams.reduce(
+    (totals, stream) => {
+      const summary = liveStreamSummary(stream);
+      totals.events += summary.eventCount;
+      totals.tools += summary.toolCount;
+      totals.files += summary.fileCount;
+      totals.errors += summary.errorCount;
+      totals.output += summary.outputCharacters;
+      return totals;
+    },
+    { events: 0, tools: 0, files: 0, errors: 0, output: 0 },
+  );
+  const archivedCount = streams.filter(isRedactedLiveStreamArchive).length;
+  const clearLogHistory = () => {
+    try {
+      window.localStorage.removeItem(LOGS_ARCHIVE_STORAGE_KEY);
+    } catch {
+      // The in-memory history can still be cleared if WebView storage is unavailable.
+    }
+    setStreams([]);
+    setSelectedRequestId(null);
+  };
 
   return (
-    <section className="flex h-full min-h-0 flex-col" style={{ background: "var(--surface-1)" }}>
-      <div
-        className="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2"
-        style={{ borderBottom: "1px solid var(--border)" }}
-      >
-        <span
-          className={`h-2 w-2 rounded-full ${isRunning ? "animate-pulse" : ""}`}
-          style={{ background: isRunning ? "#34d399" : latestCompletedOrActive ? "#64748b" : "#6b7280" }}
-        />
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-xs font-semibold uppercase tracking-[0.16em]" style={{ color: "var(--text-2)" }}>
-            Live LLM Streams
-          </div>
-          <div className="truncate text-xs" style={{ color: "var(--text-1)" }}>
-            {active
-              ? `${streams.length} captured - generating ${formatLiveElapsed(active.started_at, nowMs)} - ${active.events.length === 0 ? "waiting for first token" : `${active.events.length} live events`}`
-              : latestCompletedOrActive
-              ? `${streams.length} captured - latest ${latestCompletedOrActive.status} - ${formatLiveDateTime(latestCompletedOrActive.started_at)}`
-              : "Waiting for the next generation."}
+    <section className="ib-logs-workspace flex h-full min-h-0 flex-col" data-testid="logs-workspace">
+      <header className="ib-logs-header shrink-0">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <span className={`ib-logs-live-orb ${isRunning ? "is-live" : ""}`} aria-hidden="true" />
+          <div className="min-w-0">
+            <div className="truncate text-xs font-semibold uppercase tracking-[0.18em]" style={{ color: "var(--text-1)" }}>
+              Inference trace explorer
+            </div>
+            <div className="truncate text-[11px]" style={{ color: "var(--text-2)" }}>
+              {active
+                ? `Live · ${formatLiveElapsed(active.started_at, nowMs)} · ${active.events.length || "waiting for first"} event${active.events.length === 1 ? "" : "s"}`
+                : latestCompletedOrActive
+                  ? `Latest ${latestCompletedOrActive.status} · ${formatLiveDateTime(latestCompletedOrActive.started_at)}`
+                  : "Waiting for the next generation"}
+            </div>
           </div>
         </div>
-        {active && (
-          <button
-            onClick={() => setFollowLive((value) => !value)}
-            className="rounded px-2 py-1 text-xs"
-            style={{
-              background: followLive ? "rgba(52,211,153,0.1)" : "var(--surface-2)",
-              border: followLive ? "1px solid rgba(52,211,153,0.25)" : "1px solid var(--border)",
-              color: followLive ? "#34d399" : "var(--text-1)",
-            }}
-            title={followLive ? "Pause automatic scrolling" : "Resume automatic scrolling"}
-          >
-            {followLive ? "Following live" : "Resume live"}
+        <div className="ib-logs-stat-strip" aria-label="Visible log totals">
+          <LogMetric label="Requests" value={visibleStreams.length} tone="neutral" />
+          <LogMetric label="Events" value={aggregate.events} tone="info" />
+          <LogMetric label="Tools" value={aggregate.tools} tone="tool" />
+          <LogMetric label="Files" value={aggregate.files} tone="file" />
+          <LogMetric label="Errors" value={aggregate.errors} tone={aggregate.errors ? "error" : "neutral"} />
+        </div>
+        <div className="ib-logs-toolbar">
+          <div className="ib-logs-view-switcher" role="tablist" aria-label="Log explorer view">
+            {([
+              ["trace", Network, "Trace map"],
+              ["timeline", ListTree, "Timeline"],
+              ["compare", Columns3, "Compare"],
+              ["terminal", Terminal, "Terminal"],
+            ] as const).map(([id, Icon, label]) => (
+              <button key={id} type="button" role="tab" aria-selected={workspaceView === id} className={workspaceView === id ? "is-active" : ""} onClick={() => setWorkspaceView(id)} title={`${label} view`}>
+                <Icon size={13} />
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="ib-logs-search">
+            <Search size={13} aria-hidden="true" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Request, model, source or tool…" aria-label="Filter inference traces" />
+          </label>
+          <button type="button" className={`ib-logs-tool-button ${showHistory ? "is-active" : ""}`} onClick={() => setShowHistory((value) => !value)} title="Toggle complete history or latest request only">
+            <GitBranch size={13} /> {showHistory ? "History" : "Latest"}
           </button>
-        )}
-        <input
-          type="text"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Filter streams..."
-          className="w-[150px] rounded px-2 py-1 text-xs outline-none"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-0)" }}
-        />
-        <button
-          onClick={() => setShowHistory((value) => !value)}
-          className="rounded px-2 py-1 text-xs"
-          style={{
-            background: showHistory ? "var(--surface-2)" : "transparent",
-            border: "1px solid var(--border)",
-            color: showHistory ? "var(--text-0)" : "var(--text-1)",
+          {active && (
+            <button type="button" className={`ib-logs-tool-button ${followLive ? "is-live" : ""}`} onClick={() => setFollowLive((value) => !value)} title={followLive ? "Pause automatic scrolling" : "Resume automatic scrolling"}>
+              <Activity size={13} /> {followLive ? "Following" : "Resume"}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`ib-logs-tool-button ${archiveEnabled ? "is-secure" : ""}`}
+            onClick={() => setArchiveEnabled((value) => !value)}
+            title={archiveEnabled
+              ? `Redacted archive enabled. ${archivedCount} archived request${archivedCount === 1 ? "" : "s"}; raw prompts, outputs, reasoning, paths and payloads are never stored.`
+              : "Enable the local redacted archive. Raw prompts, outputs, reasoning, paths and payloads will not be stored."}
+          >
+            {archiveEnabled ? <ShieldCheck size={13} /> : <Archive size={13} />}
+            Archive {archiveEnabled ? "on" : "off"}
+          </button>
+          {workspaceView === "terminal" && (
+            <div className="ib-logs-output-modes" aria-label="Terminal output mode">
+              {(["log", "visible", "reasoning", "events", "full", "json"] as const).map((item) => (
+                <button key={item} type="button" className={mode === item ? "is-active" : ""} onClick={() => setMode(item)}>
+                  {item === "log" ? "Clean" : item === "full" ? "Raw" : item === "visible" ? "Text" : item === "reasoning" ? "Think" : item === "events" ? "Events" : "JSON"}
+                </button>
+              ))}
+            </div>
+          )}
+          <button type="button" className="ib-logs-tool-button" onClick={() => void navigator.clipboard.writeText(copyOutput)} title="Copy the visible log selection">
+            <Copy size={13} /> Copy
+          </button>
+          <button type="button" className="ib-logs-tool-button" onClick={() => downloadLiveStreamExport(visibleStreams)} disabled={visibleStreams.length === 0} title="Export visible requests as structured JSON">
+            <Download size={13} /> Export
+          </button>
+          <button type="button" className="ib-logs-tool-button" onClick={clearLogHistory} disabled={streams.length === 0} title="Clear in-memory history and the local redacted archive">
+            <X size={13} /> Clear
+          </button>
+          {archiveError && <span className="ib-logs-archive-error" title={archiveError}>Archive unavailable</span>}
+        </div>
+      </header>
+
+      {visibleStreams.length === 0 ? (
+        <LogsEmptyState filtered={Boolean(q)} />
+      ) : workspaceView === "trace" ? (
+        <LiveTraceExplorer streams={visibleStreams} selectedStream={selectedStream} onSelectStream={setSelectedRequestId} nowMs={nowMs} />
+      ) : workspaceView === "timeline" ? (
+        <LiveStreamTimeline streams={visibleStreams} selectedRequestId={selectedStream?.request_id ?? null} onSelectStream={setSelectedRequestId} />
+      ) : workspaceView === "compare" ? (
+        <LiveStreamComparison streams={visibleStreams} />
+      ) : (
+        <div
+          ref={outputRef}
+          className="ib-live-log-terminal ib-scroll-region min-h-0 flex-1 overflow-auto"
+          onScroll={(event) => {
+            if (!active) return;
+            const node = event.currentTarget;
+            const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
+            setFollowLive(distanceFromBottom <= 32);
           }}
         >
-          {showHistory ? "History" : "Latest"}
-        </button>
-        {(["log", "visible", "reasoning", "events", "full", "json"] as const).map((item) => (
-          <button
-            key={item}
-            onClick={() => setMode(item)}
-            className="rounded px-2 py-1 text-xs"
-            style={{
-              background: mode === item ? "var(--surface-2)" : "transparent",
-              border: mode === item ? "1px solid var(--border)" : "1px solid transparent",
-              color: mode === item ? "var(--text-0)" : "var(--text-1)",
-            }}
-          >
-            {item === "log" ? "Log" : item === "full" ? "Raw" : item === "visible" ? "Text" : item === "reasoning" ? "Think" : item === "events" ? "Events" : "JSON"}
-          </button>
-        ))}
-        <button
-          onClick={() => navigator.clipboard.writeText(copyOutput)}
-          className="rounded px-2 py-1 text-xs"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}
-        >
-          Copy
-        </button>
-        <button
-          onClick={() => setStreams([])}
-          disabled={streams.length === 0}
-          className="rounded px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-40"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}
-        >
-          Clear
-        </button>
-      </div>
-      <div
-        ref={outputRef}
-        className="ib-live-log-terminal min-h-0 flex-1 overflow-auto"
-        onScroll={(event) => {
-          if (!active) return;
-          const node = event.currentTarget;
-          const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
-          setFollowLive(distanceFromBottom <= 32);
-        }}
-      >
-        {visibleStreams.length === 0 ? (
-          <div className="px-3 py-3 font-mono text-xs leading-5" style={{ color: "var(--text-2)" }}>
-            {q
-              ? "No streams match the filter."
-              : "No stream output captured yet. Start a chat/API completion and this pane will fill live."}
-          </div>
-        ) : (
           <div className="ib-live-log-streams">
             {visibleStreams.map((stream) => {
-              const output = liveStreamOutput(stream, mode);
-              const running = isLiveStreamRunningStatus(stream.status);
-              const waitingForFirstToken = running && stream.events.length === 0;
-              const completedAt = liveCompletedAt(stream);
-              const expanded = isExpanded(stream);
-              const level = liveStreamLogLevel(stream.status);
-              return (
-                <article
-                  key={stream.request_id}
-                  className={`ib-live-log-section ${running ? "is-running" : ""}`}
-                >
-                  <div
-                    onClick={() => toggleExpanded(stream)}
-                    className="ib-live-log-line"
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={expanded}
-                    onKeyDown={(event) => {
+                const output = liveStreamOutput(stream, mode);
+                const running = isLiveStreamRunningStatus(stream.status);
+                const waitingForFirstToken = running && stream.events.length === 0;
+                const completedAt = liveCompletedAt(stream);
+                const expanded = isExpanded(stream);
+                const level = liveStreamLogLevel(stream.status);
+                return (
+                  <article key={stream.request_id} className={`ib-live-log-section ${running ? "is-running" : ""}`}>
+                    <div onClick={() => toggleExpanded(stream)} className="ib-live-log-line" role="button" tabIndex={0} aria-expanded={expanded} onKeyDown={(event) => {
                       if (event.key === "Enter" || event.key === " ") {
                         event.preventDefault();
                         toggleExpanded(stream);
                       }
-                    }}
-                  >
-                    <span className="ib-live-log-time">{formatLiveDateTime(stream.started_at)}</span>
-                    <span className={`ib-live-log-level is-${level.toLowerCase()}`}>[{level}]</span>
-                    <span className="ib-live-log-source">[{liveStreamLogSource(stream.source)}]</span>
-                    <span className="ib-live-log-arrow">-&gt;</span>
-                    <span className="ib-live-log-model">{stream.model}</span>
-                    <span className="ib-live-log-status">{stream.status}</span>
-                    <span className="ib-live-log-request" title={stream.request_id}>{shortLiveRequestId(stream.request_id)}</span>
-                    {running && (
-                      <span className="ib-live-log-live-detail">
-                        {waitingForFirstToken
-                          ? `waiting for first token - ${formatLiveElapsed(stream.started_at, nowMs)}`
-                          : `live - ${stream.events.length} events - ${formatLiveElapsed(stream.started_at, nowMs)}`}
-                      </span>
-                    )}
-                    {completedAt && <span className="ib-live-log-completed">done {formatLiveDateTime(completedAt)}</span>}
-                    <span className="ib-live-log-chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
-                  </div>
-                  {expanded && (
-                    <LiveStreamOutputView
-                      stream={stream}
-                      mode={mode}
-                      output={output}
-                      fallback={emptyLiveStreamMessage(mode, stream, nowMs)}
-                    />
-                  )}
-                </article>
-              );
-            })}
+                    }}>
+                      <span className="ib-live-log-time">{formatLiveDateTime(stream.started_at)}</span>
+                      <span className={`ib-live-log-level is-${level.toLowerCase()}`}>[{level}]</span>
+                      <span className="ib-live-log-source">[{liveStreamLogSource(stream.source)}]</span>
+                      <span className="ib-live-log-arrow">-&gt;</span>
+                      <span className="ib-live-log-model">{stream.model}</span>
+                      <span className="ib-live-log-status">{stream.status}</span>
+                      <span className="ib-live-log-request" title={stream.request_id}>{shortLiveRequestId(stream.request_id)}</span>
+                      {running && <span className="ib-live-log-live-detail">{waitingForFirstToken ? `waiting for first token - ${formatLiveElapsed(stream.started_at, nowMs)}` : `live - ${stream.events.length} events - ${formatLiveElapsed(stream.started_at, nowMs)}`}</span>}
+                      {completedAt && <span className="ib-live-log-completed">done {formatLiveDateTime(completedAt)}</span>}
+                      <span className="ib-live-log-chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+                    </div>
+                    {expanded && <LiveStreamOutputView stream={stream} mode={mode} output={output} fallback={emptyLiveStreamMessage(mode, stream, nowMs)} />}
+                  </article>
+                );
+              })}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </section>
   );
+}
+
+function LogMetric({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: number;
+  tone: "neutral" | "info" | "tool" | "file" | "error";
+}) {
+  return (
+    <div className={`ib-logs-metric is-${tone}`} title={`${label}: ${value.toLocaleString()}`}>
+      <span>{label}</span>
+      <strong>{value.toLocaleString()}</strong>
+    </div>
+  );
+}
+
+function LogsEmptyState({ filtered }: { filtered: boolean }) {
+  return (
+    <div className="flex min-h-0 flex-1 items-center justify-center p-8" data-testid="logs-empty-state">
+      <div className="max-w-md text-center">
+        <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-2)" }}>
+          {filtered ? <Search size={22} /> : <Network size={22} />}
+        </span>
+        <h3 className="mt-4 text-sm font-semibold" style={{ color: "var(--text-0)" }}>{filtered ? "No matching traces" : "Trace explorer is ready"}</h3>
+        <p className="mt-2 text-xs leading-5" style={{ color: "var(--text-2)" }}>
+          {filtered ? "Try a request ID, model name, source, or tool name." : "Start a chat or API completion. Prompt, reasoning, tools, files, output, and errors will appear here as one connected request graph."}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+interface PositionedTraceNode extends LiveStreamTraceNode {
+  x: number;
+  y: number;
+}
+
+function positionTraceNodes(nodes: LiveStreamTraceNode[]): PositionedTraceNode[] {
+  const root = nodes.find((node) => node.kind === "request");
+  if (!root) return [];
+  const positioned = new Map<string, PositionedTraceNode>();
+  positioned.set(root.id, { ...root, x: 380, y: 245 });
+  const primary = nodes.filter((node) => node.parentId === root.id);
+  primary.forEach((node, index) => {
+    const angle = -Math.PI / 2 + (index / Math.max(primary.length, 1)) * Math.PI * 2;
+    positioned.set(node.id, {
+      ...node,
+      x: 380 + Math.cos(angle) * 235,
+      y: 245 + Math.sin(angle) * 155,
+    });
+  });
+  const children = nodes.filter((node) => node.parentId && node.parentId !== root.id);
+  const siblingsByParent = new Map<string, LiveStreamTraceNode[]>();
+  children.forEach((node) => {
+    const key = node.parentId ?? root.id;
+    siblingsByParent.set(key, [...(siblingsByParent.get(key) ?? []), node]);
+  });
+  children.forEach((node) => {
+    const parent = positioned.get(node.parentId ?? root.id) ?? positioned.get(root.id)!;
+    const siblings = siblingsByParent.get(node.parentId ?? root.id) ?? [node];
+    const index = siblings.findIndex((item) => item.id === node.id);
+    const parentAngle = Math.atan2(parent.y - 245, parent.x - 380);
+    const spread = (index - (siblings.length - 1) / 2) * 0.18;
+    positioned.set(node.id, {
+      ...node,
+      x: Math.max(70, Math.min(690, 380 + Math.cos(parentAngle + spread) * 320)),
+      y: Math.max(42, Math.min(458, 245 + Math.sin(parentAngle + spread) * 218)),
+    });
+  });
+  return nodes.flatMap((node) => positioned.get(node.id) ?? []);
+}
+
+function traceKindLabel(kind: LiveStreamTraceKind) {
+  if (kind === "reasoning") return "THINK";
+  return kind.toUpperCase();
+}
+
+function TraceKindIcon({ kind, size = 14 }: { kind: LiveStreamTraceKind; size?: number }) {
+  if (kind === "request") return <CircleDot size={size} />;
+  if (kind === "model") return <Activity size={size} />;
+  if (kind === "input") return <MessageSquare size={size} />;
+  if (kind === "reasoning") return <Brain size={size} />;
+  if (kind === "tool") return <Wrench size={size} />;
+  if (kind === "result") return <CheckCircle2 size={size} />;
+  if (kind === "file") return <FileText size={size} />;
+  if (kind === "error") return <AlertTriangle size={size} />;
+  return <Terminal size={size} />;
+}
+
+function LiveTraceExplorer({
+  streams,
+  selectedStream,
+  onSelectStream,
+  nowMs,
+}: {
+  streams: LiveStreamSnapshot[];
+  selectedStream: LiveStreamSnapshot | null;
+  onSelectStream: (requestId: string) => void;
+  nowMs: number;
+}) {
+  const nodes = selectedStream ? liveStreamTraceNodes(selectedStream) : [];
+  const positionedNodes = positionTraceNodes(nodes.slice(0, 24));
+  const rootNode = nodes.find((node) => node.kind === "request") ?? null;
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(rootNode?.id ?? null);
+
+  useEffect(() => {
+    setSelectedNodeId(rootNode?.id ?? null);
+  }, [selectedStream?.request_id, rootNode?.id]);
+
+  const selectedNode = nodes.find((node) => node.id === selectedNodeId) ?? rootNode;
+  const positions = new Map(positionedNodes.map((node) => [node.id, node]));
+  const summary = selectedStream ? liveStreamSummary(selectedStream) : null;
+  const toolCalls = selectedStream ? liveStreamToolCalls(selectedStream) : [];
+  const prompt = selectedStream ? liveStreamInputText(selectedStream) : "";
+  const running = selectedStream ? isLiveStreamRunningStatus(selectedStream.status) : false;
+
+  return (
+    <div className="ib-trace-explorer min-h-0 flex-1" data-testid="logs-spider-view">
+      <aside className="ib-trace-request-rail" aria-label="Captured requests">
+        <div className="ib-trace-pane-title"><GitBranch size={13} /> Requests <span>{streams.length}</span></div>
+        <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto p-2">
+          {[...streams].reverse().map((stream) => {
+            const itemSummary = liveStreamSummary(stream);
+            const selected = stream.request_id === selectedStream?.request_id;
+            const itemRunning = isLiveStreamRunningStatus(stream.status);
+            return (
+              <button key={stream.request_id} type="button" className={`ib-trace-request-card ${selected ? "is-selected" : ""}`} onClick={() => onSelectStream(stream.request_id)} title={stream.request_id}>
+                <span className={`ib-trace-request-status ${itemRunning ? "is-live" : stream.status === "error" ? "is-error" : ""}`} />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center justify-between gap-2">
+                    <strong className="truncate">{shortLiveRequestId(stream.request_id)}</strong>
+                    <time>{formatLiveDateTime(stream.started_at)}</time>
+                  </span>
+                  <span className="mt-1 block truncate">{stream.model}</span>
+                  <span className="mt-2 flex flex-wrap gap-1.5">
+                    <small>{itemSummary.eventCount} events</small>
+                    {itemSummary.toolCount > 0 && <small className="is-tool">{itemSummary.toolCount} tools</small>}
+                    {itemSummary.fileCount > 0 && <small className="is-file">{itemSummary.fileCount} files</small>}
+                    {itemSummary.errorCount > 0 && <small className="is-error">{itemSummary.errorCount} errors</small>}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      <main className="ib-trace-map-pane min-w-0">
+        <div className="ib-trace-pane-title">
+          <Network size={13} /> Exploded request map
+          {selectedStream && <span>{nodes.length > positionedNodes.length ? `${positionedNodes.length}/${nodes.length} nodes` : `${nodes.length} nodes`}</span>}
+        </div>
+        <div className="relative min-h-0 flex-1 overflow-hidden">
+          <svg className="ib-trace-map" viewBox="0 0 760 500" role="img" aria-label="Request spider trace showing model, prompt, reasoning, tools, files, output and errors">
+            <defs>
+              <radialGradient id="ib-trace-map-glow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#34d399" stopOpacity="0.10" />
+                <stop offset="100%" stopColor="#34d399" stopOpacity="0" />
+              </radialGradient>
+            </defs>
+            <circle cx="380" cy="245" r="205" fill="url(#ib-trace-map-glow)" />
+            <circle className="ib-trace-orbit" cx="380" cy="245" r="155" />
+            <circle className="ib-trace-orbit is-outer" cx="380" cy="245" r="220" />
+            {positionedNodes.filter((node) => node.parentId).map((node) => {
+              const parent = positions.get(node.parentId ?? "");
+              if (!parent) return null;
+              return <line key={`edge:${node.id}`} className={`ib-trace-edge is-${node.kind}`} x1={parent.x} y1={parent.y} x2={node.x} y2={node.y} />;
+            })}
+            {positionedNodes.map((node) => {
+              const selected = node.id === selectedNode?.id;
+              const width = node.kind === "request" ? 154 : node.kind === "file" ? 118 : 138;
+              const height = node.kind === "request" ? 62 : 50;
+              return (
+                <g key={node.id} className={`ib-trace-node is-${node.kind} ${selected ? "is-selected" : ""}`} role="button" tabIndex={0} aria-label={`${node.label}: ${node.detail}`} onClick={() => setSelectedNodeId(node.id)} onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setSelectedNodeId(node.id);
+                  }
+                }}>
+                  <rect x={node.x - width / 2} y={node.y - height / 2} width={width} height={height} rx="8" />
+                  <text className="ib-trace-node-kind" x={node.x} y={node.y - 8} textAnchor="middle">{traceKindLabel(node.kind)}</text>
+                  <text className="ib-trace-node-label" x={node.x} y={node.y + 10} textAnchor="middle">{node.label.length > 19 ? `${node.label.slice(0, 18)}…` : node.label}</text>
+                  {node.kind === "request" && <text className="ib-trace-node-detail" x={node.x} y={node.y + 25} textAnchor="middle">{shortLiveRequestId(node.detail)}</text>}
+                </g>
+              );
+            })}
+          </svg>
+          {running && <div className="ib-trace-live-badge"><span /> Live · {formatLiveElapsed(selectedStream?.started_at ?? "", nowMs)}</div>}
+        </div>
+      </main>
+
+      <aside className="ib-trace-inspector">
+        <div className="ib-trace-pane-title"><ListTree size={13} /> Inspector</div>
+        {selectedStream && selectedNode && summary ? (
+          <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto p-3">
+            <div className={`ib-trace-inspector-heading is-${selectedNode.kind}`}>
+              <span><TraceKindIcon kind={selectedNode.kind} size={16} /></span>
+              <div className="min-w-0 flex-1"><small>{traceKindLabel(selectedNode.kind)}</small><strong className="truncate">{selectedNode.label}</strong></div>
+              <button type="button" onClick={() => void navigator.clipboard.writeText(selectedNode.detail)} title="Copy selected node"><Copy size={13} /></button>
+            </div>
+            <dl className="ib-trace-facts">
+              <div><dt>Status</dt><dd>{selectedStream.status}</dd></div>
+              <div><dt>Source</dt><dd>{liveStreamLogSource(selectedStream.source)}</dd></div>
+              <div><dt>Started</dt><dd>{formatLiveDateTime(selectedStream.started_at)}</dd></div>
+              <div><dt>Events</dt><dd>{summary.eventCount}</dd></div>
+              <div><dt>Output</dt><dd>{summary.outputCharacters.toLocaleString()} chars</dd></div>
+              <div><dt>Tools / files</dt><dd>{summary.toolCount} / {summary.fileCount}</dd></div>
+            </dl>
+            <InspectorBlock title={selectedNode.kind === "request" ? "Request ID" : "Node detail"} text={selectedNode.detail} />
+            {selectedNode.kind === "request" && (selectedStream.request_data
+              ? <InspectorBlock key={`request-data:${selectedStream.request_id}`} title="Request data · redacted preview" text={selectedStream.request_data} />
+              : <section className="ib-trace-inspector-block"><h4>Request data</h4><p className="ib-trace-unavailable">{isRedactedLiveStreamArchive(selectedStream) ? "Request body removed from saved history for privacy." : "Request body was not captured for this trace. New API requests will show it here."}</p></section>)}
+            {selectedNode.kind === "request" && prompt && <InspectorBlock title="Prompt" text={prompt} />}
+            {selectedNode.kind === "request" && toolCalls.length > 0 && (
+              <section className="ib-trace-inspector-block">
+                <h4>Reconstructed tools</h4>
+                {toolCalls.map((call) => (
+                  <div className={`ib-trace-tool-summary is-${call.status}`} key={call.id}>
+                    <strong>
+                      {call.status === "completed" ? <CheckCircle2 size={12} /> : call.status === "failed" ? <AlertTriangle size={12} /> : <Wrench size={12} />}
+                      {call.name}
+                      <span>{call.status}{call.durationMs == null ? "" : ` · ${call.durationMs.toLocaleString()} ms`}</span>
+                    </strong>
+                    <code>{call.argumentsValue == null ? call.argumentsText || "No arguments" : JSON.stringify(call.argumentsValue, null, 2)}</code>
+                    {call.resultText && <details><summary>Result</summary><code>{call.resultText}</code></details>}
+                  </div>
+                ))}
+              </section>
+            )}
+            {selectedNode.kind === "request" && selectedStream.reasoning_output.trim() && <InspectorBlock title="Reasoning" text={selectedStream.reasoning_output} collapsible />}
+            {selectedNode.kind === "request" && (selectedStream.visible_output.trim() || bufferedVisibleText(selectedStream)) && <InspectorBlock title="Visible output" text={selectedStream.visible_output.trim() || bufferedVisibleText(selectedStream)} />}
+          </div>
+        ) : <div className="p-4 text-xs" style={{ color: "var(--text-2)" }}>Select a request or node to inspect it.</div>}
+      </aside>
+    </div>
+  );
+}
+
+function InspectorBlock({ title, text, collapsible = false }: { title: string; text: string; collapsible?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const clipped = text.length > 4_000 && !expanded;
+  const content = <>
+    <pre>{clipped ? `${text.slice(0, 4_000)}\n… ${text.length - 4_000} more characters` : text}</pre>
+    {text.length > 4_000 && <button type="button" className="ib-trace-show-more" onClick={() => setExpanded((value) => !value)}>{expanded ? "Show less" : `Show all ${text.length.toLocaleString()} characters`}</button>}
+  </>;
+  if (collapsible) {
+    return <details className="ib-trace-inspector-block"><summary>{title}</summary>{content}</details>;
+  }
+  return <section className="ib-trace-inspector-block"><h4>{title}</h4>{content}</section>;
+}
+
+function LiveStreamTimeline({
+  streams,
+  selectedRequestId,
+  onSelectStream,
+}: {
+  streams: LiveStreamSnapshot[];
+  selectedRequestId: string | null;
+  onSelectStream: (requestId: string) => void;
+}) {
+  const entries = streams.flatMap((stream) => liveStreamTraceNodes(stream)
+    .filter((node) => node.kind !== "request")
+    .map((node) => ({ stream, node })))
+    .sort((left, right) => left.node.timestamp.localeCompare(right.node.timestamp))
+    .slice(-300);
+  return (
+    <div className="ib-logs-timeline ib-scroll-region min-h-0 flex-1 overflow-y-auto" data-testid="logs-timeline-view">
+      <div className="mx-auto max-w-6xl px-5 py-4">
+        {entries.map(({ stream, node }) => (
+          <button key={`${stream.request_id}:${node.id}`} type="button" className={`ib-logs-timeline-row is-${node.kind} ${stream.request_id === selectedRequestId ? "is-selected" : ""}`} onClick={() => onSelectStream(stream.request_id)}>
+            <span className="ib-logs-timeline-time">{formatLiveDateTime(node.timestamp)}</span>
+            <span className="ib-logs-timeline-marker"><TraceKindIcon kind={node.kind} size={13} /></span>
+            <span className="min-w-0 text-left">
+              <span className="flex flex-wrap items-center gap-2"><strong>{node.label}</strong><small>{shortLiveRequestId(stream.request_id)}</small><small>{stream.model}</small></span>
+              <span className="mt-1 block truncate">{node.detail}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function LiveStreamComparison({ streams }: { streams: LiveStreamSnapshot[] }) {
+  const [leftId, setLeftId] = useState(() => streams.at(-2)?.request_id ?? streams.at(-1)?.request_id ?? "");
+  const [rightId, setRightId] = useState(() => streams.at(-1)?.request_id ?? "");
+
+  useEffect(() => {
+    setLeftId((current) => streams.some((stream) => stream.request_id === current)
+      ? current
+      : streams.at(-2)?.request_id ?? streams.at(-1)?.request_id ?? "");
+    setRightId((current) => streams.some((stream) => stream.request_id === current)
+      ? current
+      : streams.at(-1)?.request_id ?? "");
+  }, [streams]);
+
+  if (streams.length < 2) {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-8" data-testid="logs-compare-empty">
+        <div className="max-w-md text-center">
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-2)" }}><Columns3 size={22} /></span>
+          <h3 className="mt-4 text-sm font-semibold" style={{ color: "var(--text-0)" }}>Capture one more request</h3>
+          <p className="mt-2 text-xs leading-5" style={{ color: "var(--text-2)" }}>Comparison needs two traces. Enable the redacted archive if you want completed requests to remain available after restarting IB.</p>
+        </div>
+      </div>
+    );
+  }
+
+  const left = streams.find((stream) => stream.request_id === leftId) ?? streams.at(-2)!;
+  const right = streams.find((stream) => stream.request_id === rightId) ?? streams.at(-1)!;
+  const comparison = compareLiveStreams(left, right);
+  const metrics = [
+    ["Events", comparison.left.eventCount, comparison.right.eventCount, comparison.deltas.events],
+    ["Tools", comparison.left.toolCount, comparison.right.toolCount, comparison.deltas.tools],
+    ["Files", comparison.left.fileCount, comparison.right.fileCount, comparison.deltas.files],
+    ["Errors", comparison.left.errorCount, comparison.right.errorCount, comparison.deltas.errors],
+    ["Output chars", comparison.left.outputCharacters, comparison.right.outputCharacters, comparison.deltas.output],
+    ["Reasoning chars", comparison.left.reasoningCharacters, comparison.right.reasoningCharacters, comparison.deltas.reasoning],
+  ] as const;
+
+  return (
+    <div className="ib-logs-compare ib-scroll-region min-h-0 flex-1 overflow-y-auto" data-testid="logs-compare-view">
+      <div className="mx-auto max-w-7xl p-4">
+        <div className="ib-logs-compare-selectors">
+          <TraceComparisonSelector label="Baseline" value={left.request_id} streams={streams} onChange={setLeftId} />
+          <div className="ib-logs-compare-vs"><Columns3 size={16} /><span>versus</span></div>
+          <TraceComparisonSelector label="Candidate" value={right.request_id} streams={streams} onChange={setRightId} />
+        </div>
+
+        <div className="ib-logs-compare-headings">
+          <TraceComparisonHeading stream={left} />
+          <div aria-hidden="true" />
+          <TraceComparisonHeading stream={right} />
+        </div>
+
+        <section className="ib-logs-compare-metrics" aria-label="Trace metric comparison">
+          {metrics.map(([label, leftValue, rightValue, delta]) => (
+            <div className="ib-logs-compare-row" key={label}>
+              <strong>{leftValue.toLocaleString()}</strong>
+              <span>{label}<small className={delta > 0 ? "is-up" : delta < 0 ? "is-down" : ""}>{delta > 0 ? "+" : ""}{delta.toLocaleString()}</small></span>
+              <strong>{rightValue.toLocaleString()}</strong>
+            </div>
+          ))}
+        </section>
+
+        <div className="ib-logs-tool-diff-grid">
+          <ToolDiffCard title="Shared tools" tools={comparison.sharedTools} tone="shared" />
+          <ToolDiffCard title="Only in baseline" tools={comparison.removedTools} tone="removed" />
+          <ToolDiffCard title="Only in candidate" tools={comparison.addedTools} tone="added" />
+        </div>
+
+        {(isRedactedLiveStreamArchive(left) || isRedactedLiveStreamArchive(right)) && (
+          <div className="ib-logs-archive-note"><ShieldCheck size={14} /> Archived traces contain structural metadata and totals only. Prompts, model output, reasoning, file paths, arguments, and results remain redacted.</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TraceComparisonSelector({
+  label,
+  value,
+  streams,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  streams: LiveStreamSnapshot[];
+  onChange: (requestId: string) => void;
+}) {
+  return (
+    <label className="ib-logs-compare-selector">
+      <span>{label}</span>
+      <select value={value} onChange={(event) => onChange(event.target.value)}>
+        {[...streams].reverse().map((stream) => (
+          <option value={stream.request_id} key={stream.request_id}>
+            {formatLiveDateTime(stream.started_at)} · {stream.model} · {shortLiveRequestId(stream.request_id)}{isRedactedLiveStreamArchive(stream) ? " · archived" : ""}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function TraceComparisonHeading({ stream }: { stream: LiveStreamSnapshot }) {
+  return (
+    <article className="ib-logs-compare-heading">
+      <span className={`ib-trace-request-status ${isLiveStreamRunningStatus(stream.status) ? "is-live" : stream.status === "error" ? "is-error" : ""}`} />
+      <div className="min-w-0">
+        <strong>{stream.model}</strong>
+        <span>{liveStreamLogSource(stream.source)} · {stream.status} · {shortLiveRequestId(stream.request_id)}</span>
+      </div>
+      {isRedactedLiveStreamArchive(stream) && <ShieldCheck size={15} aria-label="Redacted archive" />}
+    </article>
+  );
+}
+
+function ToolDiffCard({ title, tools, tone }: { title: string; tools: string[]; tone: "shared" | "removed" | "added" }) {
+  return (
+    <section className={`ib-logs-tool-diff is-${tone}`}>
+      <h4>{title}<span>{tools.length}</span></h4>
+      <div>{tools.length > 0 ? tools.map((tool) => <code key={tool}>{tool}</code>) : <small>None</small>}</div>
+    </section>
+  );
+}
+
+function downloadLiveStreamExport(streams: LiveStreamSnapshot[]) {
+  const payload = streams.map((stream) => ({
+    ...stream,
+    summary: liveStreamSummary(stream),
+    reconstructed_tools: liveStreamToolCalls(stream),
+    trace: liveStreamTraceNodes(stream),
+  }));
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `inferencebridge-traces-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+  anchor.click();
+  URL.revokeObjectURL(url);
 }
 
 function LiveStreamOutputView({
@@ -1079,8 +1582,12 @@ function filenameLooksVisionCapable(modelName: string | null) {
   return (
     name.includes("gemma-4") ||
     name.includes("gemma4") ||
+    name.includes("qwen3.5") ||
+    name.includes("qwen35") ||
     name.includes("qwen3.6") ||
     name.includes("qwen3.8") ||
+    name.includes("tess-4") ||
+    name.includes("orcacyber") ||
     name.includes("-vl") ||
     name.includes("_vl") ||
     name.includes("vision") ||
@@ -1263,10 +1770,13 @@ function App() {
           </div>
 
           <div className="ml-auto flex min-w-0 items-center gap-1.5">
-            {chat.isStreaming && (
+            {chat.generationSessionId && (
               <button
                 type="button"
-                onClick={() => setActiveTab("chat")}
+                onClick={() => {
+                  session.setActiveId(chat.generationSessionId);
+                  setActiveTab("chat");
+                }}
                 className="mr-1 hidden items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-emerald-300 hover:bg-white/5 sm:flex"
               >
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
@@ -1278,7 +1788,7 @@ function App() {
               <button
                 type="button"
                 onClick={(event) => openModelPicker(event.currentTarget)}
-                aria-label={loadedModelEntry ? `Change model. Current model ${modelDisplayName(loadedModelEntry)}` : loadedModelName ? `Change model. Current model ${loadedModelName}` : "Choose a model"}
+                aria-label={loadedModelName ? `Change model. Running file ${loadedModelName}` : "Choose a model"}
                 aria-haspopup="dialog"
                 aria-expanded={modelPickerOpen}
                 aria-controls="rich-model-picker"
@@ -1290,7 +1800,7 @@ function App() {
                 ) : (
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${loadedModelName ? "bg-emerald-400" : "bg-[var(--text-3)]"}`} />
                 )}
-                <span className="truncate">{loadedModelEntry ? modelDisplayName(loadedModelEntry) : loadedModelName ?? "Choose a model"}</span>
+                <span className="truncate">{loadedModelName?.replace(/\.gguf$/i, "") ?? "Choose a model"}</span>
               </button>
             )}
 
@@ -1420,16 +1930,21 @@ function App() {
 
         <main className="flex min-h-0 flex-1 overflow-hidden">
         <div className="min-h-0 flex-1 overflow-hidden">
-          <div className={`h-full ${activeTab === "chat" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "chat" ? "block" : "hidden"}`}>
             <ChatPanel
               messages={chat.messages}
               isStreaming={chat.isStreaming}
               streamingText={chat.streamingText}
               streamingReasoning={chat.streamingReasoning}
+              streamingStartedAt={chat.startedAt}
+              generationSessionId={chat.generationSessionId}
               tokensPerSecond={chat.tokensPerSecond}
               processStatus={model.processStatus}
               error={chat.error}
               hasModel={hasModel}
+              lastUsedModel={model.lastUsedModel}
+              modelIsLoading={model.isLoading}
+              modelLoadError={model.error}
               hasSession={!!session.activeId}
               sessionId={session.activeId}
               loadedModel={loadedModelName}
@@ -1439,7 +1954,16 @@ function App() {
               loadedModelSupportsVision={loadedModelSupportsVision}
               loadedModelVisionStatusText={loadedModelVisionStatusText}
               onSend={chat.sendMessage}
+              onSendForSession={chat.sendMessageForSession}
               onStop={chat.stopGeneration}
+              onRecoverStalledGeneration={loadedModelEntry ? () => {
+                void chat.stopGeneration().finally(() => {
+                  setModelLoadRequest({ model: loadedModelEntry, mode: "reload", returnFocus: null, safeMode: true });
+                });
+              } : undefined}
+              onOpenGeneratingChat={() => {
+                if (chat.generationSessionId) session.setActiveId(chat.generationSessionId);
+              }}
               onRetryMessage={chat.retryFromMessage}
               onEditAndResend={chat.editAndResend}
               onDeleteMessage={chat.deleteMessage}
@@ -1447,6 +1971,7 @@ function App() {
               creatingSession={session.isCreating}
               onCreateSession={() => { void handleNewSession(); }}
               onOpenModelPicker={openModelPicker}
+              onLoadLastUsedModel={() => { void model.loadLastUsedModel(); }}
               onConfigureVision={(trigger) => {
                 if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
               }}
@@ -1457,7 +1982,7 @@ function App() {
             />
           </div>
 
-          <div className={`h-full overflow-y-auto ${activeTab === "browse" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "browse" ? "block" : "hidden"}`}>
             <ModelBrowser
               models={model.models}
               onRefresh={model.scanModels}
@@ -1494,7 +2019,7 @@ function App() {
             </div>
           </div>
 
-          <div className={`h-full ${activeTab === "context" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "context" ? "block" : "hidden"}`}>
             <ContextWorkspace
               contextStatus={context}
               processStatus={model.processStatus}
@@ -1504,22 +2029,22 @@ function App() {
                 if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
               }}
               onOpenBenchmarks={() => openBenchmarksForModel(loadedModelEntry)}
-              onStopGeneration={chat.stopGeneration}
+              onStopGeneration={() => api.stopGeneration()}
             />
           </div>
 
-          <div className={`h-full ${activeTab === "logs" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "logs" ? "block" : "hidden"}`}>
             <LogsWorkspace
               snapshot={model.processStatus?.live_stream ?? null}
               snapshots={model.processStatus?.live_streams ?? []}
             />
           </div>
 
-          <div className={`h-full ${activeTab === "tools" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "tools" ? "block" : "hidden"}`}>
             <ToolAuditPanel />
           </div>
 
-          <div className={`h-full ${activeTab === "images" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "images" ? "block" : "hidden"}`}>
             <ImageJobsPanel
               hasChatModel={hasModel}
               onOpenSettings={() => {
@@ -1533,7 +2058,7 @@ function App() {
             />
           </div>
 
-          <div className={`h-full ${activeTab === "debug" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "debug" ? "block" : "hidden"}`}>
             <DebugInspector
               apiUrl={debugApiUrl}
               processStatus={model.processStatus}
@@ -1547,7 +2072,7 @@ function App() {
             />
           </div>
 
-          <div className={`h-full ${activeTab === "settings" ? "block" : "hidden"}`}>
+          <div className={`h-full min-h-0 overflow-hidden ${activeTab === "settings" ? "block" : "hidden"}`}>
             <SettingsPanel
               onSaved={setSettings}
               processStatus={model.processStatus}
@@ -1581,8 +2106,9 @@ function App() {
         isLoading={model.isLoading}
         loadProgress={model.loadProgress}
         error={model.error}
+        lastUsedModel={model.lastUsedModel}
         returnFocus={modelPickerReturnFocus.current}
-        switchingDisabledReason={chat.isStreaming ? "Stop the current generation before switching models." : null}
+        switchingDisabledReason={chat.generationSessionId ? "Stop the current generation before switching models." : null}
         onClose={() => setModelPickerOpen(false)}
         onConfigureLoad={(entry) => requestModelLoad(entry, modelPickerReturnFocus.current)}
         onOpenLibrary={() => {
@@ -1590,6 +2116,10 @@ function App() {
           setActiveTab("models");
         }}
         onScan={model.scanModels}
+        onLoadLastUsedModel={() => {
+          setModelPickerOpen(false);
+          void model.loadLastUsedModel();
+        }}
       />
 
       {modelLoadRequest && (
@@ -1601,6 +2131,7 @@ function App() {
           processStatus={model.processStatus}
           settings={settings}
           isLoading={model.isLoading}
+          safeMode={modelLoadRequest.safeMode}
           returnFocus={modelLoadRequest.returnFocus}
           onClose={() => setModelLoadRequest(null)}
           onOpenBenchmarks={() => {

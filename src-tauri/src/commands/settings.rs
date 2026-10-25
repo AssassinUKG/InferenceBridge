@@ -36,6 +36,10 @@ pub struct AppSettings {
     pub rope_freq_scale: f32,
     pub fit_mode: String,
     pub cache_ram_mb: Option<u32>,
+    pub slot_save_path: String,
+    pub cache_idle_slots: bool,
+    pub lora_paths: Vec<String>,
+    pub lora_init_without_apply: bool,
     pub ctxcp: Option<u32>,
     pub use_jinja: bool,
     pub reasoning_mode: String,
@@ -65,10 +69,20 @@ pub struct AppSettings {
     pub image_default_profile: String,
     pub image_transformer_path: String,
     pub image_text_encoder_path: String,
+    pub image_vision_encoder_path: String,
     pub image_vae_path: String,
     pub image_warn_temperature_c: f32,
     pub image_cooldown_temperature_c: f32,
     pub image_max_queued_jobs: usize,
+    pub knowledge_enabled: bool,
+    pub knowledge_embedding_model_path: String,
+    pub knowledge_reranker_model_path: String,
+    pub knowledge_gpu_layers: i32,
+    pub knowledge_threads: u32,
+    pub knowledge_context_size: u32,
+    pub knowledge_batch_size: u32,
+    pub knowledge_candidate_multiplier: usize,
+    pub knowledge_semantic_weight: f32,
     /// API key for Bearer token auth. None / empty string = no auth required.
     pub api_key: Option<String>,
     pub active_provider: String,
@@ -147,6 +161,10 @@ pub async fn get_settings(state: tauri::State<'_, SharedState>) -> Result<AppSet
         rope_freq_scale: s.config.process.rope_freq_scale,
         fit_mode: s.config.process.fit_mode.clone(),
         cache_ram_mb: s.config.process.cache_ram_mb,
+        slot_save_path: s.config.process.slot_save_path.clone(),
+        cache_idle_slots: s.config.process.cache_idle_slots,
+        lora_paths: s.config.process.lora_paths.clone(),
+        lora_init_without_apply: s.config.process.lora_init_without_apply,
         ctxcp: s.config.process.ctxcp,
         use_jinja: s.config.process.use_jinja,
         reasoning_mode: s.config.process.reasoning_mode.clone(),
@@ -180,12 +198,24 @@ pub async fn get_settings(state: tauri::State<'_, SharedState>) -> Result<AppSet
         image_text_encoder_path: image_bundle
             .map(|bundle| bundle.text_encoder_path.clone())
             .unwrap_or_default(),
+        image_vision_encoder_path: image_bundle
+            .map(|bundle| bundle.vision_encoder_path.clone())
+            .unwrap_or_default(),
         image_vae_path: image_bundle
             .map(|bundle| bundle.vae_path.clone())
             .unwrap_or_default(),
         image_warn_temperature_c: s.config.image_generation.warn_temperature_c,
         image_cooldown_temperature_c: s.config.image_generation.cooldown_temperature_c,
         image_max_queued_jobs: s.config.image_generation.max_queued_jobs,
+        knowledge_enabled: s.config.knowledge.enabled,
+        knowledge_embedding_model_path: s.config.knowledge.embedding_model_path.clone(),
+        knowledge_reranker_model_path: s.config.knowledge.reranker_model_path.clone(),
+        knowledge_gpu_layers: s.config.knowledge.gpu_layers,
+        knowledge_threads: s.config.knowledge.threads,
+        knowledge_context_size: s.config.knowledge.context_size,
+        knowledge_batch_size: s.config.knowledge.batch_size,
+        knowledge_candidate_multiplier: s.config.knowledge.candidate_multiplier,
+        knowledge_semantic_weight: s.config.knowledge.semantic_weight,
         api_key: s.config.server.api_key.clone(),
         active_provider: s.config.providers.active.clone(),
         lm_studio_enabled: s.config.providers.lm_studio.enabled,
@@ -286,14 +316,36 @@ pub async fn update_settings(
     image_generation.warn_temperature_c = settings.image_warn_temperature_c;
     image_generation.cooldown_temperature_c = settings.image_cooldown_temperature_c;
     image_generation.max_queued_jobs = settings.image_max_queued_jobs.clamp(1, 32);
-    let default_bundle_id = image_generation.default_bundle.clone();
+    let is_qwen_image_2_1 = settings
+        .image_transformer_path
+        .to_ascii_lowercase()
+        .contains("qwen-image-2.1");
+    let (default_bundle_id, bundle_name, architecture, quantization) = if is_qwen_image_2_1 {
+        image_generation.default_profile = "quality".to_string();
+        image_generation.profiles = crate::config::ImageGenerationConfig::default().profiles;
+        (
+            "qwen-image-2.1-q4-k-m".to_string(),
+            "Qwen-Image 2.1".to_string(),
+            "qwen_image_2_1".to_string(),
+            "Q4_K_M".to_string(),
+        )
+    } else {
+        (
+            image_generation.default_bundle.clone(),
+            "Qwen-Image-2512 Q6".to_string(),
+            "qwen_image".to_string(),
+            "Q6_K".to_string(),
+        )
+    };
+    image_generation.default_bundle = default_bundle_id.clone();
     let configured_bundle = crate::config::ImageModelBundleConfig {
         id: default_bundle_id.clone(),
-        name: "Qwen-Image-2512 Q6".to_string(),
-        architecture: "qwen_image".to_string(),
-        quantization: "Q6_K".to_string(),
+        name: bundle_name,
+        architecture,
+        quantization,
         transformer_path: settings.image_transformer_path.trim().to_string(),
         text_encoder_path: settings.image_text_encoder_path.trim().to_string(),
+        vision_encoder_path: settings.image_vision_encoder_path.trim().to_string(),
         vae_path: settings.image_vae_path.trim().to_string(),
     };
     if let Some(bundle) = image_generation
@@ -326,6 +378,7 @@ pub async fn update_settings(
         previous_sglang_api_key,
         previous_openai_api_key,
         previous_hf_api_key,
+        knowledge_runtime_changed,
     ) = {
         let mut s = shared.write().await;
         let previous_host = s.config.server.host.clone();
@@ -337,6 +390,7 @@ pub async fn update_settings(
         let previous_sglang_api_key = s.config.providers.sglang.api_key.clone();
         let previous_openai_api_key = s.config.providers.openai.api_key.clone();
         let previous_hf_api_key = s.config.hub.hf_api_key.clone();
+        let previous_knowledge = s.config.knowledge.clone();
         let previous_autostart = s.config.server.autostart;
         let previous_api_state = s.api_server_state.clone();
 
@@ -387,6 +441,15 @@ pub async fn update_settings(
         s.config.process.rope_freq_scale = settings.rope_freq_scale;
         s.config.process.fit_mode = settings.fit_mode.trim().to_string();
         s.config.process.cache_ram_mb = settings.cache_ram_mb.filter(|value| *value > 0);
+        s.config.process.slot_save_path = settings.slot_save_path.trim().to_string();
+        s.config.process.cache_idle_slots = settings.cache_idle_slots;
+        s.config.process.lora_paths = settings
+            .lora_paths
+            .iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        s.config.process.lora_init_without_apply = settings.lora_init_without_apply;
         s.config.process.ctxcp = settings.ctxcp.filter(|value| *value > 0);
         s.config.process.use_jinja = settings.use_jinja;
         s.config.process.reasoning_mode = settings.reasoning_mode.trim().to_string();
@@ -445,6 +508,18 @@ pub async fn update_settings(
             .filter(|value| !value.is_empty())
             .collect();
         s.config.image_generation = image_generation.clone();
+        s.config.knowledge.enabled = settings.knowledge_enabled;
+        s.config.knowledge.embedding_model_path =
+            settings.knowledge_embedding_model_path.trim().to_string();
+        s.config.knowledge.reranker_model_path =
+            settings.knowledge_reranker_model_path.trim().to_string();
+        s.config.knowledge.gpu_layers = settings.knowledge_gpu_layers.max(0);
+        s.config.knowledge.threads = settings.knowledge_threads;
+        s.config.knowledge.context_size = settings.knowledge_context_size.clamp(512, 32_768);
+        s.config.knowledge.batch_size = settings.knowledge_batch_size.clamp(32, 4_096);
+        s.config.knowledge.candidate_multiplier =
+            settings.knowledge_candidate_multiplier.clamp(1, 10);
+        s.config.knowledge.semantic_weight = settings.knowledge_semantic_weight.clamp(0.0, 1.0);
         s.config.server.api_key = normalized_api_key.clone();
         s.config.providers.active = active_provider.clone();
         s.config.providers.lm_studio.enabled = settings.lm_studio_enabled;
@@ -484,8 +559,13 @@ pub async fn update_settings(
             previous_sglang_api_key,
             previous_openai_api_key,
             previous_hf_api_key,
+            previous_knowledge != s.config.knowledge,
         )
     };
+
+    if knowledge_runtime_changed {
+        crate::engine::knowledge::shutdown(&shared).await;
+    }
 
     if should_restart_api {
         tracing::info!(
@@ -502,7 +582,8 @@ pub async fn update_settings(
                 host.clone(),
                 settings.server_port,
                 "settings-save",
-            );
+            )
+            .await;
         }
     }
 
@@ -537,7 +618,8 @@ pub async fn set_api_server_running(
     };
 
     if running {
-        let started = crate::api::runtime::start_managed(shared, host.clone(), port, "gui-toggle");
+        let started =
+            crate::api::runtime::start_managed(shared, host.clone(), port, "gui-toggle").await;
         if started {
             Ok(format!("Starting API server on http://{host}:{port}/v1"))
         } else {
@@ -749,6 +831,7 @@ pub async fn download_llama_build(
 
     let stopped_model =
         crate::commands::model::stop_model_for_binary_update(state.inner().clone()).await?;
+    crate::engine::knowledge::shutdown(state.inner()).await;
     if let Some(model) = stopped_model {
         let _ = app.emit(
             "model-load-progress",
@@ -789,8 +872,22 @@ pub async fn download_llama_build(
     }
 
     // Update the process to use the new binary.
-    let mut s = state.write().await;
-    s.process.set_server_path(server_path.clone());
+    let (embedding_process, reranker_process) = {
+        let mut s = state.write().await;
+        s.process.set_server_path(server_path.clone());
+        (
+            s.knowledge_embedding_process.clone(),
+            s.knowledge_reranker_process.clone(),
+        )
+    };
+    embedding_process
+        .lock()
+        .await
+        .set_server_path(server_path.clone());
+    reranker_process
+        .lock()
+        .await
+        .set_server_path(server_path.clone());
     let _ = app.emit(
         "model-load-progress",
         crate::state::LoadProgress {
@@ -823,6 +920,7 @@ pub async fn rollback_llama_build(
 
     let stopped_model =
         crate::commands::model::stop_model_for_binary_update(state.inner().clone()).await?;
+    crate::engine::knowledge::shutdown(state.inner()).await;
     if let Some(model) = stopped_model {
         let _ = app.emit(
             "model-load-progress",
@@ -850,7 +948,19 @@ pub async fn rollback_llama_build(
         .await
         .map_err(|error| format!("Rollback failed: {error}"))?;
     let server_path = LlamaProcess::managed_binary_dir().join("llama-server.exe");
-    state.write().await.process.set_server_path(server_path);
+    let (embedding_process, reranker_process) = {
+        let mut s = state.write().await;
+        s.process.set_server_path(server_path.clone());
+        (
+            s.knowledge_embedding_process.clone(),
+            s.knowledge_reranker_process.clone(),
+        )
+    };
+    embedding_process
+        .lock()
+        .await
+        .set_server_path(server_path.clone());
+    reranker_process.lock().await.set_server_path(server_path);
 
     let _ = app.emit(
         "model-load-progress",

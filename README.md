@@ -61,6 +61,10 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
 - Update chat templates, tokenizer/config metadata, processors, projectors, and
   model weights independently. Revision-pinned verification, previews, and
   rollback copies prevent silent model changes.
+- Turn the cached Hugging Face sidecars into useful local model intelligence:
+  model details show upstream/base identity, architecture, context hints,
+  Transformers version, generation defaults, and the exact cached revision.
+  GGUF metadata and explicit IB settings remain authoritative.
 
 ### Chat and agent tools
 
@@ -79,6 +83,8 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
 - Follow the complete tool loop: model request, visible approval/status card,
   local execution, result returned to the model, and a final answer. Calls are
   serial and bounded for reliable Qwen-family agent use.
+- Route only the prompt-relevant subset of enabled tools by default, reducing
+  schema noise without granting any additional permission.
 - Pick the current project folder with the Windows folder browser and see the
   active path in the chat composer.
 - Keep the app-wide policy or switch one chat to its own independent boundary,
@@ -102,6 +108,18 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
 - Serve OpenAI-compatible Chat Completions, Responses, Completions, Embeddings,
   and Images APIs plus an Anthropic Messages-compatible endpoint from the same
   loaded model.
+- Run durable background Responses; ingest/search persistent project knowledge
+  with lexical fallback and an optional isolated embedding/reranking lane;
+  select Qwen3.8-first JIT model lanes; and export Prometheus metrics for
+  Grafana or an OpenTelemetry Collector.
+- Persist llama.cpp prompt/KV slots and register opt-in GGUF LoRA adapters from
+  first-class Settings controls.
+- Keep project RAG off the chat GPU with the certified CPU-first Qwen3
+  Embedding 0.6B Q8_0 and optional classifier-head Qwen3 Reranker 4B Q4_K_M;
+  IB validates relevance separation before accepting a reranker conversion.
+- Import UTF-8 text, Markdown and code documents from Chat's Project knowledge
+  control, opt individual chats into retrieval, and inspect numbered source
+  excerpts beside the response. PDF and Word extraction are not yet built in.
 - Inspect API routes, launch arguments, logs, raw prompts, parse traces, and
   runtime diagnostics from the built-in developer workspace.
 - Protect the public endpoint with an optional API key.
@@ -162,6 +180,21 @@ For a local model linked to a Hugging Face repository, the Models page separatel
 
 InferenceBridge follows a quantized repository's declared upstream base model when available and records the exact source repository and commit. The small-file snapshot covers Jinja/JSON chat templates plus tokenizer, generation, processor, preprocessor, video-preprocessor, special-token, and architecture configs; every file is capped at 2 MiB and stale files removed upstream are retired locally. Each applied companion update keeps the previous snapshot available through **Restore previous**.
 
+After an update, IB rescans the library and immediately enriches the model
+inspector from the approved local snapshot. Headless maintenance can perform
+the same bounded operation without downloading weights:
+
+```powershell
+inference-bridge sync-hf-sidecars --model "Qwen3.8-27B-Q4_K_M.gguf"
+```
+
+Add `--check-only` to compare revisions without applying files, and repeat
+`--model` to target more than one installed model. If a repository advertises
+an upstream source whose raw sidecars are unavailable, IB falls back to the
+linked quant/fine-tune repository instead of failing the whole update. The
+same cached profile fields are returned by `/v1/models` and model-detail API
+responses for agent clients.
+
 Weights and projectors never change silently. A confirmed model-bundle update is pinned to one commit, streams to a partial file, verifies the Hugging Face LFS SHA-256 identity, and switches only after verification. Replaced files keep a `.ib-previous` copy beside the model.
 
 ## OpenAI-Compatible API
@@ -187,6 +220,8 @@ If you set an API key in Settings, pass it as a Bearer token. Anthropic-compatib
 | `POST` | `/v1/chat/completions` | OpenAI-style chat completions |
 | `POST` | `/v1/completions` | Text completions |
 | `POST` | `/v1/responses` | OpenAI Responses-style completions |
+| `GET` | `/v1/responses/{id}` | Poll a durable response created with `background: true` |
+| `DELETE` | `/v1/responses/{id}` | Cancel a running durable response |
 | `POST` | `/v1/embeddings` | OpenAI-style embeddings, proxied to the loaded llama-server |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible chat |
 | `GET` | `/v1/images/capabilities` | Discover the configured image engine, presets, and current availability |
@@ -197,6 +232,14 @@ If you set an API key in Settings, pass it as a Bearer token. Anthropic-compatib
 | `GET` | `/v1/images/events` | Stream shared image queue/job updates over SSE |
 | `POST` | `/v1/reliability/agent-action/validate` | Clean, repair, and validate strict agent action JSON |
 | `GET` | `/v1/context/status` | Context and KV-cache status |
+| `GET` | `/v1/router/status` | Resolve Qwen3.8-first `ib:*` managed model lanes |
+| `GET/POST` | `/v1/knowledge/documents` | List or ingest persistent project knowledge |
+| `DELETE` | `/v1/knowledge/documents/{id}` | Remove one project-knowledge document |
+| `POST` | `/v1/knowledge/search` | Search bounded local chunks; reports lexical, hybrid, reranked, or fallback mode |
+| `GET` | `/v1/knowledge/runtime` | Inspect the isolated embedding/reranking lane |
+| `POST` | `/v1/knowledge/runtime/benchmark` | Run the configured embedding acceptance benchmark |
+| `POST` | `/v1/knowledge/runtime/stop` | Stop auxiliary knowledge processes without unloading chat |
+| `GET` | `/v1/metrics/prometheus` | Prometheus/OpenTelemetry-collector metrics |
 | `GET` | `/v1/runtime/doctor` | Local provider preflight diagnostics |
 | `GET` | `/v1/sessions` | List saved chat sessions |
 | `POST` | `/v1/sessions` | Create a chat session |
@@ -304,8 +347,12 @@ For Tess-4-27B/Qwen3.6, including the approved 32K RTX 3090 profile,
 thinking/tool presets, vision projector, and MTP requirements, see
 [docs/20-tess-4-27b-runtime-guide.md](docs/20-tess-4-27b-runtime-guide.md).
 
-The measured Qwen-Image-2512 decision, native runtime design, progress contract,
-and staged chat swap/restore plan are in
+The current image default is Qwen-Image 2.1 Dynamic 2.0: a Q4_K_M denoiser,
+Qwen3-VL-8B UD-Q4_K_XL encoder, BF16 2.1 VAE, and F16 vision projector for
+reference editing. IB uses 1024x1024, 20 steps, CFG 6, Euler, and diffusion
+Flash Attention for its normal quality profile. The historical Qwen-Image-2512
+measurements, native runtime design, progress contract, and staged chat
+swap/restore plan are in
 [docs/22-image-generation-integration-plan.md](docs/22-image-generation-integration-plan.md).
 The OpenAI-compatible image API, shared visible job queue, live updates, and
 the remaining Mauler client integration/certification work are tracked in

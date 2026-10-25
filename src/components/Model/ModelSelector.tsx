@@ -44,6 +44,7 @@ import {
   defaultMtpSettings,
   defaultRecommendedLoadPreset,
   isQwen38Model,
+  isRvnQwen38UnrestrictedQ4,
   matchRecommendedLoadPreset,
   modelPreference,
   mtpCompanionValidationError,
@@ -655,6 +656,18 @@ export function ModelSelector({
         think_tag_style: "None",
         hf_repo: null,
         hf_file: null,
+        hf_source_repo: null,
+        hf_active_revision: null,
+        hf_model_type: null,
+        hf_architectures: [],
+        hf_base_model: null,
+        hf_context_window: null,
+        hf_transformers_version: null,
+        hf_generation_temperature: null,
+        hf_generation_top_p: null,
+        hf_generation_top_k: null,
+        hf_generation_repetition_penalty: null,
+        hf_generation_do_sample: null,
         template_mode: null,
         template_source: null,
         vision_runtime_ready: false,
@@ -704,6 +717,9 @@ export function ModelSelector({
       const summary = applying
         ? await api.syncHfSidecarCache(modelsWithUpdates)
         : await api.checkHfSidecarUpdates(localModelNames);
+      if (applying && summary.files_updated > 0) {
+        await Promise.resolve(onScan());
+      }
       const tokenHint = summary.hf_token_configured ? "HF token used" : "public access";
       setSidecarSyncMessage(
         applying
@@ -730,6 +746,9 @@ export function ModelSelector({
       const summary = applying
         ? await api.syncHfSidecarCache([model.filename])
         : await api.checkHfSidecarUpdates([model.filename]);
+      if (applying && summary.files_updated > 0) {
+        await Promise.resolve(onScan());
+      }
       setSidecarSyncMessage(
         applying
           ? `${shortModelName(model)} updated from ${summary.repos_updated} HF source: ${summary.files_updated} small files changed${summary.files_failed ? `, ${summary.files_failed} failed` : ""}. Reload the model to use a changed template.`
@@ -992,7 +1011,7 @@ export function ModelSelector({
           <span className="text-right">Actions</span>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto">
           {models.length === 0 ? (
             <EmptyMsg fill title="No models discovered yet" body="Set model directories in Settings then scan to populate the library." />
           ) : filter === "loaded" && !activeModel ? (
@@ -1166,6 +1185,22 @@ function shortHfRevision(revision: string | null | undefined) {
   if (!revision) return "-";
   if (revision.startsWith("local-cache")) return "Local backup";
   return revision.slice(0, 12);
+}
+
+function hfSamplerSummary(model: ModelInfo) {
+  const parts = [
+    model.hf_generation_do_sample == null ? null : model.hf_generation_do_sample ? "sampling" : "greedy",
+    model.hf_generation_temperature == null ? null : `temp ${model.hf_generation_temperature}`,
+    model.hf_generation_top_p == null ? null : `top-p ${model.hf_generation_top_p}`,
+    model.hf_generation_top_k == null ? null : `top-k ${model.hf_generation_top_k}`,
+    model.hf_generation_repetition_penalty == null ? null : `repeat ${model.hf_generation_repetition_penalty}`,
+  ].filter(Boolean);
+  return parts.length ? parts.join(" · ") : null;
+}
+
+function hfArchitectureSummary(model: ModelInfo) {
+  if (model.hf_architectures.length) return model.hf_architectures.join(", ");
+  return model.hf_model_type;
 }
 
 function DenseModelRow({
@@ -1552,6 +1587,7 @@ function readLegacyStoredModelLoadConfig(model: ModelInfo, fallback: ModelLoadCo
 export function ModelLoadDialog({
   model,
   mode,
+  safeMode = false,
   loadedModel,
   processStatus,
   settings,
@@ -1563,6 +1599,7 @@ export function ModelLoadDialog({
 }: {
   model: ModelInfo;
   mode: LoadDialogMode;
+  safeMode?: boolean;
   loadedModel: string | null;
   processStatus: ProcessStatusInfo | null;
   settings: AppSettings | null;
@@ -1574,7 +1611,17 @@ export function ModelLoadDialog({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const advancedRef = useRef<HTMLElement>(null);
-  const baseDefaults = defaultModelLoadConfig(model, settings, processStatus);
+  const regularDefaults = defaultModelLoadConfig(model, settings, processStatus);
+  const baseDefaults = safeMode
+    ? {
+        ...regularDefaults,
+        contextSize: Math.min(regularDefaults.contextSize, 16384),
+        speculativeEnabled: false,
+        draftModelPath: "",
+        specType: "disabled",
+        specDraftNMax: 0,
+      }
+    : regularDefaults;
   const [config, setConfig] = useState<ModelLoadConfig>(baseDefaults);
   const [remember, setRemember] = useState(false);
   const [preferencesBusy, setPreferencesBusy] = useState(true);
@@ -1595,6 +1642,7 @@ export function ModelLoadDialog({
   const primaryLabel = mode === "reload" ? "Reload model" : mode === "swap" ? "Switch & load" : "Load model";
   const activeMtpMode = mtpLoadMode(config.speculativeEnabled, config.draftModelPath);
   const isQwen38 = isQwen38Model(model);
+  const hasRvn3090Profile = isRvnQwen38UnrestrictedQ4(model);
 
   function updateConfig<K extends keyof ModelLoadConfig>(key: K, value: ModelLoadConfig[K]) {
     setConfig((current) => {
@@ -1609,6 +1657,24 @@ export function ModelLoadDialog({
       }
       return next;
     });
+  }
+
+  function applyLongContextPreset(contextSize: number) {
+    setConfig((current) => ({
+      ...current,
+      contextSize: Math.min(contextSize, maxContext),
+      gpuLayers: -1,
+      parallelSlots: 1,
+      flashAttn: true,
+      kvUnified: true,
+      kvCachePrecision: "q8_0",
+      kvCacheTypeK: "q8_0",
+      kvCacheTypeV: "q8_0",
+      attachMmproj: false,
+      speculativeEnabled: false,
+      specType: "disabled",
+      specDraftNMax: 0,
+    }));
   }
 
   function applyRecommendedPreset(preset: RecommendedLoadPreset) {
@@ -1637,6 +1703,29 @@ export function ModelLoadDialog({
         replaceSamplingArgs(parseCliArgs(current.extraArgs), preset.sampling),
       ),
     }));
+  }
+
+  function applyRvn3090Profile() {
+    const preset = recommendedPresets.find((candidate) => candidate.id === "agent-stability");
+    if (!preset) return;
+    applyRecommendedPreset(preset);
+    setConfig((current) => ({
+      ...current,
+      contextSize: Math.min(35_000, maxContext),
+      gpuLayers: -1,
+      parallelSlots: 1,
+      useMmap: true,
+      useMlock: false,
+      attachMmproj: model.mmproj_available,
+      speculativeEnabled: model.supports_mtp,
+      draftModelPath: "",
+      specType: model.supports_mtp ? "draft-mtp" : "disabled",
+      specDraftNMax: model.supports_mtp ? 2 : 0,
+      draftMaxTokens: 0,
+      draftMinTokens: 0,
+      draftPMin: 0,
+    }));
+    setRemember(true);
   }
 
   function selectMtpMode(nextMode: MtpLoadMode) {
@@ -1739,7 +1828,7 @@ export function ModelLoadDialog({
         if (cancelled) return;
         const stored = parseStoredModelLoadConfig(preferences.remembered_config, baseDefaults);
         const resolved = stored ?? legacy;
-        if (resolved) {
+        if (resolved && !safeMode) {
           setConfig(resolved);
           setRemember(true);
         }
@@ -1759,7 +1848,7 @@ export function ModelLoadDialog({
       })
       .catch((loadError) => {
         if (cancelled) return;
-        if (legacy) {
+        if (legacy && !safeMode) {
           setConfig(legacy);
           setRemember(true);
         }
@@ -1771,7 +1860,7 @@ export function ModelLoadDialog({
     };
     // Defaults are intentionally captured when this model's dialog opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model.filename]);
+  }, [model.filename, safeMode]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -1857,7 +1946,7 @@ export function ModelLoadDialog({
       ? "Available · off"
       : "Not detected";
   const samplerLabel = activeRecommendedPreset
-    ? `Official · ${activeRecommendedPreset.name}`
+    ? `Matched · ${activeRecommendedPreset.name}`
     : recommendedPresets.length > 0
       ? "Custom launch sampler"
       : "Model defaults";
@@ -1913,7 +2002,9 @@ export function ModelLoadDialog({
       const stored: StoredModelLoadConfig | null = remember
         ? { version: 4, config, runtime: options }
         : null;
-      await api.setModelRememberedLaunchConfig(model.filename, stored);
+      if (!safeMode || remember) {
+        await api.setModelRememberedLaunchConfig(model.filename, stored);
+      }
       window.localStorage.removeItem(loadDialogStorageKey(model));
       setPreferenceError(null);
     } catch (saveError) {
@@ -1968,7 +2059,12 @@ export function ModelLoadDialog({
           </button>
         </header>
 
-        <div className="min-h-0 overflow-y-auto px-4 py-4 sm:px-5">
+        <div className="ib-scroll-region min-h-0 overflow-y-auto px-4 py-4 sm:px-5">
+          {safeMode && (
+            <div className="mb-4 rounded-lg border border-amber-300/25 bg-amber-300/10 px-3 py-2 text-xs leading-5 text-amber-100">
+              Safe reload for <span className="font-mono">{model.filename}</span>: MTP is off and context is capped at 16K for this attempt. Saved launch settings have not been changed. Load, then try a short prompt before re-enabling acceleration.
+            </div>
+          )}
           {mode === "swap" && loadedModel && (
             <div className="mb-4 rounded-lg px-3 py-2 text-xs" style={{ background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.24)", color: "#fcd34d" }}>
               Loading this model will replace <span className="font-mono">{loadedModel}</span> for chat, API, and connected clients.
@@ -2052,6 +2148,17 @@ export function ModelLoadDialog({
           </section>
 
           <section className="mt-4 space-y-5">
+            {hasRvn3090Profile && !safeMode && (
+              <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }} data-testid="rvn-3090-profile">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold" style={{ color: "var(--text-0)" }}>RTX 3090 · Unrestricted Qwen3.8</div>
+                  <p className="mt-1 text-xs leading-5" style={{ color: "var(--text-2)" }}>
+                    RVN Q4_K_M · 35K context · all GPU layers · FP16 KV · serial tools · reasoning off · {model.supports_mtp ? "verified self-MTP ×2" : "MTP off (heads unverified)"} · {model.mmproj_available ? "vision on" : "text only"}. Applying also enables “Remember” below; settings are saved for UI, API and headless loads when you load the model.
+                  </p>
+                </div>
+                <button type="button" onClick={applyRvn3090Profile} className="h-9 shrink-0 rounded-lg px-4 text-xs font-semibold" style={{ background: "#f4f4f4", color: "#171717" }}>Apply my profile</button>
+              </section>
+            )}
             {recommendedPresets.length > 0 && (
               <section
                 className="overflow-hidden rounded-xl"
@@ -2125,6 +2232,19 @@ export function ModelLoadDialog({
                     </button>
                   ))}
                 </div>
+                {isQwen38 && /27b/i.test(model.filename) && model.size_gb <= 17 && maxContext >= 131_072 && (
+                  <div className="rounded-lg border border-sky-400/20 bg-sky-400/[0.05] p-2">
+                    <div className="mb-1.5 text-[10px] font-semibold text-sky-200">RTX 3090 long-context profiles · text-only, Q8 K/V, one slot, MTP off</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[65_536, 98_304, 131_072].map((value) => (
+                        <button key={value} type="button" onClick={() => applyLongContextPreset(value)} className="rounded-md border border-sky-400/25 bg-[var(--surface-1)] px-2.5 py-1.5 text-[11px] font-semibold text-sky-100 hover:border-sky-300/50" title="Applies context size, Q8_0 K/V, full GPU offload, one slot, text-only and MTP off. Review VRAM before loading.">
+                          {value / 1024}K{value === 98_304 ? " · Balanced" : value === 131_072 ? " · Max" : " · Faster"}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-1.5 text-[10px] leading-4 text-[var(--text-2)]">Measured on a 24 GB RTX 3090 with a Qwen3.8-27B Q4_K_M GGUF. This changes load settings but does not load the model until you confirm. Vision and MTP are turned off to preserve headroom.</p>
+                  </div>
+                )}
                 <div className="flex items-center gap-3">
                   <input aria-label="Context length" type="range" min={512} max={maxContext} step={1} value={config.contextSize} onChange={(event) => updateConfig("contextSize", Number(event.target.value))} className="min-w-0 flex-1" />
                   <input aria-label="Context length value" type="number" min={512} max={maxContext} step={1} value={config.contextSize} onChange={(event) => updateConfig("contextSize", Math.max(512, Math.min(maxContext, Number(event.target.value) || 512)))} className="ib-field h-8 w-28 px-2 text-right font-mono text-xs" />
@@ -2497,7 +2617,7 @@ function ModelInspector({
         : "Check HF files";
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto">
       <div className="border-b px-4 py-4" style={{ borderColor: "var(--border)" }}>
         <div className="flex items-start gap-3">
           <ModelArtwork model={model} size="md" />
@@ -2581,10 +2701,15 @@ function ModelInspector({
         <InfoRow label="Size on disk" value={model.size_gb ? `${model.size_gb.toFixed(2)} GB` : "-"} />
         <InfoRow label="Provider" value={model.provider_name} />
         <InfoRow label="HF repo" value={sidecarStatus?.repo_id ?? model.hf_repo ?? "-"} />
-        <InfoRow label="Update source" value={sidecarStatus?.source_repo_id ?? sidecarStatus?.repo_id ?? model.hf_repo ?? "-"} />
+        <InfoRow label="Update source" value={sidecarStatus?.source_repo_id ?? model.hf_source_repo ?? sidecarStatus?.repo_id ?? model.hf_repo ?? "-"} />
+        {(model.hf_base_model || model.hf_source_repo) && <InfoRow label="HF base model" value={model.hf_base_model ?? model.hf_source_repo ?? "-"} />}
+        {hfArchitectureSummary(model) && <InfoRow label="HF architecture" value={hfArchitectureSummary(model) ?? "-"} />}
+        {model.hf_context_window != null && <InfoRow label="HF context hint" value={`${fmtNum(model.hf_context_window)} tokens`} />}
+        {hfSamplerSummary(model) && <InfoRow label="HF sampler hints" value={hfSamplerSummary(model) ?? "-"} />}
+        {model.hf_transformers_version && <InfoRow label="Transformers source" value={model.hf_transformers_version} />}
         <InfoRow label="HF cache" value={hfCacheSummary(sidecarStatus)} />
         <InfoRow label="Template source" value={sidecarStatus?.template_source ?? (model.has_chat_template ? "Embedded in GGUF" : "-")} />
-        <InfoRow label="Active HF revision" value={shortHfRevision(sidecarStatus?.active_revision)} />
+        <InfoRow label="Active HF revision" value={shortHfRevision(sidecarStatus?.active_revision ?? model.hf_active_revision)} />
         <InfoRow label="Latest checked revision" value={shortHfRevision(sidecarStatus?.remote_revision)} />
         <InfoRow label="Companion update" value={sidecarStatus?.update_available ? "Update ready" : sidecarStatus?.last_checked_at ? "Current at last check" : "Not checked yet"} />
         <InfoRow label="Weight / projector" value={modelBundleStatus?.update_available ? "Update ready" : modelBundleStatus ? "Current at last check" : "Not checked yet"} />
@@ -2753,7 +2878,7 @@ function LegacyModelInspectorPane({
   const canOpenHfCache = !!(sidecarStatus?.sidecar_cache_dir || sidecarStatus?.template_cache_path);
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className="ib-scroll-region min-h-0 flex-1 overflow-y-auto">
       <div className="border-b px-4 py-4" style={{ borderColor: "var(--border)" }}>
         <div className="flex items-start gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[11px] font-bold uppercase" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}>
@@ -2901,6 +3026,10 @@ function LegacyModelInspectorPane({
           <InfoRow label="Size on disk" value={model.size_gb ? `${model.size_gb.toFixed(2)} GB` : "-"} />
           <InfoRow label="Provider" value={model.provider_name} />
           <InfoRow label="HF Repo" value={sidecarStatus?.repo_id ?? model.hf_repo ?? "-"} />
+          {(model.hf_base_model || model.hf_source_repo) && <InfoRow label="HF Base" value={model.hf_base_model ?? model.hf_source_repo ?? "-"} />}
+          {hfArchitectureSummary(model) && <InfoRow label="HF Architecture" value={hfArchitectureSummary(model) ?? "-"} />}
+          {model.hf_context_window != null && <InfoRow label="HF Context" value={`${fmtNum(model.hf_context_window)} tokens`} />}
+          {hfSamplerSummary(model) && <InfoRow label="HF Sampler" value={hfSamplerSummary(model) ?? "-"} />}
           <InfoRow label="HF Cache" value={hfCacheSummary(sidecarStatus)} />
         </section>
       )}

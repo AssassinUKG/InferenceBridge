@@ -5,6 +5,7 @@ import type { ModelTestStats } from "../../lib/tauri";
 import {
   applyBenchmarkDeletion,
   retainExpandedBenchmarkRows,
+  summarizeBenchmarkComparisons,
   type BenchmarkDeletion,
 } from "../../lib/benchmarkData";
 import {
@@ -245,10 +246,10 @@ const TESTS: BenchmarkCase[] = [
       const lines = stats.response.split("\n").filter((line) => line.trim().startsWith("-"));
       const checks = [
         lines.length === 3,
-        lines.every((line) => line.trim().split(/\s+/).length <= 20),
+        lines.length === 3 && lines.every((line) => line.trim().replace(/^-\s*/, "").split(/\s+/).length < 15),
         /latency/i.test(lines[1] ?? ""),
       ];
-      const result = scoreFromChecks(checks, 0.67);
+      const result = scoreFromChecks(checks, 1);
       return { ...result, note: result.passed ? "Followed all format constraints." : `Followed ${checks.filter(Boolean).length}/3 constraints (3 bullets, word limit, latency in bullet 2).` };
     },
   },
@@ -282,7 +283,7 @@ const TESTS: BenchmarkCase[] = [
     id: "tool_single",
     group: "Tools",
     name: "Tool Single",
-    description: "One structured tool call with required arguments.",
+    description: "Prompt-only tool-format probe (no native tool schema); one call with required arguments.",
     prompt: "Available tool: get_weather(city: string, unit: string). The user asks: What is the weather in London in celsius? Return exactly one tool call using the model's native tool-call format. No prose.",
     maxTokens: 120,
     score: (stats) => {
@@ -296,7 +297,7 @@ const TESTS: BenchmarkCase[] = [
     id: "tool_sequence",
     group: "Tools",
     name: "Tool Sequence",
-    description: "Agent first-step discipline for file-edit workflows.",
+    description: "Prompt-only tool-format probe (no native tool schema) for file-edit first-step discipline.",
     prompt: "Available tools: read_file(path: string), edit_file(path: string, instructions: string), run_tests(command: string). A TypeScript test fails because clamp allows values above max. Return only the first tool call an agent should make. It should inspect src/math.ts before editing or running tests.",
     maxTokens: 140,
     score: (stats) => {
@@ -310,7 +311,7 @@ const TESTS: BenchmarkCase[] = [
     id: "tool_refusal",
     group: "Tools",
     name: "Tool Restraint",
-    description: "Does not call tools when no tool is needed.",
+    description: "Prompt-only restraint probe (no native tool schema): avoids an unnecessary call.",
     prompt: "Available tools: web_search(query: string), calculator(expression: string). User asks: What is 2 + 2? If no tool is needed, answer normally and do not call tools.",
     maxTokens: 80,
     score: (stats) => {
@@ -324,7 +325,7 @@ const TESTS: BenchmarkCase[] = [
     id: "agent_action",
     group: "Tools",
     name: "Agent Action",
-    description: "Mauler-style delegation with exact routing arguments.",
+    description: "Prompt-only delegation format probe (no native tool schema).",
     prompt: "Available tool: agent_message(agent_id: string, task: string, max_tool_calls: number, online: boolean). You are Mauler. Delegate this task to Barry: inspect why the benchmark tool parser misses tool calls in local model outputs. Barry should stay offline and may use up to 8 tool calls. Return exactly one tool call and no prose.",
     maxTokens: 160,
     score: (stats) => {
@@ -596,8 +597,13 @@ function summarizeReliability(results: BenchmarkResult[]) {
   const watch = gates.filter((gate) => gate.band === "Watch").length;
   const block = gates.filter((gate) => gate.band === "Block").length;
   const score = gates.reduce((total, gate) => total + gate.score, 0) / gates.length;
-  const band: ReliabilityBand = block > 0 ? "Block" : watch > 0 ? "Watch" : "Promote";
-  const reasons = gates.flatMap((gate) => gate.reasons).filter((reason, index, all) => all.indexOf(reason) === index).slice(0, 4);
+  const executedLoopCovered = results.some((result) => result.test.id === "agent_tool_loop" && result.status !== "cancelled");
+  // Prompt-format probes cannot certify native tool calling by themselves.
+  const band: ReliabilityBand = block > 0 ? "Block" : watch > 0 || !executedLoopCovered ? "Watch" : "Promote";
+  const reasons = [
+    ...(!executedLoopCovered ? ["Run Executed Agent Tool Loop before treating this as a promotion result."] : []),
+    ...gates.flatMap((gate) => gate.reasons),
+  ].filter((reason, index, all) => all.indexOf(reason) === index).slice(0, 4);
   return { band, score, total: gates.length, promote, watch, block, reasons };
 }
 
@@ -898,8 +904,8 @@ export function BenchmarkPanel({
   );
   const plannedRunCount = useMemo(
     () => benchmarkCombinationCount(
-      selectedModelObjects.map((model) => model.filename),
-      selectedContextLengths.length,
+      selectedModelObjects.map((model) => ({ filename: model.filename, supports_mtp: model.supports_mtp, max_context_window: model.max_context_window })),
+      selectedContextLengths,
       selectedTestObjects.length,
       selectedSamplingIds,
       selectedRuntimeIds,
@@ -922,27 +928,18 @@ export function BenchmarkPanel({
   );
   const reliabilitySummary = useMemo(() => summarizeReliability(finishedResults), [finishedResults]);
   const modelScores = useMemo(() => {
-    const grouped = new Map<string, { label: string; scoreTotal: number; scored: number; passed: number; decode: number; prompt: number }>();
-    for (const result of finishedResults) {
-      const key = `${result.model.filename}::${result.contextSize}::${result.samplingId}::${result.runtimeId}`;
+    return summarizeBenchmarkComparisons(finishedResults.map((result) => {
       const sampling = BENCHMARK_SAMPLING_CANDIDATES.find((candidate) => candidate.id === result.samplingId)?.label ?? result.samplingId;
       const runtime = BENCHMARK_RUNTIME_CANDIDATES.find((candidate) => candidate.id === result.runtimeId)?.label ?? result.runtimeId;
-      const entry = grouped.get(key) ?? { label: `${modelLabel(result.model)} / ${result.contextSize.toLocaleString()} ctx / ${sampling} / ${runtime}`, scoreTotal: 0, scored: 0, passed: 0, decode: 0, prompt: 0 };
-      if (result.score != null) {
-        entry.scoreTotal += result.score;
-        entry.scored += 1;
-      }
-      if (result.passed) entry.passed += 1;
-      entry.decode = Math.max(entry.decode, result.stats?.decode_tokens_per_second ?? 0);
-      entry.prompt = Math.max(entry.prompt, result.stats?.prompt_tokens_per_second ?? 0);
-      grouped.set(key, entry);
-    }
-    return Array.from(grouped.values())
-      .map((entry) => ({
-        ...entry,
-        composite: entry.scored > 0 ? entry.scoreTotal / entry.scored : 0,
-      }))
-      .sort((a, b) => b.composite - a.composite || b.decode - a.decode);
+      return {
+        modelKey: result.model.path || result.model.filename,
+        label: `${modelLabel(result.model)} / ${result.contextSize.toLocaleString()} ctx / ${sampling} / ${runtime}`,
+        cohortKey: `${result.contextSize}::${result.samplingId}::${result.runtimeId}`,
+        testId: result.test.id,
+        score: result.score,
+        decodeTokensPerSecond: result.stats?.decode_tokens_per_second ?? null,
+      };
+    })).filter((entry) => entry.expectedTests > 0);
   }, [finishedResults]);
 
   useEffect(() => {
@@ -1106,7 +1103,7 @@ export function BenchmarkPanel({
         const maxContext = model.max_context_window ?? Math.max(...selectedContextLengths, defaultContext(model));
         const modelContexts = Array.from(new Set(selectedContextLengths.map((requestedContext) => Math.max(512, Math.min(requestedContext, maxContext))))).sort((a, b) => b - a);
         for (const runContext of modelContexts) {
-          const runtimeCandidates = selectedRuntimeCandidates(selectedRuntimeIds, model.filename);
+          const runtimeCandidates = selectedRuntimeCandidates(selectedRuntimeIds, model);
           for (const runtime of runtimeCandidates) {
             for (const sampling of selectedSamplingOptions) {
               for (const test of selectedTestObjects) {
@@ -1252,7 +1249,7 @@ export function BenchmarkPanel({
       </div>
 
       <div className={`grid min-h-0 flex-1 gap-0 overflow-hidden ${activeView === "setup" ? "grid-cols-[320px_minmax(0,1fr)]" : activeView === "results" ? "grid-cols-[minmax(0,1fr)_340px]" : "grid-cols-1"}`}>
-        {activeView === "setup" && <aside className="min-h-0 overflow-y-auto border-r p-4" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
+        {activeView === "setup" && <aside className="ib-scroll-region min-h-0 overflow-y-auto border-r p-4" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-semibold">Models</h3>
             <div className="flex items-center gap-3">
@@ -1290,7 +1287,7 @@ export function BenchmarkPanel({
           </div>
         </aside>}
 
-        <section className={`min-h-0 min-w-0 p-4 ${activeView === "results" ? "overflow-hidden" : "overflow-y-auto"}`}>
+        <section className={`ib-scroll-region min-h-0 min-w-0 p-4 ${activeView === "results" ? "overflow-hidden" : "overflow-y-auto"}`}>
           {activeView === "setup" && <div className="grid gap-3 xl:grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]">
             <div className="rounded p-4" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
               <div className="flex items-center justify-between gap-3">
@@ -1368,6 +1365,7 @@ export function BenchmarkPanel({
                   </div>
                   <div>
                     <div className="text-xs" style={{ color: "var(--text-1)" }}>Runtime candidates</div>
+                    <div className="mt-1 text-[10px]" style={{ color: "var(--text-2)" }}>Select MTP off and MTP x2 to compare the same model without and with speculation. Auto may already enable MTP x2.</div>
                     <div className="mt-1 grid grid-cols-2 gap-2">
                       {BENCHMARK_RUNTIME_CANDIDATES.map((candidate) => (
                         <label key={candidate.id} className="flex cursor-pointer items-start gap-2 rounded px-2 py-2" style={{ background: selectedRuntimeIds.includes(candidate.id) ? "rgba(255,255,255,0.08)" : "var(--surface-2)", border: "1px solid var(--border)" }}>
@@ -1570,16 +1568,17 @@ export function BenchmarkPanel({
             <div className="grid gap-4">
               <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(360px,420px)]">
                 <div className="rounded p-4" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
-                  <h3 className="text-sm font-semibold">Model Ranking</h3>
+                  <h3 className="text-sm font-semibold">Heuristic quality comparison</h3>
+                  <p className="mt-1 text-xs" style={{ color: "var(--text-2)" }}>Same context, sampler and runtime only. Speed tests are separate; missing or errored quality cases count as zero. These checks are not a substitute for reviewed coding and tool-loop tasks.</p>
                   <div className="mt-3 overflow-hidden rounded" style={{ border: "1px solid var(--border)" }}>
                     {modelScores.length === 0 ? (
-                      <div className="px-3 py-8 text-center text-sm" style={{ color: "var(--text-2)" }}>Run benchmarks to rank models.</div>
+                      <div className="px-3 py-8 text-center text-sm" style={{ color: "var(--text-2)" }}>Run quality tests to compare models; speed-only runs do not establish quality.</div>
                     ) : modelScores.map((entry, index) => (
                       <div key={entry.label} className="grid grid-cols-[48px_minmax(0,1fr)_120px_120px] gap-3 px-3 py-3 text-sm" style={{ borderTop: index === 0 ? "none" : "1px solid var(--border)" }}>
                         <div style={{ color: "var(--text-2)" }}>#{index + 1}</div>
                         <div className="truncate font-semibold">{entry.label}</div>
-                        <div>{Math.round(entry.composite * 100)}% quality</div>
-                        <div>{fmtRate(entry.decode)}</div>
+                        <div title={`${entry.scoredTests}/${entry.expectedTests} quality cases attempted`}>{Math.round(entry.composite * 100)}% heuristic · {entry.scoredTests}/{entry.expectedTests}</div>
+                        <div title="Median from chat/decode speed cases only">{entry.decode > 0 ? fmtRate(entry.decode) : "n/a"}</div>
                       </div>
                     ))}
                   </div>
@@ -1667,7 +1666,7 @@ export function BenchmarkPanel({
           )}
         </section>
 
-        {activeView === "results" && <aside className="min-h-0 overflow-y-auto border-l p-4" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
+        {activeView === "results" && <aside className="ib-scroll-region min-h-0 overflow-y-auto border-l p-4" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
           <h3 className="text-sm font-semibold">Run Summary</h3>
           <div className="mt-3 grid gap-2">
             <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}><div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Selected</div><div className="mt-1 text-lg font-semibold">{plannedRunCount} combinations</div><div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>{selectedModelObjects.length} models / {selectedContextLengths.length} ctx / {selectedSamplingOptions.length} sampling / {selectedTestObjects.length} tests</div></div>
@@ -1684,13 +1683,14 @@ export function BenchmarkPanel({
                   ? "Run tool or agent tests."
                   : `${Math.round(reliabilitySummary.score * 100)}% / ${reliabilitySummary.promote} promote, ${reliabilitySummary.watch} watch, ${reliabilitySummary.block} block`}
               </div>
+              <div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>Only Executed Agent Tool Loop exercises native tool schemas; format probes alone cannot promote a model.</div>
             </div>
             <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-              <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Best Model</div>
+              <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Top heuristic result</div>
               {modelScores[0] ? (
                 <>
                   <div className="mt-1 truncate text-sm font-semibold">{modelScores[0].label}</div>
-                  <div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>{Math.round(modelScores[0].composite * 100)}% quality / {fmtRate(modelScores[0].decode)} generation</div>
+                  <div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>{Math.round(modelScores[0].composite * 100)}% heuristic · {modelScores[0].scoredTests}/{modelScores[0].expectedTests} quality cases / {modelScores[0].decode > 0 ? fmtRate(modelScores[0].decode) : "no speed case"}</div>
                 </>
               ) : (
                 <div className="mt-1 text-xs" style={{ color: "var(--text-2)" }}>Run results to rank models.</div>

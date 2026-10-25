@@ -283,6 +283,27 @@ impl LlamaClient {
         Ok(self.client.post(&url).json(request).send().await?)
     }
 
+    /// Ask the loaded model to count the fully templated chat request, including
+    /// tool schemas and multimodal content, without starting generation.
+    pub async fn chat_input_tokens(&self, request: &serde_json::Value) -> Result<u32> {
+        let url = format!("{}/v1/chat/completions/input_tokens", self.base_url);
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.post(&url).json(request).send(),
+        )
+        .await??;
+        if !response.status().is_success() {
+            anyhow::bail!("llama-server token count returned {}", response.status());
+        }
+        let value: Value = response.json().await?;
+        let count = value
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or_else(|| anyhow::anyhow!("llama-server token count omitted input_tokens"))?;
+        Ok(count)
+    }
+
     /// Query slot information for context/KV monitoring.
     pub async fn get_slots(&self) -> Result<Vec<SlotInfo>> {
         let url = format!("{}/slots", self.base_url);

@@ -30,6 +30,7 @@ pub struct DetectedImageLabSetup {
     pub runner_path: String,
     pub transformer_path: String,
     pub text_encoder_path: String,
+    pub vision_encoder_path: String,
     pub vae_path: String,
     pub output_dir: String,
 }
@@ -57,7 +58,9 @@ pub struct ImageSwapCertificationReport {
 }
 
 #[tauri::command]
-pub async fn detect_image_lab_setup() -> Result<DetectedImageLabSetup, String> {
+pub async fn detect_image_lab_setup(
+    state: tauri::State<'_, SharedState>,
+) -> Result<DetectedImageLabSetup, String> {
     let mut search_roots = Vec::new();
     if let Ok(current_dir) = std::env::current_dir() {
         search_roots.push(current_dir);
@@ -80,16 +83,30 @@ pub async fn detect_image_lab_setup() -> Result<DetectedImageLabSetup, String> {
     let models_root = lab_root
         .join("artifacts")
         .join("models")
-        .join("qwen-image-2512");
-    let runner_path = find_named_file(&runtime_root, "sd-cli.exe")
-        .ok_or_else(|| "The tested sd-cli.exe runtime was not found".to_string())?;
-    let transformer_path = models_root.join("qwen-image-2512-Q6_K.gguf");
-    let text_encoder_path = models_root.join("Qwen2.5-VL-7B-Instruct.Q8_0.gguf");
-    let vae_path = models_root.join("qwen_image_vae.safetensors");
+        .join("qwen-image-2.1");
+    let configured_runner = {
+        let app_state = state.read().await;
+        app_state.config.image_generation.runner_path.clone()
+    };
+    let runner_path = crate::image_generation::select_image_runner(
+        &runtime_root,
+        &configured_runner,
+    )
+    .ok_or_else(|| {
+        "No configured or certified sd-cli.exe runtime was found; select a tested runner manually"
+            .to_string()
+    })?;
+    let transformer_path = models_root.join("qwen-image-2.1-Q4_K_M.gguf");
+    let text_encoder_path = models_root.join("Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf");
+    let vision_encoder_path = models_root.join("mmproj-F16.gguf");
+    let vae_path = models_root
+        .join("vae")
+        .join("qwen_image_2.1_vae_bf16.safetensors");
     for (label, path) in [
         ("Qwen-Image transformer", &transformer_path),
         ("Qwen text encoder", &text_encoder_path),
-        ("Qwen image VAE", &vae_path),
+        ("Qwen vision projector", &vision_encoder_path),
+        ("Qwen-Image 2.1 VAE", &vae_path),
     ] {
         if !path.is_file() {
             return Err(format!("{label} was not found at {}", path.display()));
@@ -99,6 +116,7 @@ pub async fn detect_image_lab_setup() -> Result<DetectedImageLabSetup, String> {
         runner_path: runner_path.to_string_lossy().to_string(),
         transformer_path: transformer_path.to_string_lossy().to_string(),
         text_encoder_path: text_encoder_path.to_string_lossy().to_string(),
+        vision_encoder_path: vision_encoder_path.to_string_lossy().to_string(),
         vae_path: vae_path.to_string_lossy().to_string(),
         output_dir: lab_root
             .join("ib-generated-images")
@@ -988,7 +1006,7 @@ async fn run_image_swap_certification_case(
             width: Some(64),
             height: Some(64),
             steps: Some(1),
-            cfg_scale: Some(2.5),
+            cfg_scale: Some(6.0),
             sampling_method: Some("euler".to_string()),
             negative_prompt: None,
             reference_image: None,
@@ -2240,28 +2258,4 @@ async fn remove_partial_output(path: &PathBuf) {
     if tokio::fs::metadata(path).await.is_ok() {
         let _ = tokio::fs::remove_file(path).await;
     }
-}
-
-fn find_named_file(root: &std::path::Path, filename: &str) -> Option<PathBuf> {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(filename))
-            {
-                return Some(path);
-            }
-            if path.is_dir() {
-                pending.push(path);
-            }
-        }
-    }
-    None
 }
