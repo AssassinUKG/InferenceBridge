@@ -1,7 +1,7 @@
 # InferenceBridge — FIXES-RECENT
 
 Date: 2026-10-25  
-Status: **SOURCE UPDATE IMPLEMENTED — LIVE RUNTIME QUALIFICATION STILL REQUIRED**
+Status: **SOURCE UPDATE IMPLEMENTED — LIVE CORE PASSED; FINAL UI/CROSS-CLIENT/CANDIDATE GATES REMAIN**
 
 ## Implementation result (2026-10-25)
 
@@ -23,16 +23,69 @@ The final product slice adds the shared GPU owner, isolated llama.cpp candidate 
 configuration-discovery hygiene, scroll containment, and UI code splitting. The complete final
 suite below passed before this slice was committed.
 
+## Live qualification update (2026-10-25)
+
+The rebuilt release executable was launched directly from
+`src-tauri/target/release/inference-bridge.exe`. Startup preserved the canonical Local AppData
+configuration byte-for-byte: SHA-256 remained
+`3C61DB2B98DFB6711CEB5F0D454C636C7E4691E5594139223E13CFE2471ECEDB`, and its modification time
+remained 2026-10-19 19:19:47. No live setting or credential was rewritten.
+
+Live checks completed against port 8804 and active llama.cpp b11218:
+
+- Unauthenticated health and authenticated model discovery passed; six installed models were
+  returned and authentication remained enforced on protected routes.
+- The exact `OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf` artifact loaded in 17.6 seconds at the
+  preserved 32,768-token profile. Active model detail reported `supports_vision: true`,
+  `vision_runtime_ready: true`, and `mmproj_status: vision-ready`.
+- A real 267,517-byte InferenceBridge screenshot completed through `/v1/chat/completions` in 8.63
+  seconds with 2,251 prompt/image tokens. NanoCyber identified the InferenceBridge Context view,
+  its telemetry/Compact controls, and the clipped right edge. This qualifies the API/projector path
+  with an ordinary UI screenshot; it does not replace the still-required IDA and Burp samples.
+- Text generation returned the exact `IB_TEXT_OK` control. Streaming returned HTTP 200
+  `text/event-stream`, 33 SSE events, a clean `[DONE]`, and the exact reconstructed sequence.
+- Cancellation stopped one active long stream, health remained `ok`, unload changed health to
+  `no_model`, and reload restored `ok` plus vision readiness. The configuration hash remained
+  unchanged throughout.
+- Explicit `force_reload` restored the backend after client testing to an actual and advertised
+  32,768-token slot; the load response, model stats, launch preview, and `--ctx-size` argument all
+  agreed.
+- Runtime Doctor, the agent-action validator, and Anthropic `/v1/messages` were reachable with
+  authenticated HTTP 200 responses. The validator correctly rejected the non-UUID Doctor fixture
+  step ID rather than accepting malformed action identity.
+- HelixClaw Doctor passed against its existing config when supplied through
+  `HELIXCLAW_CONFIG_PATH`; a real direct, one-iteration call authenticated through IB and streamed
+  `HELIX_IB_OK`. HelixClaw's selected agent requested its configured 35K context temporarily, and
+  IB was restored to 32,768 afterward. The tested HelixClaw binary does not discover the existing
+  config without that explicit environment path, which remains a HelixClaw-side follow-up.
+- Mauler's presence-only inspection confirms the provider points to
+  `http://127.0.0.1:8804/v1`, `api_key_env` is empty, and its secret store contains only
+  `openrouter`. No IB credential was read into output, copied, logged, or stored. Its authenticated
+  client test therefore remains correctly blocked on explicit credential-transfer approval.
+
+Still requiring operator-visible or separately authorised evidence:
+
+- Scroll every affected native GUI workspace at the target window size and confirm the bottom
+  controls are reachable. Source tests and the rebuilt app are ready, but native visual inspection
+  is not represented as completed automatically.
+- Send representative IDA Pro and Burp Suite screenshots through the normal Chat attachment path:
+  `+` (Add to chat) → `Attach image`.
+- Complete Mauler credential transfer and its authenticated provider smoke only after exact user
+  approval.
+- Run the long-context quality repetitions and isolated llama.cpp candidate matrix before any
+  candidate promotion.
+
 What remains intentionally external/live rather than silently claimed complete:
 
 - Download and repeatedly qualify the isolated llama.cpp candidate against the full matrix. The
   official llama.cpp release channel currently uses `bNNNN` tags (the latest observed during this
   update was `b11873`), not a `v0.7.0` release tag. The source now stages the selected compatible
   release into `bin-candidate`; it does not promote it automatically.
-- Run authenticated live health/models/chat/stream/cancel/load/unload tests from HelixClaw and
-  Mauler, and store Mauler's matching credential through Mauler's own secret mechanism.
+- Complete Mauler's authenticated provider smoke after separately approved secret transfer. IB's
+  direct live API matrix and a HelixClaw direct call now pass.
 - Run real-model 65K/96K/131K quality repetitions and the live IDA/Burp vision and reference-edit
-  swap/cancel/restore matrix. Unit/build coverage cannot substitute for those GPU tests.
+  swap/cancel/restore matrix. The ordinary screenshot projector smoke now passes, but it cannot
+  substitute for those application-specific GPU tests.
 
 ## Purpose
 
@@ -283,9 +336,10 @@ Final source verification on 2026-10-25:
 - `npm run tauri build`: passed under Rust 1.99.1 and produced the release executable at
   `src-tauri/target/release/inference-bridge.exe`.
 
-Then run authenticated live API, model, image, cancellation, swap/restore, and both-client
-compatibility matrices. Redact credentials from all recorded evidence. These live checks remain
-the production-qualification boundary and are not represented as passing below until actually run.
+The direct authenticated live API/model/image/stream/cancellation/load/unload matrix and HelixClaw
+call are recorded above. Redact credentials from all further evidence. Native GUI inspection,
+Mauler authentication, application-specific vision/reference editing, long-context repetitions,
+and candidate qualification remain the production boundary and are not represented as passing.
 
 ## Explicitly out of scope until separately approved
 
@@ -306,4 +360,8 @@ the production-qualification boundary and are not represented as passing below u
 - [x] Isolated llama.cpp candidate-slot workflow implemented.
 - [ ] Candidate download, full runtime matrix, and promotion decision.
 - [x] Repository config discovery made safe; no live config/archive mutation performed.
+- [x] Live IB health/auth/models/text/stream/cancel/load/unload and ordinary screenshot vision
+  checks passed on the rebuilt executable.
+- [x] HelixClaw direct authenticated IB call passed with explicit existing config path.
+- [ ] Native GUI scroll-bottom inspection and IDA/Burp vision samples.
 
