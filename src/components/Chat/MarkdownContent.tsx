@@ -7,23 +7,11 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Check, Copy, ExternalLink, Eye, FileCode2 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-shell";
+import { safeMarkdownUrl } from "../../lib/markdownSecurity";
 import "highlight.js/styles/github-dark-dimmed.css";
 import "katex/dist/katex.min.css";
 
 let mermaidRenderId = 0;
-
-function safeUrl(raw: string | undefined, image = false) {
-  if (!raw) return null;
-  const value = raw.trim();
-  if (image && /^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(value)) return value;
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    return parsed.toString();
-  } catch {
-    return value.startsWith("#") ? value : null;
-  }
-}
 
 function nodeText(node: React.ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -94,7 +82,9 @@ function MermaidDiagram({ code }: { code: string }) {
         const sanitized = DOMPurify.sanitize(result.svg, {
           USE_PROFILES: { svg: true, svgFilters: true },
           FORBID_TAGS: ["script", "foreignObject", "iframe", "object", "embed"],
-          FORBID_ATTR: ["onload", "onclick", "onerror", "style"],
+          FORBID_ATTR: ["onload", "onclick", "onerror", "style", "href", "xlink:href"],
+          ALLOW_UNKNOWN_PROTOCOLS: false,
+          SANITIZE_DOM: true,
         });
         if (active) {
           setSvg(sanitized);
@@ -166,7 +156,7 @@ function CodeBlock({
 
 function SourceLink({ href, children }: { href?: string; children: React.ReactNode }) {
   const [cardOpen, setCardOpen] = useState(false);
-  const safe = safeUrl(href);
+  const safe = safeMarkdownUrl(href);
   const numeric = /^\d{1,3}$/.test(nodeText(children).trim());
   const host = useMemo(() => {
     if (!safe || safe.startsWith("#")) return "";
@@ -217,7 +207,7 @@ export function MarkdownContent({ content, onOpenHtml }: Props) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[[rehypeHighlight, { detect: false, subset: ["bash", "css", "javascript", "json", "markdown", "python", "rust", "typescript", "xml"] }], rehypeKatex]}
-        urlTransform={(url, key) => safeUrl(url, key === "src") ?? ""}
+        urlTransform={(url, key) => safeMarkdownUrl(url, key === "src") ?? ""}
         components={{
           pre: ({ children }) => <CodeBlock onOpenHtml={onOpenHtml}>{children}</CodeBlock>,
           code: ({ className, children }) => <code className={className ?? "rounded border border-white/7 bg-white/8 px-1 py-0.5 font-mono text-[12px] text-[#eeeeee]"}>{children}</code>,
@@ -237,7 +227,7 @@ export function MarkdownContent({ content, onOpenHtml }: Props) {
           td: ({ children }) => <td className="border-b border-white/[0.06] px-3 py-1.5 text-gray-300">{children}</td>,
           a: ({ href, children }) => <SourceLink href={href}>{children}</SourceLink>,
           img: ({ src, alt }) => {
-            const safe = safeUrl(typeof src === "string" ? src : undefined, true);
+            const safe = safeMarkdownUrl(typeof src === "string" ? src : undefined, true);
             return safe ? <img src={safe} alt={alt ?? "Generated content"} loading="lazy" className="my-3 max-h-[520px] max-w-full rounded-xl border border-white/8 object-contain" /> : <span className="text-xs text-amber-300">[Blocked unsafe image]</span>;
           },
           strong: ({ children }) => <strong className="font-semibold text-slate-100">{children}</strong>,

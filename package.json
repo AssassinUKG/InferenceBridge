@@ -11,7 +11,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "node --test tests/chatNames.test.mjs tests/chatPresentation.test.mjs tests/chatQueue.test.mjs tests/conversationUi.test.mjs tests/desktopToolPolicy.test.mjs tests/generatedImagePresentation.test.mjs tests/modelHubLayout.test.mjs tests/liveStreams.test.mjs tests/modelLoadProfiles.test.mjs tests/kvCache.test.mjs tests/benchmarkData.test.mjs tests/benchmarkMatrix.test.mjs tests/benchmarkLayout.test.mjs tests/scrollLayout.test.mjs tests/downloads.test.mjs && node tests/inferencebridge.test.cjs",
+    "test": "node --test tests/chatNames.test.mjs tests/chatPresentation.test.mjs tests/chatQueue.test.mjs tests/conversationUi.test.mjs tests/desktopToolPolicy.test.mjs tests/generatedImagePresentation.test.mjs tests/modelHubLayout.test.mjs tests/liveStreams.test.mjs tests/modelLoadProfiles.test.mjs tests/kvCache.test.mjs tests/benchmarkData.test.mjs tests/benchmarkMatrix.test.mjs tests/benchmarkLayout.test.mjs tests/scrollLayout.test.mjs tests/markdownSecurity.test.mjs tests/downloads.test.mjs && node tests/inferencebridge.test.cjs",
     "test:api": "node tests/inferencebridge.test.cjs"
   },
   "devDependencies": {
@@ -31,10 +31,10 @@
   "dependencies": {
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-shell": "^2.3.5",
-    "dompurify": "^3.4.12",
-    "katex": "^0.17.0",
+    "dompurify": "^3.4.17",
+    "katex": "^0.19.1",
     "lucide-react": "^1.24.0",
-    "mermaid": "^11.16.0",
+    "mermaid": "^12.2.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "react-markdown": "^10.1.0",
@@ -42,5 +42,8 @@
     "rehype-katex": "^7.0.1",
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0"
+  },
+  "overrides": {
+    "katex": "$katex"
   }
 }
