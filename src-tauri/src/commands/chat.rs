@@ -8,7 +8,8 @@ use crate::normalize::images::normalize_inline_image_payload;
 use crate::session::db::MessageInfo;
 use crate::state::{
     append_live_stream_delta_for_request, begin_live_generation, cancel_all_generations,
-    cancel_generation_for_session, finish_generation_for_request, GenerationHandle, SharedState,
+    cancel_generation_for_request, cancel_generation_for_session, finish_generation_for_request,
+    GenerationHandle, SharedState,
 };
 use crate::templates::engine::{render_prompt_with_tools, ChatMessage};
 use serde_json::{json, Value};
@@ -2652,6 +2653,19 @@ pub async fn stop_generation(
     };
     tracing::info!(count, session_id = ?session_id, "stop_generation: cancellation token fired");
     Ok(())
+}
+
+#[tauri::command]
+pub async fn stop_generation_request(
+    state: tauri::State<'_, SharedState>,
+    request_id: String,
+) -> Result<bool, String> {
+    if request_id.trim().is_empty() {
+        return Err("A request ID is required.".to_string());
+    }
+    let cancelled = cancel_generation_for_request(state.inner(), &request_id).await;
+    tracing::info!(request_id, cancelled, "stop_generation_request completed");
+    Ok(cancelled)
 }
 
 #[cfg(test)]

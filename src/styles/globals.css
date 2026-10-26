@@ -635,6 +635,12 @@ input[type="range"]::-webkit-slider-runnable-track {
     border-color: rgba(52, 211, 153, 0.24);
   }
 
+  .ib-logs-tool-button.is-danger {
+    color: #fda4af;
+    background: rgba(251, 113, 133, 0.08);
+    border-color: rgba(251, 113, 133, 0.24);
+  }
+
   .ib-logs-archive-error {
     display: inline-flex;
     height: 28px;

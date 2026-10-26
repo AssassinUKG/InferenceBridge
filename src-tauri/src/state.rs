@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -435,6 +435,51 @@ pub async fn finish_generation_for_request(state: &SharedState, request_id: &str
     }
 }
 
+/// Repair legacy or interrupted request state before it is exposed as live.
+///
+/// `generation_cancels` is the authoritative registry for work that can still
+/// be cancelled. A historical stream can retain a running label after an
+/// abrupt client/process exit, but it must not make Runtime Status or Chat look
+/// busy once its request is absent from that registry.
+pub fn reconcile_orphaned_generation_state(s: &mut AppState) -> Vec<LiveStreamSnapshot> {
+    let active_request_ids = s.generation_cancels.keys().cloned().collect::<HashSet<_>>();
+    let mut reconciled = Vec::new();
+
+    for stream in &mut s.live_streams {
+        if matches!(stream.status.as_str(), "running" | "streaming")
+            && !active_request_ids.contains(&stream.request_id)
+        {
+            stream.status = "disconnected".to_string();
+            reconciled.push(stream.clone());
+        }
+    }
+
+    if let Some(current) = s.live_stream.as_mut() {
+        if let Some(snapshot) = reconciled
+            .iter()
+            .find(|snapshot| snapshot.request_id == current.request_id)
+        {
+            *current = snapshot.clone();
+        } else if matches!(current.status.as_str(), "running" | "streaming")
+            && !active_request_ids.contains(&current.request_id)
+        {
+            current.status = "disconnected".to_string();
+            reconciled.push(current.clone());
+        }
+    }
+
+    if s.active_generation.as_ref().is_some_and(|generation| {
+        !matches!(generation.status.as_str(), "running" | "streaming")
+            || !active_request_ids.contains(&generation.id)
+    }) {
+        s.active_generation = None;
+    }
+    s.generation_sessions
+        .retain(|request_id, _| active_request_ids.contains(request_id));
+
+    reconciled
+}
+
 pub async fn begin_live_generation(
     state: &SharedState,
     source: &str,
@@ -518,6 +563,43 @@ pub async fn cancel_all_generations(state: &SharedState) -> usize {
         }
     }
     count
+}
+
+pub async fn cancel_generation_for_request(state: &SharedState, request_id: &str) -> bool {
+    let request_id = request_id.trim();
+    if request_id.is_empty() {
+        return false;
+    }
+
+    let (handle, snapshot, cancelled) = {
+        let mut s = state.write().await;
+        s.generation_sessions.remove(request_id);
+        let cancelled = if let Some(cancel) = s.generation_cancels.remove(request_id) {
+            cancel.cancel();
+            s.cumulative_metrics.total_cancellations += 1;
+            true
+        } else {
+            false
+        };
+        let snapshot = cancelled.then(|| {
+            update_live_stream_locked(&mut s, request_id, |stream| {
+                stream.status = "cancelled".to_string();
+            })
+        });
+        if cancelled
+            && s.active_generation
+                .as_ref()
+                .is_some_and(|active| active.id == request_id)
+        {
+            s.active_generation = None;
+        }
+        (s.app_handle.clone(), snapshot.flatten(), cancelled)
+    };
+
+    if let (Some(handle), Some(snapshot)) = (handle, snapshot) {
+        let _ = handle.emit("llm-stream-done", snapshot);
+    }
+    cancelled
 }
 
 /// Stop only GUI work for this conversation. The Context emergency stop uses
@@ -816,9 +898,9 @@ pub fn summarize_reasoning_tokens(
 mod tests {
     use super::{
         append_live_stream_delta_for_request, begin_api_generation, begin_live_generation,
-        cancel_all_generations, cancel_generation_for_session,
-        capture_live_stream_request_for_request, finish_generation_for_request, AppState,
-        GenerationDropGuard,
+        cancel_all_generations, cancel_generation_for_request, cancel_generation_for_session,
+        capture_live_stream_request_for_request, finish_generation_for_request,
+        reconcile_orphaned_generation_state, AppState, GenerationDropGuard,
     };
     use crate::config::AppConfig;
     use std::sync::Arc;
@@ -885,6 +967,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orphaned_running_generation_reconciles_to_disconnected() {
+        let state = Arc::new(RwLock::new(
+            AppState::new(AppConfig::default()).expect("state should initialize"),
+        ));
+        let generation = begin_live_generation(
+            &state,
+            "gui",
+            Some("orphaned-chat".to_string()),
+            "model-a".to_string(),
+        )
+        .await;
+
+        let mut s = state.write().await;
+        s.generation_cancels.remove(&generation.request_id);
+        let repaired = reconcile_orphaned_generation_state(&mut s);
+
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].request_id, generation.request_id);
+        assert_eq!(repaired[0].status, "disconnected");
+        assert!(s.active_generation.is_none());
+        assert!(s.generation_sessions.is_empty());
+        assert_eq!(
+            s.live_stream.as_ref().map(|stream| stream.status.as_str()),
+            Some("disconnected")
+        );
+        assert_eq!(
+            s.live_streams
+                .iter()
+                .find(|stream| stream.request_id == generation.request_id)
+                .map(|stream| stream.status.as_str()),
+            Some("disconnected")
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_running_generation_is_not_reconciled() {
+        let state = Arc::new(RwLock::new(
+            AppState::new(AppConfig::default()).expect("state should initialize"),
+        ));
+        let generation = begin_api_generation(&state, "model-a".to_string()).await;
+
+        let mut s = state.write().await;
+        let repaired = reconcile_orphaned_generation_state(&mut s);
+
+        assert!(repaired.is_empty());
+        assert_eq!(
+            s.active_generation.as_ref().map(|active| &active.id),
+            Some(&generation.request_id)
+        );
+        assert_eq!(
+            s.live_stream.as_ref().map(|stream| stream.status.as_str()),
+            Some("running")
+        );
+    }
+
+    #[tokio::test]
     async fn stopping_one_chat_does_not_cancel_api_or_other_chat_work() {
         let state = Arc::new(RwLock::new(
             AppState::new(AppConfig::default()).expect("state should initialize"),
@@ -919,6 +1057,39 @@ mod tests {
                 .find(|stream| stream.request_id == first.request_id)
                 .map(|stream| stream.status.as_str()),
             Some("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_one_request_leaves_other_requests_running() {
+        let state = Arc::new(RwLock::new(
+            AppState::new(AppConfig::default()).expect("state should initialize"),
+        ));
+        let first = begin_api_generation(&state, "model-a".to_string()).await;
+        let second = begin_api_generation(&state, "model-b".to_string()).await;
+
+        assert!(cancel_generation_for_request(&state, &first.request_id).await);
+        assert!(first.cancel.is_cancelled());
+        assert!(!second.cancel.is_cancelled());
+        assert!(!cancel_generation_for_request(&state, "missing-request").await);
+
+        let s = state.read().await;
+        assert!(!s.generation_cancels.contains_key(&first.request_id));
+        assert!(s.generation_cancels.contains_key(&second.request_id));
+        assert_eq!(s.cumulative_metrics.total_cancellations, 1);
+        assert_eq!(
+            s.live_streams
+                .iter()
+                .find(|stream| stream.request_id == first.request_id)
+                .map(|stream| stream.status.as_str()),
+            Some("cancelled")
+        );
+        assert_eq!(
+            s.live_streams
+                .iter()
+                .find(|stream| stream.request_id == second.request_id)
+                .map(|stream| stream.status.as_str()),
+            Some("running")
         );
     }
 

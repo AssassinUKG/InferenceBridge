@@ -1,5 +1,5 @@
-use crate::state::{cancel_all_generations, SharedState};
-use axum::extract::State;
+use crate::state::{cancel_all_generations, cancel_generation_for_request, SharedState};
+use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Json, Response};
 
@@ -159,6 +159,25 @@ pub async fn cancel_inference(State(state): State<SharedState>) -> Json<CancelRe
         Json(CancelResponse {
             cancelled: false,
             message: "No active inference request to cancel".to_string(),
+        })
+    }
+}
+
+pub async fn cancel_inference_request(
+    State(state): State<SharedState>,
+    Path(request_id): Path<String>,
+) -> Json<CancelResponse> {
+    let cancelled = cancel_generation_for_request(&state, &request_id).await;
+    if cancelled {
+        tracing::info!(request_id, "Inference request cancelled via API");
+        Json(CancelResponse {
+            cancelled: true,
+            message: "Cancelled inference request".to_string(),
+        })
+    } else {
+        Json(CancelResponse {
+            cancelled: false,
+            message: "Request is not active or does not exist".to_string(),
         })
     }
 }

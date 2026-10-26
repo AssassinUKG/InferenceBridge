@@ -544,6 +544,8 @@ function LiveStreamFeedV2({
     }
   });
   const [archiveError, setArchiveError] = useState("");
+  const [cancellingRequestId, setCancellingRequestId] = useState<string | null>(null);
+  const [requestCancelError, setRequestCancelError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const outputRef = useRef<HTMLDivElement | null>(null);
 
@@ -604,9 +606,10 @@ function LiveStreamFeedV2({
     }
   }, [archiveEnabled, streams]);
 
-  const active = activeLiveStream(streams);
+  const activeStreams = streams.filter((stream) => isLiveStreamRunningStatus(stream.status));
+  const active = activeLiveStream(activeStreams);
   const latestCompletedOrActive = active ?? streams[streams.length - 1] ?? null;
-  const isRunning = !!active;
+  const isRunning = activeStreams.length > 0;
 
   useEffect(() => {
     if (active?.request_id) setSelectedRequestId(active.request_id);
@@ -705,6 +708,25 @@ function LiveStreamFeedV2({
     setStreams([]);
     setSelectedRequestId(null);
   };
+  const cancelRequest = async (requestId: string) => {
+    if (cancellingRequestId) return;
+    setCancellingRequestId(requestId);
+    setRequestCancelError("");
+    try {
+      const cancelled = await api.stopGenerationRequest(requestId);
+      if (!cancelled) {
+        setRequestCancelError("That request is no longer active.");
+        return;
+      }
+      setStreams((current) => current.map((stream) =>
+        stream.request_id === requestId ? { ...stream, status: "cancelled" } : stream
+      ));
+    } catch (error) {
+      setRequestCancelError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCancellingRequestId(null);
+    }
+  };
 
   return (
     <section className="ib-logs-workspace flex h-full min-h-0 flex-col" data-testid="logs-workspace">
@@ -717,7 +739,7 @@ function LiveStreamFeedV2({
             </div>
             <div className="truncate text-[11px]" style={{ color: "var(--text-2)" }}>
               {active
-                ? `Live · ${formatLiveElapsed(active.started_at, nowMs)} · ${active.events.length || "waiting for first"} event${active.events.length === 1 ? "" : "s"}`
+                ? `${activeStreams.length === 1 ? "Live" : `${activeStreams.length} live requests`} · latest ${formatLiveElapsed(active.started_at, nowMs)} · ${active.events.length || "waiting for first"} event${active.events.length === 1 ? "" : "s"}`
                 : latestCompletedOrActive
                   ? `Latest ${latestCompletedOrActive.status} · ${formatLiveDateTime(latestCompletedOrActive.started_at)}`
                   : "Waiting for the next generation"}
@@ -725,7 +747,7 @@ function LiveStreamFeedV2({
           </div>
         </div>
         <div className="ib-logs-stat-strip" aria-label="Visible log totals">
-          <LogMetric label="Requests" value={visibleStreams.length} tone="neutral" />
+          <LogMetric label="Live" value={activeStreams.length} tone={activeStreams.length ? "info" : "neutral"} />
           <LogMetric label="Events" value={aggregate.events} tone="info" />
           <LogMetric label="Tools" value={aggregate.tools} tone="tool" />
           <LogMetric label="Files" value={aggregate.files} tone="file" />
@@ -755,6 +777,20 @@ function LiveStreamFeedV2({
           {active && (
             <button type="button" className={`ib-logs-tool-button ${followLive ? "is-live" : ""}`} onClick={() => setFollowLive((value) => !value)} title={followLive ? "Pause automatic scrolling" : "Resume automatic scrolling"}>
               <Activity size={13} /> {followLive ? "Following" : "Resume"}
+            </button>
+          )}
+          {selectedStream && isLiveStreamRunningStatus(selectedStream.status) && (
+            <button
+              type="button"
+              className="ib-logs-tool-button is-danger"
+              onClick={() => { void cancelRequest(selectedStream.request_id); }}
+              disabled={cancellingRequestId !== null}
+              title={`Cancel only request ${selectedStream.request_id}`}
+            >
+              {cancellingRequestId === selectedStream.request_id
+                ? <LoaderCircle className="animate-spin" size={13} />
+                : <Square size={13} />}
+              {cancellingRequestId === selectedStream.request_id ? "Stopping" : "Stop selected"}
             </button>
           )}
           <button
@@ -787,6 +823,7 @@ function LiveStreamFeedV2({
             <X size={13} /> Clear
           </button>
           {archiveError && <span className="ib-logs-archive-error" title={archiveError}>Archive unavailable</span>}
+          {requestCancelError && <span className="ib-logs-archive-error" title={requestCancelError}>Cancel failed</span>}
         </div>
       </header>
 

@@ -3298,6 +3298,13 @@ pub async fn collect_process_status(state: SharedState) -> Result<ProcessStatusI
         } else if s.process.mark_idle_if_no_child() {
             clear_runtime_after_backend_exit(&mut s, None);
         }
+        let reconciled = crate::state::reconcile_orphaned_generation_state(&mut s);
+        if !reconciled.is_empty() {
+            tracing::warn!(
+                count = reconciled.len(),
+                "Reconciled orphaned generation state before reporting runtime status"
+            );
+        }
     }
 
     // Extract everything we need from the lock, then drop it before any I/O

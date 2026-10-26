@@ -1040,6 +1040,10 @@ fn api_routes() -> Router<SharedState> {
             "/inference/cancel",
             axum::routing::post(super::metrics::cancel_inference),
         )
+        .route(
+            "/inference/cancel/:request_id",
+            axum::routing::post(super::metrics::cancel_inference_request),
+        )
 }
 
 fn native_api_routes() -> Router<SharedState> {

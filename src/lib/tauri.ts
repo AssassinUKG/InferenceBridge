@@ -358,6 +358,9 @@ export const sendMessage = (
 export const stopGeneration = (sessionId?: string | null) =>
   invoke<void>("stop_generation", { sessionId: sessionId ?? null });
 
+export const stopGenerationRequest = (requestId: string) =>
+  invoke<boolean>("stop_generation_request", { requestId });
+
 export const getDesktopToolSettings = () =>
   invoke<DesktopToolSettings>("get_desktop_tool_settings");
 

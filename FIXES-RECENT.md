@@ -43,6 +43,29 @@ remained byte-for-byte unchanged at SHA-256
 2026-10-19 modification time. The live runtime intentionally remains at its prior `Auto` reasoning
 mode until the operator chooses On or Off in Chat.
 
+## Abandoned stream-state reconciliation (2026-10-26)
+
+Runtime status no longer reconstructs an active generation from an orphaned historical SSE record.
+Before reporting status, IB now checks every `running`/`streaming` record against the authoritative
+request cancellation registry. Orphans become `disconnected`, stale singleton/session ownership is
+cleared, and registered work remains active. This complements the existing response-body drop guard,
+which already closes requests dropped before upstream headers, before the body is polled, or after
+the first output. Focused regressions cover orphan repair, active-request preservation, and the
+unpolled-body disconnect path. `IB-057` is closed in the reliability tracker.
+
+## Request-scoped cancellation (2026-10-26)
+
+IB can now cancel one generation without stopping unrelated Chat or API work. The new authenticated
+`POST /v1/inference/cancel/:request_id` route and Tauri command share the same request-scoped state
+transition. Logs shows the number of concurrent live requests and provides **Stop selected** for the
+request currently being inspected; the existing unscoped stop remains the deliberate emergency stop.
+The cancellation metric increments once, the selected stream becomes `cancelled`, and sibling
+request tokens, registry entries, and running status remain intact. This completes `IB-024`.
+The combined batch passed 116 frontend tests, 443 Rust tests, strict all-target Clippy, the Vite
+production build, and the Windows Tauri release build. After restart, the scoped and emergency
+cancel routes both passed their idle safety smoke, NanoCyber returned healthy at 32,768 context with
+one slot and vision attached, and the canonical config hash/timestamp remained unchanged.
+
 ## Live qualification update (2026-10-25)
 
 The rebuilt release executable was launched directly from

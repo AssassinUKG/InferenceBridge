@@ -27,6 +27,7 @@ import {
 
 const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
 const globalStylesSource = await readFile(new URL("../src/styles/globals.css", import.meta.url), "utf8");
+const tauriSource = await readFile(new URL("../src/lib/tauri.ts", import.meta.url), "utf8");
 
 const snapshot = (requestId, extra = {}) => ({
   request_id: requestId,
@@ -367,4 +368,12 @@ test("Logs defaults to a connected trace explorer with timeline and cleaned term
   assert.match(appSource, /data-testid="logs-compare-view"/);
   assert.match(globalStylesSource, /\.ib-trace-explorer[\s\S]*grid-template-columns/);
   assert.match(globalStylesSource, /\.ib-trace-map[\s\S]*background-size: 26px 26px/);
+});
+
+test("Logs exposes multi-active state and request-scoped cancellation", () => {
+  assert.match(appSource, /activeStreams = streams\.filter/);
+  assert.match(appSource, /"Stopping" : "Stop selected"/);
+  assert.match(appSource, /api\.stopGenerationRequest\(requestId\)/);
+  assert.match(tauriSource, /invoke<boolean>\("stop_generation_request", \{ requestId \}\)/);
+  assert.match(globalStylesSource, /\.ib-logs-tool-button\.is-danger/);
 });

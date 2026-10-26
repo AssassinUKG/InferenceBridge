@@ -498,7 +498,7 @@ curl -X POST http://127.0.0.1:8800/v1/responses \
 
 ### POST /v1/inference/cancel
 
-Cancel the currently active inference request.
+Cancel every active inference request. This remains the emergency-stop route.
 
 ```bash
 curl -X POST http://127.0.0.1:8800/v1/inference/cancel
@@ -509,9 +509,20 @@ curl -X POST http://127.0.0.1:8800/v1/inference/cancel
 ```json
 {
   "cancelled": true,
-  "message": "Active inference request cancelled"
+  "message": "Cancelled 2 active inference request(s)"
 }
 ```
+
+### POST /v1/inference/cancel/:request_id
+
+Cancel exactly one active request while other Chat/API requests continue. Request IDs are exposed
+by `/v1/runtime/status` in `live_streams` and in the Logs trace explorer.
+
+```bash
+curl -X POST http://127.0.0.1:8800/v1/inference/cancel/REQUEST_ID
+```
+
+The response sets `cancelled` to `false` when the request is already terminal or unknown.
 
 If nothing is running:
 
@@ -697,7 +708,8 @@ curl -X POST http://127.0.0.1:8800/v1/inference/cancel
 | POST | `/v1/chat/completions` | | Chat completions |
 | POST | `/v1/completions` | | Text completions |
 | POST | `/v1/responses` | | Responses API |
-| POST | `/v1/inference/cancel` | | Cancel active inference |
+| POST | `/v1/inference/cancel` | | Cancel every active inference request |
+| POST | `/v1/inference/cancel/:request_id` | | Cancel one active inference request |
 | GET | `/v1/metrics` | | Cumulative metrics |
 | GET | `/v1/context/status` | | Live KV cache status |
 | GET | `/v1/runtime/status` | | Full runtime status |

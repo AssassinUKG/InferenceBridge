@@ -226,6 +226,8 @@ If you set an API key in Settings, pass it as a Bearer token. Anthropic-compatib
 | `DELETE` | `/v1/responses/{id}` | Cancel a running durable response |
 | `POST` | `/v1/embeddings` | OpenAI-style embeddings, proxied to the loaded llama-server |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible chat |
+| `POST` | `/v1/inference/cancel` | Cancel every active inference request |
+| `POST` | `/v1/inference/cancel/{request_id}` | Cancel one active inference request without interrupting others |
 | `GET` | `/v1/images/capabilities` | Discover the configured image engine, presets, and current availability |
 | `POST` | `/v1/images/generations` | Generate immediately or enqueue with `Prefer: respond-async` |
 | `GET` | `/v1/images/generations` | List the active, FIFO queued, and recent image jobs |

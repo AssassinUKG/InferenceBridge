@@ -368,6 +368,7 @@ fn run_desktop(
             commands::model::get_gpu_stats,
             commands::chat::send_message,
             commands::chat::stop_generation,
+            commands::chat::stop_generation_request,
             commands::session::create_session,
             commands::session::list_sessions,
             commands::session::search_sessions,
