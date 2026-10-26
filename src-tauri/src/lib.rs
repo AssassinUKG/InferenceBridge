@@ -350,6 +350,7 @@ fn run_desktop(
             commands::model::set_model_saved_launch_configs,
             commands::model::scan_models,
             commands::model::load_model,
+            commands::model::set_active_model_reasoning,
             commands::model::unload_model,
             commands::model::swap_model,
             commands::model::get_process_status,

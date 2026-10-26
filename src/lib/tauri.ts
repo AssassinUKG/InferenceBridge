@@ -201,6 +201,9 @@ export const loadModel = (modelName: string, options?: LoadModelOptions) =>
     },
   });
 
+export const setActiveModelReasoning = (reasoningMode: "on" | "off") =>
+  invoke<string>("set_active_model_reasoning", { reasoningMode });
+
 export const unloadModel = () => invoke<string>("unload_model");
 
 export const swapModel = (modelName?: string, options?: LoadModelOptions) =>

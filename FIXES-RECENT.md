@@ -1,6 +1,6 @@
 # InferenceBridge — FIXES-RECENT
 
-Date: 2026-10-25  
+Date: 2026-10-26
 Status: **SOURCE UPDATE IMPLEMENTED — LIVE CORE PASSED; FINAL UI/CROSS-CLIENT/CANDIDATE GATES REMAIN**
 
 ## Implementation result (2026-10-25)
@@ -22,6 +22,26 @@ Completed in independently revertible commits:
 The final product slice adds the shared GPU owner, isolated llama.cpp candidate slot,
 configuration-discovery hygiene, scroll containment, and UI code splitting. The complete final
 suite below passed before this slice was committed.
+
+## Chat reasoning control update (2026-10-26)
+
+Chat's Generation controls now provide an explicit **Reasoning generation: On / Off** control for
+reasoning-capable managed models. This is separate from **Show reasoning output**, which only
+controls whether emitted reasoning is displayed. Changing generation mode reloads the active model
+through a dedicated Tauri command, using the exact current launch snapshot and changing only the
+reasoning mode. The control is disabled while a model, image handoff, active generation, or queued
+request is in progress; the backend also rejects an active request instead of silently changing it.
+The controls popup is height-bounded and vertically scrollable at smaller window sizes.
+
+The focused snapshot tests prove that On/Off changes only `reasoning_mode`, forces a real reload,
+and rejects unsupported modes. The complete validation passed with 115 frontend tests and 440 Rust
+tests, plus TypeScript/Vite build, Rust formatting, strict all-target Clippy, and the Windows Tauri
+release build. The rebuilt desktop app was restarted and NanoCyber restored at 32,768 context with
+one slot and its vision projector attached. API health returned HTTP 200, while the canonical config
+remained byte-for-byte unchanged at SHA-256
+`3C61DB2B98DFB6711CEB5F0D454C636C7E4691E5594139223E13CFE2471ECEDB` and retained its original
+2026-10-19 modification time. The live runtime intentionally remains at its prior `Auto` reasoning
+mode until the operator chooses On or Off in Chat.
 
 ## Live qualification update (2026-10-25)
 

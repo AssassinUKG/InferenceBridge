@@ -689,9 +689,9 @@ mod tests {
         api_port_owner_info, classify_api_port_owner, classify_health_response,
         detect_backend_from_path, disable_fit_for_explicit_context, effective_api_endpoint,
         loaded_context_satisfies_request, qwen38_default_kv_type, qwen38_default_speculation,
-        recovery_target_matches, resolve_launch_context_size, stderr_reports_port_collision,
-        stderr_reports_unsupported_bf16_cache, with_agent_stability_sampling, HealthReadiness,
-        ModelRestoreSnapshot, RuntimeLoadOverrides,
+        recovery_target_matches, resolve_launch_context_size, snapshot_with_reasoning_mode,
+        stderr_reports_port_collision, stderr_reports_unsupported_bf16_cache,
+        with_agent_stability_sampling, HealthReadiness, ModelRestoreSnapshot, RuntimeLoadOverrides,
     };
 
     #[test]
@@ -742,6 +742,47 @@ mod tests {
         let restored: ModelRestoreSnapshot =
             serde_json::from_value(serialized).expect("restore last-used launch");
         assert_eq!(restored, snapshot);
+    }
+
+    #[test]
+    fn chat_reasoning_reload_changes_only_reasoning_mode() {
+        let snapshot = ModelRestoreSnapshot {
+            model_name: "OrcaCyber-Nano.gguf".to_string(),
+            model_path: "C:\\models\\OrcaCyber-Nano.gguf".to_string(),
+            context_size: Some(32_768),
+            overrides: RuntimeLoadOverrides {
+                gpu_layers: Some(999),
+                parallel_slots: Some(1),
+                kv_cache_precision: Some("f16".to_string()),
+                cache_type_k: Some("f16".to_string()),
+                cache_type_v: Some("f16".to_string()),
+                attach_mmproj: Some(true),
+                reasoning_mode: Some("off".to_string()),
+                force_reload: false,
+                ..RuntimeLoadOverrides::default()
+            },
+        };
+        let mut expected = snapshot.clone();
+        expected.overrides.reasoning_mode = Some("on".to_string());
+        expected.overrides.force_reload = true;
+
+        assert_eq!(
+            snapshot_with_reasoning_mode(snapshot, " ON ").expect("valid reasoning mode"),
+            expected
+        );
+    }
+
+    #[test]
+    fn chat_reasoning_reload_rejects_auto_and_unknown_modes() {
+        let snapshot = ModelRestoreSnapshot {
+            model_name: "model.gguf".to_string(),
+            model_path: "C:\\models\\model.gguf".to_string(),
+            context_size: Some(8_192),
+            overrides: RuntimeLoadOverrides::default(),
+        };
+
+        assert!(snapshot_with_reasoning_mode(snapshot.clone(), "auto").is_err());
+        assert!(snapshot_with_reasoning_mode(snapshot, "mystery").is_err());
     }
 
     #[test]
@@ -1275,6 +1316,19 @@ fn persist_last_used_snapshot(snapshot: &ModelRestoreSnapshot) {
         }
         Err(error) => tracing::warn!(%error, "Could not serialize the last-used model settings"),
     }
+}
+
+fn snapshot_with_reasoning_mode(
+    mut snapshot: ModelRestoreSnapshot,
+    reasoning_mode: &str,
+) -> Result<ModelRestoreSnapshot, String> {
+    let reasoning_mode = reasoning_mode.trim().to_ascii_lowercase();
+    if !matches!(reasoning_mode.as_str(), "on" | "off") {
+        return Err("Chat reasoning mode must be 'on' or 'off'.".to_string());
+    }
+    snapshot.overrides.reasoning_mode = Some(reasoning_mode);
+    snapshot.overrides.force_reload = true;
+    Ok(snapshot)
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -3000,6 +3054,57 @@ pub async fn load_model(
         model_name,
         options.normalized_context_size(),
         options.into_overrides(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_active_model_reasoning(
+    state: tauri::State<'_, SharedState>,
+    reasoning_mode: String,
+) -> Result<String, String> {
+    let snapshot = {
+        let s = state.read().await;
+        let loaded_model = s
+            .loaded_model
+            .as_deref()
+            .ok_or_else(|| "Load a reasoning-capable model first.".to_string())?;
+        let scheduler = s.request_scheduler.snapshot();
+        if s.active_generation.is_some() || scheduler.active > 0 || scheduler.queued > 0 {
+            return Err("Stop the active generation before changing reasoning mode.".to_string());
+        }
+        let snapshot = s.last_model_restore.clone().ok_or_else(|| {
+            "The active model has no restorable launch configuration.".to_string()
+        })?;
+        if !names_match(loaded_model, &snapshot.model_name) {
+            return Err(
+                "The active model launch snapshot is stale; reload it from Models first."
+                    .to_string(),
+            );
+        }
+        let supports_reasoning = s
+            .model_registry
+            .find_by_name(&snapshot.model_name)
+            .map(|model| {
+                !matches!(
+                    model.profile.think_tag_style,
+                    crate::models::profiles::ThinkTagStyle::None
+                )
+            })
+            .unwrap_or(false);
+        if !supports_reasoning {
+            return Err("The active model does not expose reasoning mode.".to_string());
+        }
+        snapshot
+    };
+    let snapshot = snapshot_with_reasoning_mode(snapshot, &reasoning_mode)?;
+    backend_load_model_with_overrides_internal(
+        state.inner().clone(),
+        snapshot.model_name,
+        snapshot.context_size,
+        snapshot.overrides,
+        false,
+        true,
     )
     .await
 }

@@ -7,6 +7,10 @@ const contextSource = await readFile(
   new URL("../src/components/Context/ContextPanel.tsx", import.meta.url),
   "utf8",
 );
+const chatSource = await readFile(
+  new URL("../src/components/Chat/ChatPanel.tsx", import.meta.url),
+  "utf8",
+);
 const modelBrowserSource = await readFile(
   new URL("../src/components/Model/ModelBrowser.tsx", import.meta.url),
   "utf8",
@@ -46,6 +50,18 @@ test("context and long document-style panels expose dedicated vertical scrollers
     imageJobsSource,
     /className="ib-scroll-region h-full min-h-0 overflow-y-auto/,
   );
+  assert.match(
+    chatSource,
+    /className="ib-scroll-region absolute bottom-full[^"]*overflow-y-auto/,
+  );
+  assert.match(chatSource, /maxHeight: "min\(680px, calc\(100vh - 32px\)\)"/);
+});
+
+test("chat separates model reasoning generation from reasoning display", () => {
+  assert.match(chatSource, />Reasoning generation</);
+  assert.match(chatSource, />Show reasoning output</);
+  assert.match(chatSource, /onReasoningModeChange\(mode === "on"\)/);
+  assert.match(chatSource, /onThinkingChange\(!showThinking\)/);
 });
 
 test("shared scroll regions reserve a visible, contained scrollbar gutter", () => {

@@ -122,6 +122,7 @@ interface Props {
   onCreateSession: () => void;
   onOpenModelPicker: (trigger: HTMLElement | null) => void;
   onLoadLastUsedModel?: () => void;
+  onReasoningModeChange: (enabled: boolean) => Promise<unknown>;
   onConfigureVision?: (trigger: HTMLElement | null) => void;
   onOpenImageSettings: () => void;
 }
@@ -167,6 +168,7 @@ export function ChatPanel({
   onCreateSession,
   onOpenModelPicker,
   onLoadLastUsedModel,
+  onReasoningModeChange,
   onConfigureVision,
   onOpenImageSettings,
 }: Props) {
@@ -179,6 +181,8 @@ export function ChatPanel({
   const [controlsOpen, setControlsOpen] = useState(false);
   const [sampling, setSampling] = useState<SamplingParams>({});
   const [showThinking, setShowThinking] = useState(false);
+  const [reasoningChanging, setReasoningChanging] = useState(false);
+  const [reasoningControlError, setReasoningControlError] = useState<string | null>(null);
   const [activePreset, setActivePreset] = useState<string | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -277,6 +281,7 @@ export function ChatPanel({
   ]);
 
   const canThink = loadedModelInfo?.supports_reasoning ?? modelSupportsThinking(loadedModel);
+  const reasoningMode = processStatus?.last_launch_preview?.reasoning_mode?.trim().toLowerCase() || "auto";
   const tessQwenPresets = loadedModelInfo ? recommendedLoadPresets(loadedModelInfo) : [];
   const generationPresets = tessQwenPresets.length > 0
     ? tessQwenPresets.map((preset) => ({
@@ -312,6 +317,13 @@ export function ChatPanel({
   const hasCustomSampling = Object.values(sampling).some(
     (value) => value !== undefined
   );
+  const generationControlSummary = [
+    activePresetConfig?.label ?? (hasCustomSampling ? "Custom sampler" : null),
+    reasoningMode === "on" ? "Reasoning on" : null,
+    showThinking ? "Output shown" : null,
+  ]
+    .filter((label): label is string => !!label)
+    .join(" / ");
   const messageSampling = hasCustomSampling || activeKnowledge || !!activeBrief.trim()
     ? { ...sampling, use_knowledge: activeKnowledge, context_notes: activeBrief.trim() || undefined }
     : undefined;
@@ -340,6 +352,23 @@ export function ChatPanel({
   const queueingChatTurn =
     primaryAction === "send_message" &&
     (shouldDeferChatTurn(imageHandoffBusy || modelIsLoading, pendingChatTurns.length) || !!generationSessionId);
+  const reasoningControlDisabled =
+    !canThink ||
+    reasoningChanging ||
+    modelIsLoading ||
+    imageHandoffBusy ||
+    !!generationSessionId ||
+    (processStatus?.active_requests ?? 0) > 0 ||
+    (processStatus?.queued_requests ?? 0) > 0;
+  const reasoningDisabledReason = !canThink
+    ? "The loaded model does not expose reasoning mode."
+    : imageHandoffBusy
+      ? "Wait for image work and chat-model restoration to finish."
+      : generationSessionId || (processStatus?.active_requests ?? 0) > 0 || (processStatus?.queued_requests ?? 0) > 0
+        ? "Stop or finish the active generation before changing reasoning."
+        : modelIsLoading || reasoningChanging
+          ? "The model is reloading."
+          : null;
   const hasComposerPayload = !!input.trim() || !!image;
   const canSubmit =
     hasSession &&
@@ -604,13 +633,33 @@ export function ChatPanel({
     if (canThink && preview.reasoning_mode && preview.reasoning_mode !== "auto") {
       setShowThinking(preview.reasoning_mode === "on");
     }
-  }, [canThink, loadedModel, processStatus?.last_launch_preview?.model_path]);
+  }, [
+    canThink,
+    loadedModel,
+    processStatus?.last_launch_preview?.model_path,
+    processStatus?.last_launch_preview?.reasoning_mode,
+  ]);
 
   const applyPreset = (key: string) => {
     const preset = generationPresets.find((candidate) => candidate.key === key);
     if (!preset) return;
     setActivePreset(key);
     setSampling(preset.sampling);
+  };
+
+  const changeReasoningMode = async (enabled: boolean) => {
+    const nextMode = enabled ? "on" : "off";
+    if (reasoningControlDisabled || reasoningMode === nextMode) return;
+    setReasoningChanging(true);
+    setReasoningControlError(null);
+    try {
+      await onReasoningModeChange(enabled);
+      setShowThinking(enabled);
+    } catch (reasoningError) {
+      setReasoningControlError(String(reasoningError));
+    } finally {
+      setReasoningChanging(false);
+    }
   };
 
   const resetControls = () => {
@@ -1354,7 +1403,7 @@ export function ChatPanel({
                     <IconButton
                       label="Generation controls"
                       size="md"
-                      selected={controlsOpen || hasCustomSampling || showThinking}
+                      selected={controlsOpen || hasCustomSampling || showThinking || reasoningMode === "on"}
                       onClick={() => setControlsOpen((value) => !value)}
                       disabled={!hasModel}
                     >
@@ -1368,11 +1417,17 @@ export function ChatPanel({
                         activePreset={activePreset}
                         showThinking={showThinking}
                         canThink={canThink}
+                        reasoningMode={reasoningMode}
+                        reasoningBusy={reasoningChanging || modelIsLoading}
+                        reasoningDisabled={reasoningControlDisabled}
+                        reasoningDisabledReason={reasoningDisabledReason}
+                        reasoningError={reasoningControlError}
                         onSamplingChange={(next) => {
                           setSampling(next);
                           setActivePreset(null);
                         }}
                         onPresetChange={applyPreset}
+                        onReasoningModeChange={(enabled) => { void changeReasoningMode(enabled); }}
                         onThinkingChange={setShowThinking}
                         onReset={resetControls}
                       />
@@ -1395,10 +1450,9 @@ export function ChatPanel({
                     )}
                   </div>
 
-                  {(activePreset || hasCustomSampling || showThinking) && (
+                  {generationControlSummary && (
                     <span className="ml-1 hidden max-w-[240px] truncate text-[11px] text-[var(--text-2)] sm:inline">
-                      {activePresetConfig?.label ?? "Custom"}
-                      {showThinking ? " / Thinking" : ""}
+                      {generationControlSummary}
                     </span>
                   )}
                 </div>
@@ -1948,8 +2002,14 @@ function GenerationControls({
   activePreset,
   showThinking,
   canThink,
+  reasoningMode,
+  reasoningBusy,
+  reasoningDisabled,
+  reasoningDisabledReason,
+  reasoningError,
   onSamplingChange,
   onPresetChange,
+  onReasoningModeChange,
   onThinkingChange,
   onReset,
 }: {
@@ -1964,8 +2024,14 @@ function GenerationControls({
   activePreset: string | null;
   showThinking: boolean;
   canThink: boolean;
+  reasoningMode: string;
+  reasoningBusy: boolean;
+  reasoningDisabled: boolean;
+  reasoningDisabledReason: string | null;
+  reasoningError: string | null;
   onSamplingChange: (sampling: SamplingParams) => void;
   onPresetChange: (preset: string) => void;
+  onReasoningModeChange: (enabled: boolean) => void;
   onThinkingChange: (value: boolean) => void;
   onReset: () => void;
 }) {
@@ -1977,7 +2043,10 @@ function GenerationControls({
   };
 
   return (
-    <div className="absolute bottom-full left-0 z-50 mb-3 w-[430px] max-w-[calc(100vw-32px)] rounded-2xl border border-white/10 bg-[#292929] p-3 shadow-[0_18px_56px_rgba(0,0,0,0.5)]">
+    <div
+      className="ib-scroll-region absolute bottom-full left-0 z-50 mb-3 w-[430px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-2xl border border-white/10 bg-[#292929] p-3 shadow-[0_18px_56px_rgba(0,0,0,0.5)]"
+      style={{ maxHeight: "min(680px, calc(100vh - 32px))" }}
+    >
       <div className="flex items-center justify-between">
         <div>
           <div className="text-sm font-semibold text-[var(--text-0)]">Generation controls</div>
@@ -2077,11 +2146,52 @@ function GenerationControls({
         />
       </div>
 
-      <div className="mt-3 flex items-center justify-between rounded-xl border border-white/8 bg-black/10 px-3 py-2.5">
+      <div className="mt-3 rounded-xl border border-white/8 bg-black/10 px-3 py-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-[var(--text-0)]">Reasoning generation</div>
+            <div className="mt-0.5 text-[11px] text-[var(--text-2)]">
+              {reasoningBusy
+                ? "Reloading the active model…"
+                : reasoningDisabledReason ?? "On/off reloads the active model and preserves its current launch settings."}
+            </div>
+          </div>
+          <div className="grid shrink-0 grid-cols-2 rounded-lg bg-black/20 p-1" role="group" aria-label="Reasoning generation mode">
+            {(["on", "off"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={reasoningMode === mode}
+                disabled={reasoningDisabled}
+                onClick={() => onReasoningModeChange(mode === "on")}
+                className={`rounded-md px-3 py-1.5 text-[11px] font-semibold capitalize transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  reasoningMode === mode
+                    ? "bg-white text-black"
+                    : "text-[var(--text-1)] hover:bg-white/5 hover:text-white"
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+        </div>
+        {reasoningMode === "auto" && !reasoningBusy && (
+          <div className="mt-2 text-[10px] text-amber-200/80">Current mode is Auto. Choose On or Off to make it explicit.</div>
+        )}
+        {reasoningError && (
+          <div className="mt-2 text-[11px] text-red-300">Could not change reasoning: {reasoningError}</div>
+        )}
+      </div>
+
+      <div className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-white/8 bg-black/10 px-3 py-2.5">
         <div>
-          <div className="text-xs font-medium text-[var(--text-0)]">Show reasoning</div>
+          <div className="text-xs font-medium text-[var(--text-0)]">Show reasoning output</div>
           <div className="mt-0.5 text-[11px] text-[var(--text-2)]">
-            {canThink ? "Display reasoning emitted by the loaded mode; changing this does not change --reasoning" : "The loaded model does not expose reasoning output"}
+            {!canThink
+              ? "The loaded model does not expose reasoning output."
+              : reasoningMode === "off"
+                ? "Turn reasoning generation on first."
+                : "Show or hide the reasoning emitted with new replies."}
           </div>
         </div>
         <button
@@ -2089,8 +2199,8 @@ function GenerationControls({
           role="switch"
           aria-checked={showThinking}
           aria-label="Show reasoning output"
-          disabled={!canThink}
-          onClick={() => canThink && onThinkingChange(!showThinking)}
+          disabled={!canThink || reasoningMode === "off" || reasoningBusy}
+          onClick={() => canThink && reasoningMode !== "off" && onThinkingChange(!showThinking)}
           className={`relative h-6 w-11 rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${showThinking ? "bg-white" : "bg-[#555]"}`}
         >
           <span

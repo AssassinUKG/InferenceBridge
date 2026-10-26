@@ -1988,6 +1988,7 @@ function App() {
               onCreateSession={() => { void handleNewSession(); }}
               onOpenModelPicker={openModelPicker}
               onLoadLastUsedModel={() => { void model.loadLastUsedModel(); }}
+              onReasoningModeChange={(enabled) => model.setReasoningMode(enabled ? "on" : "off")}
               onConfigureVision={(trigger) => {
                 if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
               }}

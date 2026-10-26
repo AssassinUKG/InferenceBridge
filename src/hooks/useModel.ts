@@ -89,7 +89,8 @@ function sameProcessStatus(
     a.api_port_owner?.killable === b.api_port_owner?.killable &&
     a.last_launch_preview?.context_size === b.last_launch_preview?.context_size &&
     a.last_launch_preview?.model_path === b.last_launch_preview?.model_path &&
-    a.last_launch_preview?.mmproj_path === b.last_launch_preview?.mmproj_path
+    a.last_launch_preview?.mmproj_path === b.last_launch_preview?.mmproj_path &&
+    a.last_launch_preview?.reasoning_mode === b.last_launch_preview?.reasoning_mode
   );
 }
 
@@ -266,6 +267,45 @@ export function useModel() {
     }
   }, [refresh]);
 
+  const setReasoningMode = useCallback(
+    async (reasoningMode: "on" | "off") => {
+      setState((s) => ({
+        ...s,
+        isLoading: true,
+        error: null,
+        loadProgress: {
+          stage: "reasoning",
+          message: `Reloading with reasoning ${reasoningMode}...`,
+          progress: 0,
+          done: false,
+          error: null,
+        },
+      }));
+      try {
+        const result = await api.setActiveModelReasoning(reasoningMode);
+        await refresh();
+        setState((s) => ({ ...s, isLoading: false, loadProgress: null, error: null }));
+        return result;
+      } catch (err) {
+        const message = String(err);
+        setState((s) => ({
+          ...s,
+          isLoading: false,
+          error: message,
+          loadProgress: {
+            stage: "error",
+            message,
+            progress: 0,
+            done: true,
+            error: message,
+          },
+        }));
+        throw err;
+      }
+    },
+    [refresh]
+  );
+
   const loadLastUsedModel = useCallback(async () => {
     setState((s) => ({ ...s, isLoading: true, error: null }));
     try {
@@ -349,5 +389,5 @@ export function useModel() {
     [refresh]
   );
 
-  return { ...state, scanModels, loadModel, loadLastUsedModel, unloadModel, swapModel, setApiServerRunning, refresh };
+  return { ...state, scanModels, loadModel, loadLastUsedModel, unloadModel, swapModel, setReasoningMode, setApiServerRunning, refresh };
 }
