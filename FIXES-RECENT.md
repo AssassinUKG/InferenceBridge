@@ -3,6 +3,75 @@
 Date: 2026-10-26
 Status: **SOURCE UPDATE IMPLEMENTED — LIVE CORE PASSED; FINAL UI/CROSS-CLIENT/CANDIDATE GATES REMAIN**
 
+## Qwen and speculative-decoding audit (2026-11-03)
+
+The current installed-model and llama.cpp audit is captured in
+`docs/37-qwen-speculative-decoding-audit-2026-11-03.md`. All four installed chat GGUFs whose tensor
+tables contain native MTP heads—RVN, OrcaCyber Nano, Qwen3.8 Q4_K_M and Qwen3.8 UD-Q4_K_M—now have
+explicitly verified, filename-independent self-MTP coverage. Tess has no MTP tensor evidence and
+correctly remains disabled; the embedding model is not applicable.
+
+IB now emits llama.cpp's current `--spec-draft-n-max`, `--spec-draft-n-min` and
+`--spec-draft-p-min` arguments. The pre-refactor persisted maximum is migrated to the current maximum
+field, while capability probing retains compatibility with an older custom runtime. CLI model output
+now exposes `vision`, `self-mtp`, and `mtp-draft` capabilities for operator verification.
+The common `mxbai-embed-*` filename form is also excluded from the chat-model list instead of being
+misreported as a tool-capable chat model.
+
+The rebuilt release app is now running against the operator-restored b11981 CUDA 12.4 package; the
+b11981 CPU package is preserved in `bin-previous` as rollback. All four compatible models passed a
+live RTX 3090 MTP x2 versus disabled comparison with byte-identical deterministic output. Decode
+throughput improved from 39.36 to 73.79 tok/s for RVN (1.87x), 41.43 to 72.90 tok/s for OrcaCyber
+(1.76x), 40.48 to 75.80 tok/s for Qwen3.8 Q4_K_M (1.87x), and 40.96 to 75.05 tok/s for Qwen3.8
+UD-Q4_K_M (1.83x). Each launch used CUDA, one slot, the expected context, its vision projector and
+native `draft-mtp` x2 without an external draft model.
+
+RVN is restored as the final live model at 35,072 effective context with CUDA, self-MTP x2 and
+`vision-ready` projector state. The exact `GPU MTP OK` control and API health both passed. The
+runtime manager reported b12102 available, but it was not downloaded or promoted; candidate
+qualification and the application-specific IDA Pro/Burp vision samples remain outstanding.
+
+Final checkpoint validation passed 116 frontend tests, 455 Rust tests, strict all-target Clippy,
+Rust formatting, the TypeScript/Vite production build and `git diff --check`.
+
+## Upstream framework audit and first capability slice (2026-10-29)
+
+The current llama.cpp, Unsloth Studio, LM Studio, Jan, Ollama, vLLM, and SGLang audit is captured in
+`docs/36-upstream-runtime-and-framework-updates-2026-10-29.md`. It orders structured MCP image
+results, a non-promoting llama.cpp candidate qualification, complete capability discovery, prompt
+progress, conservative new-family profiles, a decision-model endpoint, probed runtime-efficiency
+controls, and voice integration.
+
+The first source slice is implemented: `/v1/models` now returns
+`architecture.input_modalities`/`output_modalities`, preserves compatible upstream provider metadata
+when supplied, and advertises image input for managed models only when the scanned model profile is
+vision-capable. External providers with no modality metadata remain unknown rather than being
+misreported as non-vision.
+This does not replace `vision_runtime_ready`, so clients can still distinguish static model ability
+from an attached projector. No runtime binary, live model, config, credential, or service state was
+changed.
+
+## Structured MCP image results — source slice (2026-10-29)
+
+MCP image content is no longer flattened into base64 JSON text. IB now extracts PNG, JPEG, and WebP
+blocks into a separate model-facing channel, validates base64 plus the declared file signature,
+limits each image to 10 MiB and each result/tool loop to four images and 20 MiB, and passes them to a
+vision-ready chat model as explicit multimodal evidence. Static model vision support and the active
+projector must both be ready; otherwise the model receives a structured non-delivery reason.
+
+Persisted tool cards and live `tool_result` events contain only MIME type, decoded size, SHA-256, and
+an omission marker—not raw image base64. MCP error results use the same sanitization. Audio blocks
+are also metadata-only until the separate audio runtime is implemented. Synthetic image evidence is
+appended only after every tool result in the batch, preserving OpenAI tool-call/result ordering, and
+is labelled as untrusted data that cannot expand permissions or scope.
+
+Focused unit and real stdio MCP fixtures pass for preserved image delivery, hostile text containment,
+MIME/signature mismatch, excessive image count, error-result redaction, and multimodal follow-up
+construction. The complete Rust gate also passes (455 tests), together with
+`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, and `git diff --check`. A rebuilt
+desktop plus live IDA Pro and Burp Suite screenshot test remains required before this slice is
+production-qualified. No live runtime, model, config, credential, or service was changed.
+
 ## Implementation result (2026-10-25)
 
 The source-controlled and safely testable work in this document has been implemented on
