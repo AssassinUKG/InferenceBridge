@@ -87,16 +87,51 @@ RVN was restored as the final live model at 35,072 effective context with CUDA, 
 self-MTP x2, one slot and its projector attached. A final deterministic request returned the exact
 `GPU MTP OK` control, model detail reported `vision-ready`, and API health reported `ok`.
 
-The runtime manager also reported b12102 as an available CUDA candidate on 2026-11-04. It was not
-downloaded or promoted; it remains a separately staged qualification task.
+The runtime manager initially reported b12102 as an available CUDA candidate on 2026-11-04. The
+official release API had advanced to b12110 before staging began, so b12110 was selected instead.
+
+## b12110 CUDA candidate result — 2026-11-04
+
+b12110 (`0.9.0-dev`, commit `cd959bae9`) was the newest official release with both complete Windows
+CUDA 12.4 archives when the candidate was staged. Both downloads matched GitHub's published
+digests:
+
+- server: `1ce755bc3a061889234048f88e33328e17971eaad73c4666cfeb26026b317fee`
+- CUDA runtime: `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6`
+
+The candidate remained isolated in `bin-candidate`; b11981 stayed in the active slot. The staged
+binary advertised the required modern MTP, reasoning, multimodal, Flash Attention and unified-KV
+flags. A direct RTX 3090 matrix used the production context, one slot, F16 KV cache, Flash Attention
+and each model's matching vision projector:
+
+| Model | b12110 MTP x2 | b12110 MTP off | MTP change | Draft acceptance |
+| --- | ---: | ---: | ---: | ---: |
+| RVN Q4_K_M multilingual MTP | 25.59 tok/s | 42.69 tok/s | **0.60x regression** | 154/154 |
+| OrcaCyber Nano 15.7G | 93.20 tok/s | 44.35 tok/s | 2.10x | 154/154 |
+| Qwen3.8-27B Q4_K_M | 86.06 tok/s | 41.50 tok/s | 2.07x | 154/154 |
+| Qwen3.8-27B UD-Q4_K_M | 89.97 tok/s | 42.75 tok/s | 2.10x | 154/154 |
+
+All four MTP outputs completed the exact deterministic 1–80 sequence with SHA-256
+`DC284764DC4A2CF591EB89D81BE62D1A9DDD286BA2E82D8A585C3130A9B0F381`. The regression is therefore
+performance-specific, not an output-integrity failure. It is nevertheless release-blocking because
+RVN is the active default: the identical b11981 production run delivered 73.66 tok/s, making b12110
+about 65% slower on that profile. b12110 also consumed approximately 23.8–23.9 GiB during the direct
+projector-attached matrix, versus approximately 20.8 GiB for the restored b11981 RVN runtime.
+
+Decision: **do not promote b12110**. Keep it staged for targeted follow-up or an upstream-fix retest,
+and keep b11981 CUDA active with RVN at 35,072 effective context, MTP x2 and vision ready. The two
+verified download archives were removed after extraction; the candidate binaries, install metadata
+and qualification logs were retained.
+
+Official release: <https://github.com/ggml-org/llama.cpp/releases/tag/b12110>
 
 ## Runtime state and upstream cautions
 
-The newest upstream release observed during the original 2026-11-03 audit was b12063; the runtime
-manager reported b12102 available the following day. The installed and live-qualified IB runtime is
-b11981 (`0.8.0-dev`, commit `da6c30ade`). A newer candidate must not be promoted solely because its
-build number is higher. Recent upstream work is still moving quickly around MTP, DFlash, hybrid Qwen
-execution and accelerator-specific paths.
+The newest upstream release observed during the original 2026-11-03 audit was b12063. The runtime
+manager reported b12102 the following day, and the official channel advanced to b12110 before
+staging. The installed and live-qualified IB runtime remains b11981 (`0.8.0-dev`, commit
+`da6c30ade`) because the b12110 matrix found an RVN MTP regression. Recent upstream work is still
+moving quickly around MTP, DFlash, hybrid Qwen execution and accelerator-specific paths.
 
 Relevant current cautions:
 
@@ -136,7 +171,8 @@ authorised the restore; the CUDA package is now active and the CPU package is pr
    errors were recorded; the public usage contract does not expose draft acceptance counters.
 6. **Partial:** projector readiness and a final RVN vision-ready status passed. Live IDA Pro and Burp
    screenshot samples, plus the wider tool/reasoning matrix, remain separate application tests.
-7. **Pending:** qualify b12102 or a later candidate in a staged slot before explicit promotion.
+7. **Rejected for promotion:** b12110 was staged and qualified, but its RVN MTP path regressed from
+   73.66 tok/s on b11981 to 25.59 tok/s. Retest a later candidate after an upstream fix.
 
 Source validation added in this slice covers renamed derivative detection, explicit opt-out,
 non-MTP rejection, modern flag emission, legacy runtime fallback, persisted-setting migration and

@@ -28,8 +28,16 @@ native `draft-mtp` x2 without an external draft model.
 
 RVN is restored as the final live model at 35,072 effective context with CUDA, self-MTP x2 and
 `vision-ready` projector state. The exact `GPU MTP OK` control and API health both passed. The
-runtime manager reported b12102 available, but it was not downloaded or promoted; candidate
-qualification and the application-specific IDA Pro/Burp vision samples remain outstanding.
+official release channel had advanced from the initially reported b12102 to b12110, so b12110 was
+downloaded, digest-verified and tested in IB's isolated candidate slot.
+
+b12110 improved the projector-attached MTP path for OrcaCyber (93.20 versus 44.35 tok/s), Qwen3.8
+Q4_K_M (86.06 versus 41.50 tok/s), and Qwen3.8 UD-Q4_K_M (89.97 versus 42.75 tok/s). All 154 draft
+tokens were accepted and every output matched the exact deterministic control. RVN regressed,
+however: b12110 MTP delivered only 25.59 tok/s versus 42.69 tok/s with MTP disabled and 73.66 tok/s
+on the active b11981 MTP runtime. b12110 is therefore retained in `bin-candidate` and was not
+promoted. b11981 CUDA remains active with RVN at 35,072 effective context, MTP x2 and `vision-ready`
+projector state. The application-specific IDA Pro/Burp vision samples remain outstanding.
 
 Final checkpoint validation passed 116 frontend tests, 455 Rust tests, strict all-target Clippy,
 Rust formatting, the TypeScript/Vite production build and `git diff --check`.

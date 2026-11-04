@@ -61,9 +61,11 @@ tool returns malicious or excessive data.
 > **2026-11-04 update:** The operator-authorised restore is complete. The active `bin` slot is now
 > the qualified b11981 CUDA 12.4 asset, while the b11981 CPU asset is preserved in `bin-previous` as
 > rollback. A four-model native self-MTP CUDA matrix passed with exact output equivalence and
-> 1.76x–1.87x higher decode throughput. The runtime manager reported b12102 available, but it was
-> not downloaded or promoted. See `docs/37-qwen-speculative-decoding-audit-2026-11-03.md`; the
-> b11218 statement below is retained as the historical state when this plan was written.
+> 1.76x–1.87x higher decode throughput. b12110 was subsequently downloaded into the isolated
+> candidate slot and passed Orca/Qwen output and acceleration checks, but it was rejected for
+> promotion because RVN MTP fell to 25.59 tok/s versus 73.66 tok/s on b11981. See
+> `docs/37-qwen-speculative-decoding-audit-2026-11-03.md`; the b11218 statement below is retained as
+> the historical state when this plan was written.
 
 IB's active qualified runtime remains b11218. The audit observed upstream around b11906, while the
 previous staged candidate was b11873. Do not auto-replace the active binary.
