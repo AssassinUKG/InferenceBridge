@@ -225,6 +225,8 @@ fn is_auxiliary_file(filename: &str) -> bool {
     // and must never be offered as conversational models. They remain
     // selectable through Settings > Knowledge & RAG.
     if lower.contains("embedding")
+        || lower.contains("-embed-")
+        || lower.starts_with("embed-")
         || lower.contains("embed-text")
         || lower.contains("reranker")
         || lower.contains("rerank")
@@ -410,6 +412,7 @@ mod tests {
     #[test]
     fn hides_embedding_and_reranker_ggufs_from_the_chat_model_list() {
         assert!(is_auxiliary_file("Qwen3-Embedding-0.6B-Q8_0.gguf"));
+        assert!(is_auxiliary_file("mxbai-embed-large-v1-f16.gguf"));
         assert!(is_auxiliary_file("Qwen3-Reranker-4B-Q4_K_M.gguf"));
         assert!(!is_auxiliary_file("Qwen3.8-27B-UD-Q4_K_M.gguf"));
     }

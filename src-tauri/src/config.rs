@@ -337,11 +337,12 @@ pub struct ProcessConfig {
     pub spec_type: String,
     /// Draft tokens per MTP step (--spec-draft-n-max). 0 = server default.
     pub spec_draft_n_max: u32,
-    /// Max draft tokens per speculative step (--draft-max). 0 = server default (16).
+    /// Legacy persisted alias for max draft tokens per speculative step.
+    /// Emitted as current --spec-draft-n-max when spec_draft_n_max is unset.
     pub draft_max_tokens: u32,
-    /// Min draft tokens before verification (--draft-min). 0 = server default (5).
+    /// Min draft tokens before verification (--spec-draft-n-min). 0 = server default.
     pub draft_min_tokens: u32,
-    /// Min draft acceptance probability (--draft-p-min). 0.0 = server default.
+    /// Min draft acceptance probability (--spec-draft-p-min). 0.0 = server default.
     pub draft_p_min: f32,
     /// Extra raw llama-server args appended after curated settings.
     pub extra_args: Vec<String>,

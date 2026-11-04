@@ -2495,7 +2495,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
                 />
               </FieldRow>
               <Divider />
-              <FieldRow label="Draft Legacy Args" hint="Optional --draft-max / --draft-min / --draft-p-min">
+              <FieldRow label="Draft Thresholds" hint="Current --spec-draft-n-max / --spec-draft-n-min / --spec-draft-p-min controls; the first field is a compatibility alias used only when Spec Draft N Max is 0">
                 <div className="grid grid-cols-3 gap-2">
                   <FlatInput
                     type="number"

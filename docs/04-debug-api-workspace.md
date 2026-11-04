@@ -288,7 +288,9 @@ curl -X POST http://127.0.0.1:8800/v1/models/load \
 | `draft_model_path` | string | no | GGUF draft model path passed to llama.cpp as `-md`. Aliases include `draftModelPath`, `draft_model`, and `spec_draft_model`. |
 | `spec_type` | string | no | Speculative decoding type passed as `--spec-type`, for example `"draft-mtp"`. |
 | `spec_draft_n_max` | u32 | no | Draft tokens per MTP step passed as `--spec-draft-n-max`; Gemma 4 draft models commonly use `3`. |
-| `draft_max_tokens`, `draft_min_tokens`, `draft_p_min` | number | no | Additional draft acceptance limits. |
+| `draft_max_tokens` | u32 | no | Compatibility alias for current `--spec-draft-n-max` when `spec_draft_n_max` is unset. |
+| `draft_min_tokens` | u32 | no | Minimum draft tokens passed as `--spec-draft-n-min` (with a probed legacy fallback). |
+| `draft_p_min` | float | no | Minimum draft probability passed as `--spec-draft-p-min` (with a probed legacy fallback). |
 | `attach_mmproj` | bool | no | Resolves and attaches a matching vision projector when available; image requests still validate the real launch preview. |
 | `extra_args` | string[] | no | Additional llama-server arguments. Explicit sampler flags here become the active launch preset. |
 | `echo_load_config` | bool | no | If `true`, response includes `load_config` with the effective context. |

@@ -1253,6 +1253,18 @@ pub fn run_list_models() {
         let caps = [
             if supports_tools { "tools" } else { "" },
             if supports_reasoning { "reasoning" } else { "" },
+            if m.profile.supports_vision {
+                "vision"
+            } else {
+                ""
+            },
+            if m.supports_mtp {
+                "self-mtp"
+            } else if m.mtp_companion_candidate.is_some() {
+                "mtp-draft"
+            } else {
+                ""
+            },
         ]
         .iter()
         .filter(|s| !s.is_empty())

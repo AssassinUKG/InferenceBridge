@@ -60,6 +60,9 @@ You do not need Rust, Node.js, or llama.cpp preinstalled. InferenceBridge can do
   replacing the active and rollback runtimes.
 - Match vision projectors and native/external MTP companions to the correct
   model family instead of attaching an incompatible sidecar.
+- Detect embedded MTP prediction heads from GGUF tensors, including renamed
+  derivatives, and emit current llama.cpp `--spec-draft-*` controls with a
+  probed fallback for older custom runtimes.
 - Update chat templates, tokenizer/config metadata, processors, projectors, and
   model weights independently. Revision-pinned verification, previews, and
   rollback copies prevent silent model changes.

@@ -58,6 +58,14 @@ pub const LLAMA_FLAG_DETECTION_TARGETS: &[&str] = &[
     "-md",
     "--spec-type",
     "--spec-draft-n-max",
+    "--spec-draft-n-min",
+    "--spec-draft-p-min",
+    "--spec-draft-p-split",
+    "--spec-draft-ngl",
+    "--spec-draft-type-k",
+    "--spec-draft-type-v",
+    "--spec-draft-sampling",
+    "--spec-draft-backend-sampling",
     "--draft-max",
     "--draft-min",
     "--draft-p-min",
@@ -439,7 +447,26 @@ fn effective_spec_draft_n_max(
         return DEFAULT_SELF_MTP_DRAFT_N_MAX;
     }
 
+    // `draft_max_tokens` is the persisted pre-refactor field. Current
+    // llama.cpp exposes the same control as `--spec-draft-n-max`; retain the
+    // old setting as a migration alias instead of emitting a removed flag.
+    if !config.draft_model_path.trim().is_empty() && config.draft_max_tokens > 0 {
+        return config.draft_max_tokens;
+    }
+
     0
+}
+
+fn preferred_speculative_flag<'a>(
+    support: &LlamaFlagSupport,
+    current: &'a str,
+    legacy: &'a str,
+) -> &'a str {
+    if !support.checked || support.supported_flags.iter().any(|flag| flag == current) {
+        current
+    } else {
+        legacy
+    }
 }
 
 fn canonical_reasoning_mode(reasoning_mode: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -787,9 +814,9 @@ mod tests {
     use super::{
         append_model_load_mode_args, append_resolved_kv_cache_args,
         effective_profile_for_model_path, find_mmproj_for_model, llama_flags_from_help_text,
-        normalize_reasoning_configuration, parse_llama_load_progress, resolve_kv_cache_types,
-        sampling_defaults_from_args, strip_cache_type_args, LaunchConfig, LlamaProcess,
-        SamplingDefaults,
+        normalize_reasoning_configuration, parse_llama_load_progress, preferred_speculative_flag,
+        resolve_kv_cache_types, sampling_defaults_from_args, strip_cache_type_args, LaunchConfig,
+        LlamaFlagSupport, LlamaProcess, SamplingDefaults,
     };
     use crate::models::profiles::ModelProfile;
 
@@ -881,6 +908,33 @@ mod tests {
 
         assert_eq!(supported, vec!["--jinja", "--reasoning"]);
         assert_eq!(missing, vec!["--kv-unified"]);
+    }
+
+    #[test]
+    fn speculative_flag_selection_prefers_current_spelling_with_legacy_fallback() {
+        let unchecked = LlamaFlagSupport {
+            checked: false,
+            binary_path: None,
+            supported_flags: Vec::new(),
+            missing_critical_flags: Vec::new(),
+            supports_mmap_mlock_mode: false,
+            supports_bf16_cache: false,
+            error: None,
+        };
+        assert_eq!(
+            preferred_speculative_flag(&unchecked, "--spec-draft-n-max", "--draft-max"),
+            "--spec-draft-n-max"
+        );
+
+        let legacy_runtime = LlamaFlagSupport {
+            checked: true,
+            supported_flags: vec!["--draft-max".to_string()],
+            ..unchecked
+        };
+        assert_eq!(
+            preferred_speculative_flag(&legacy_runtime, "--spec-draft-n-max", "--draft-max"),
+            "--draft-max"
+        );
     }
 
     #[test]
@@ -1637,13 +1691,13 @@ mod tests {
     }
 
     #[test]
-    fn mtp_filename_auto_emits_draft_mtp_flags_when_spec_blank() {
+    fn embedded_mtp_tensors_auto_enable_orcacyber_derivative_without_filename_dependency() {
         let dir = std::env::temp_dir().join(format!(
             "inference-bridge-auto-mtp-test-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let model = dir.join("Qwen3.6-35B-A3B-Native-MTP-Preserved.Q4_K_M.gguf");
+        let model = dir.join("OrcaCyber-Nano-1.0-AI-Defense-Mix-15.7G.gguf");
         write_test_gguf(&model, &["blk.40.nextn.shared_head_norm.weight"]);
         let server = dir.join("llama-server.exe");
         std::fs::write(&server, b"").expect("write server placeholder");
@@ -1946,6 +2000,56 @@ mod tests {
             "expected --spec-draft-n-max 8, got {:?}",
             preview.args
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_external_draft_settings_emit_current_speculative_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "inference-bridge-draft-flag-migration-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let model = dir.join("Qwen3.6-27B-Q4_K_M.gguf");
+        let draft = dir.join("Qwen3.6-27B-DFlash-draft.gguf");
+        std::fs::write(&model, b"").expect("write model placeholder");
+        std::fs::write(&draft, b"").expect("write draft placeholder");
+        let server = dir.join("llama-server.exe");
+        std::fs::write(&server, b"").expect("write server placeholder");
+
+        let mut process = LlamaProcess::new();
+        process.set_server_path(server);
+
+        let mut config = test_launch_config(model);
+        config.draft_model_path = draft.to_string_lossy().to_string();
+        config.spec_type = "draft-dflash".to_string();
+        config.draft_max_tokens = 7;
+        config.draft_min_tokens = 2;
+        config.draft_p_min = 0.75;
+
+        let preview = process
+            .build_args_preview(&config)
+            .expect("build migrated draft preview");
+
+        for (flag, value) in [
+            ("--spec-draft-n-max", "7"),
+            ("--spec-draft-n-min", "2"),
+            ("--spec-draft-p-min", "0.7500"),
+        ] {
+            assert!(
+                preview
+                    .args
+                    .windows(2)
+                    .any(|pair| pair[0] == flag && pair[1] == value),
+                "expected {flag} {value}, got {:?}",
+                preview.args
+            );
+        }
+        assert!(!preview.args.iter().any(|arg| matches!(
+            arg.as_str(),
+            "--draft-max" | "--draft-min" | "--draft-p-min"
+        )));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2652,22 +2756,34 @@ impl LlamaProcess {
             args.push("--spec-type".to_string());
             args.push(spec_type.to_string());
             if spec_draft_n_max > 0 {
-                args.push("--spec-draft-n-max".to_string());
+                args.push(
+                    preferred_speculative_flag(&flag_support, "--spec-draft-n-max", "--draft-max")
+                        .to_string(),
+                );
                 args.push(spec_draft_n_max.to_string());
             }
         }
-        // The remaining --draft-* knobs only apply to a separate draft model.
+        // The remaining thresholds apply only to a separate draft model.
+        // llama.cpp renamed them to --spec-draft-* in 2026; use the current
+        // spelling when advertised and retain a probed fallback for older
+        // managed/custom runtimes.
         if has_draft_model {
-            if config.draft_max_tokens > 0 {
-                args.push("--draft-max".to_string());
-                args.push(config.draft_max_tokens.to_string());
-            }
             if config.draft_min_tokens > 0 {
-                args.push("--draft-min".to_string());
+                args.push(
+                    preferred_speculative_flag(&flag_support, "--spec-draft-n-min", "--draft-min")
+                        .to_string(),
+                );
                 args.push(config.draft_min_tokens.to_string());
             }
             if config.draft_p_min > 0.0 {
-                args.push("--draft-p-min".to_string());
+                args.push(
+                    preferred_speculative_flag(
+                        &flag_support,
+                        "--spec-draft-p-min",
+                        "--draft-p-min",
+                    )
+                    .to_string(),
+                );
                 args.push(format!("{:.4}", config.draft_p_min));
             }
         }
