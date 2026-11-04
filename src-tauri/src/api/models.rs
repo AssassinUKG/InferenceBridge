@@ -351,7 +351,38 @@ pub async fn load_model(
 
 #[cfg(test)]
 mod tests {
-    use super::LoadModelRequest;
+    use super::{LoadModelRequest, ModelArchitecture};
+
+    #[test]
+    fn model_architecture_advertises_image_input_only_for_vision_models() {
+        assert_eq!(
+            ModelArchitecture::for_vision_capability(false),
+            ModelArchitecture {
+                input_modalities: vec!["text".to_string()],
+                output_modalities: vec!["text".to_string()],
+            }
+        );
+        assert_eq!(
+            ModelArchitecture::for_vision_capability(true),
+            ModelArchitecture {
+                input_modalities: vec!["text".to_string(), "image".to_string()],
+                output_modalities: vec!["text".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn model_architecture_accepts_upstream_modality_metadata() {
+        let architecture: ModelArchitecture = serde_json::from_str(
+            r#"{"input_modalities":["text","image"],"output_modalities":["text"]}"#,
+        )
+        .expect("architecture should deserialize");
+
+        assert!(architecture
+            .input_modalities
+            .iter()
+            .any(|modality| modality == "image"));
+    }
 
     #[test]
     fn deserializes_context_length_alias_for_model_load() {
@@ -562,6 +593,11 @@ pub struct ModelObject {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
+    /// Modern llama.cpp/LM Studio-compatible modality discovery.  Keep this
+    /// separate from runtime readiness: an image-capable model can still be
+    /// unavailable for images when its projector is not attached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<ModelArchitecture>,
     // LM Studio / InferenceBridge extensions — always included so HelixClaw
     // and similar clients can discover context window & load state.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -616,6 +652,29 @@ pub struct ModelObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_base_url: Option<String>,
     pub provider_managed: bool,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+pub struct ModelArchitecture {
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+}
+
+impl ModelArchitecture {
+    fn text_only() -> Self {
+        Self {
+            input_modalities: vec!["text".to_string()],
+            output_modalities: vec!["text".to_string()],
+        }
+    }
+
+    fn for_vision_capability(supports_vision: bool) -> Self {
+        let mut architecture = Self::text_only();
+        if supports_vision {
+            architecture.input_modalities.push("image".to_string());
+        }
+        architecture
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -732,6 +791,8 @@ struct UpstreamModelObject {
     context_length: Option<u32>,
     #[serde(default)]
     context_window: Option<u32>,
+    #[serde(default)]
+    architecture: Option<ModelArchitecture>,
 }
 
 async fn list_active_upstream_models(state: &SharedState) -> Option<ModelsResponse> {
@@ -775,47 +836,56 @@ async fn list_active_upstream_models(state: &SharedState) -> Option<ModelsRespon
     let data = upstream
         .data
         .into_iter()
-        .map(|model| ModelObject {
-            id: model.id,
-            object: "model".to_string(),
-            created: model.created.unwrap_or(now),
-            owned_by: model.owned_by.unwrap_or_else(|| provider_type.to_string()),
-            active: true,
-            max_context_length: model
-                .max_context_length
-                .or(model.context_length)
-                .or(model.context_window),
-            state: Some("external".to_string()),
-            reasoning: ReasoningCapability {
-                supported: false,
-                separates_content: false,
-                effort_values: Vec::new(),
-                supports_reasoning_tokens: false,
-                default_effort: None,
-            },
-            template_mode: None,
-            template_source: Some(provider_type.to_string()),
-            supports_vision: None,
-            vision_runtime_ready: None,
-            mmproj_status: None,
-            hf_repo: None,
-            hf_file: None,
-            hf_source_repo: None,
-            hf_active_revision: None,
-            hf_model_type: None,
-            hf_architectures: Vec::new(),
-            hf_base_model: None,
-            hf_context_window: None,
-            hf_transformers_version: None,
-            hf_generation_temperature: None,
-            hf_generation_top_p: None,
-            hf_generation_top_k: None,
-            hf_generation_repetition_penalty: None,
-            hf_generation_do_sample: None,
-            provider_type: provider_type.to_string(),
-            provider_name: provider_name.to_string(),
-            provider_base_url: Some(crate::providers::normalize_openai_base_url(&base_url)),
-            provider_managed: false,
+        .map(|model| {
+            let supports_vision = model.architecture.as_ref().map(|architecture| {
+                architecture
+                    .input_modalities
+                    .iter()
+                    .any(|modality| modality.eq_ignore_ascii_case("image"))
+            });
+            ModelObject {
+                id: model.id,
+                object: "model".to_string(),
+                created: model.created.unwrap_or(now),
+                owned_by: model.owned_by.unwrap_or_else(|| provider_type.to_string()),
+                architecture: model.architecture,
+                active: true,
+                max_context_length: model
+                    .max_context_length
+                    .or(model.context_length)
+                    .or(model.context_window),
+                state: Some("external".to_string()),
+                reasoning: ReasoningCapability {
+                    supported: false,
+                    separates_content: false,
+                    effort_values: Vec::new(),
+                    supports_reasoning_tokens: false,
+                    default_effort: None,
+                },
+                template_mode: None,
+                template_source: Some(provider_type.to_string()),
+                supports_vision,
+                vision_runtime_ready: None,
+                mmproj_status: None,
+                hf_repo: None,
+                hf_file: None,
+                hf_source_repo: None,
+                hf_active_revision: None,
+                hf_model_type: None,
+                hf_architectures: Vec::new(),
+                hf_base_model: None,
+                hf_context_window: None,
+                hf_transformers_version: None,
+                hf_generation_temperature: None,
+                hf_generation_top_p: None,
+                hf_generation_top_k: None,
+                hf_generation_repetition_penalty: None,
+                hf_generation_do_sample: None,
+                provider_type: provider_type.to_string(),
+                provider_name: provider_name.to_string(),
+                provider_base_url: Some(crate::providers::normalize_openai_base_url(&base_url)),
+                provider_managed: false,
+            }
         })
         .collect();
 
@@ -1094,6 +1164,9 @@ fn model_object_from_scanned(
         object: "model".to_string(),
         created: now_unix_secs(),
         owned_by: "inference-bridge".to_string(),
+        architecture: Some(ModelArchitecture::for_vision_capability(
+            model.profile.supports_vision,
+        )),
         active: is_active,
         max_context_length: model.profile.max_context_window,
         state: Some(if is_active { "loaded" } else { "not-loaded" }.to_string()),
