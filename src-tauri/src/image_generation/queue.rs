@@ -336,6 +336,39 @@ pub fn recompute_queue_positions(
     }
 }
 
+/// Atomically remove every queued image job and mark the currently running
+/// job for cancellation. The caller owns cancellation of the active native
+/// process token so this state transition and the process signal can be
+/// coordinated with queue event publication.
+pub fn request_cancel_all_image_jobs(
+    queue: &mut VecDeque<QueuedImageWork>,
+    records: &mut VecDeque<ImageJobRecord>,
+) -> (usize, bool) {
+    queue.clear();
+    let mut cancelled = 0;
+    let mut has_running = false;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for record in records.iter_mut().filter(|record| !record.done) {
+        match record.status.as_str() {
+            "queued" => {
+                record.cancel_while_queued();
+                cancelled += 1;
+            }
+            "running" => {
+                record.stage = "cancelling".to_string();
+                record.message = "Cancelling image generation".to_string();
+                record.updated_at = now.clone();
+                cancelled += 1;
+                has_running = true;
+            }
+            _ => {}
+        }
+    }
+
+    (cancelled, has_running)
+}
+
 pub fn trim_terminal_history(records: &mut VecDeque<ImageJobRecord>) {
     let terminal_count = records.iter().filter(|record| record.done).count();
     let mut remove = terminal_count.saturating_sub(MAX_RECENT_IMAGE_JOBS);
@@ -355,8 +388,8 @@ pub fn trim_terminal_history(records: &mut VecDeque<ImageJobRecord>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        recompute_queue_positions, trim_terminal_history, ImageJobRecord, QueuedImageWork,
-        MAX_RECENT_IMAGE_JOBS,
+        recompute_queue_positions, request_cancel_all_image_jobs, trim_terminal_history,
+        ImageJobRecord, QueuedImageWork, MAX_RECENT_IMAGE_JOBS,
     };
     use crate::image_generation::ImageGenerationRequest;
     use std::collections::VecDeque;
@@ -446,5 +479,27 @@ mod tests {
         assert!(records
             .iter()
             .any(|record| record.id == "live" && !record.done));
+    }
+
+    #[test]
+    fn universal_image_stop_cancels_queue_and_marks_the_active_job() {
+        let (first_work, first_record) = queued("first");
+        let (second_work, second_record) = queued("second");
+        let (_, mut active) = queued("active");
+        active.status = "running".to_string();
+        active.stage = "diffusing".to_string();
+        let mut queue = VecDeque::from([first_work, second_work]);
+        let mut records = VecDeque::from([active, first_record, second_record]);
+
+        let (cancelled, has_running) = request_cancel_all_image_jobs(&mut queue, &mut records);
+
+        assert_eq!(cancelled, 3);
+        assert!(has_running);
+        assert!(queue.is_empty());
+        assert_eq!(records[0].status, "running");
+        assert_eq!(records[0].stage, "cancelling");
+        assert!(records[1].done);
+        assert_eq!(records[1].status, "cancelled");
+        assert!(records[2].done);
     }
 }

@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::gpu_ownership::GpuWorkload;
 use crate::image_generation::queue::{
-    persist_queue_snapshot, recompute_queue_positions, trim_terminal_history, ImageJobEvent,
-    ImageJobRecord, ImageQueueSnapshot, QueuedImageWork,
+    persist_queue_snapshot, recompute_queue_positions, request_cancel_all_image_jobs,
+    trim_terminal_history, ImageJobEvent, ImageJobRecord, ImageQueueSnapshot, QueuedImageWork,
 };
 use crate::image_generation::{
     build_preview, capability_status, configured_output_dir, output_png_dimensions, resolve_job,
@@ -165,6 +165,34 @@ pub async fn cancel_image_generation(state: tauri::State<'_, SharedState>) -> Re
         app_state.image_generation_cancel.cancel();
     }
     Ok(())
+}
+
+pub(crate) async fn cancel_all_image_jobs(state: &SharedState) -> usize {
+    let (cancel, cancelled, app_handle, event) = {
+        let mut app_state = state.write().await;
+        let app_state = &mut *app_state;
+        let legacy_active = app_state
+            .image_generation_progress
+            .as_ref()
+            .is_some_and(|progress| !progress.done);
+        let (mut cancelled, has_running) = request_cancel_all_image_jobs(
+            &mut app_state.image_job_queue,
+            &mut app_state.image_job_records,
+        );
+        if legacy_active && !has_running {
+            cancelled += 1;
+        }
+        let cancel =
+            (has_running || legacy_active).then(|| app_state.image_generation_cancel.clone());
+        let (app_handle, event) = record_queue_event(app_state, "queue.cancel.requested", None);
+        (cancel, cancelled, app_handle, event)
+    };
+
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+    }
+    emit_queue_event(app_handle, &event);
+    cancelled
 }
 
 #[tauri::command]

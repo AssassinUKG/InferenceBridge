@@ -352,6 +352,7 @@ fn run_desktop(
             commands::model::load_model,
             commands::model::set_active_model_reasoning,
             commands::model::unload_model,
+            commands::model::universal_stop,
             commands::model::swap_model,
             commands::model::get_process_status,
             commands::model::get_effective_profile,

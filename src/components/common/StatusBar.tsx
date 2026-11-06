@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type {
   AppSettings,
   ContextStatus,
@@ -5,7 +6,16 @@ import type {
   ProcessStatusInfo,
   RuntimePackInfo,
 } from "../../lib/types";
-import { Box, Braces, CircleArrowUp, Database, TriangleAlert } from "lucide-react";
+import {
+  Box,
+  Braces,
+  ChevronUp,
+  CircleArrowUp,
+  Database,
+  LoaderCircle,
+  OctagonX,
+  TriangleAlert,
+} from "lucide-react";
 
 interface Props {
   processStatus: ProcessStatusInfo | null;
@@ -13,7 +23,10 @@ interface Props {
   settings: AppSettings | null;
   loadProgress: LoadProgress | null;
   runtimeUpdate: RuntimePackInfo | null;
+  modelPickerOpen: boolean;
   onOpenRuntimeSettings: () => void;
+  onOpenModelPicker: (trigger: HTMLElement | null) => void;
+  onUniversalStop: () => Promise<string>;
 }
 
 function buildApiUrl(settings: AppSettings | null) {
@@ -28,11 +41,19 @@ export function StatusBar({
   processStatus,
   contextStatus,
   settings,
+  loadProgress,
   runtimeUpdate,
+  modelPickerOpen,
   onOpenRuntimeSettings,
+  onOpenModelPicker,
+  onUniversalStop,
 }: Props) {
+  const [isStopping, setIsStopping] = useState(false);
+  const [stopFeedback, setStopFeedback] = useState<string | null>(null);
+  const [stopFailed, setStopFailed] = useState(false);
   const model = processStatus?.model ?? "No model loaded";
   const hasModel = !!processStatus?.model;
+  const modelTransition = loadProgress && !loadProgress.done ? loadProgress.message : null;
   const crashes = processStatus?.crash_count ?? 0;
   const pct = Math.round(contextStatus.fill_ratio * 100);
   const apiUrl = processStatus?.api_url ?? buildApiUrl(settings);
@@ -47,13 +68,39 @@ export function StatusBar({
           ? "text-emerald-300"
           : "text-slate-500";
 
+  const handleUniversalStop = async () => {
+    if (isStopping) return;
+    setIsStopping(true);
+    setStopFeedback("Stopping all model work…");
+    setStopFailed(false);
+    try {
+      const message = await onUniversalStop();
+      setStopFeedback(message);
+    } catch (error) {
+      setStopFailed(true);
+      setStopFeedback(`Universal stop failed: ${String(error)}`);
+    } finally {
+      setIsStopping(false);
+    }
+  };
+
   return (
-    <footer className="flex h-8 shrink-0 items-center gap-4 border-t border-[var(--border)] bg-[var(--surface-0)] px-4 text-[11px] text-[var(--text-2)]">
-      <span className={`flex min-w-0 items-center gap-1.5 ${hasModel ? "text-emerald-300" : ""}`} title={model}>
+    <footer className="flex h-8 shrink-0 items-center gap-3 border-t border-[var(--border)] bg-[var(--surface-0)] px-3 text-[11px] text-[var(--text-2)]">
+      <button
+        type="button"
+        onClick={(event) => onOpenModelPicker(event.currentTarget)}
+        aria-label={hasModel ? `Change model. Running file ${model}` : "Choose a model"}
+        aria-haspopup="dialog"
+        aria-expanded={modelPickerOpen}
+        aria-controls="rich-model-picker"
+        className={`group flex h-6 min-w-0 max-w-[340px] items-center gap-1.5 rounded-md px-1.5 transition-colors hover:bg-white/5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent)] ${hasModel ? "text-emerald-300" : ""}`}
+        title={modelTransition ?? `${model}. Open the universal model selector.`}
+      >
         <Box size={12} />
-        <span className="max-w-[280px] truncate">{model}</span>
+        <span className="truncate">{modelTransition ?? model}</span>
         {processStatus?.backend && <span className="text-[var(--text-3)]">/{processStatus.backend}</span>}
-      </span>
+        <ChevronUp size={12} className="shrink-0 text-[var(--text-3)] transition-transform group-hover:-translate-y-0.5" />
+      </button>
 
       <span className="hidden items-center gap-1.5 md:flex" title={apiUrl}>
         <Braces size={12} />
@@ -108,6 +155,25 @@ export function StatusBar({
           {processStatus.api_error}
         </span>
       )}
+
+      <button
+        type="button"
+        onClick={() => void handleUniversalStop()}
+        disabled={isStopping}
+        className={`flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400 disabled:cursor-wait disabled:opacity-70 ${
+          stopFailed
+            ? "border-rose-400/60 bg-rose-400/15 text-rose-200 hover:bg-rose-400/25"
+            : "border-rose-400/30 bg-rose-400/10 text-rose-300 hover:border-rose-400/55 hover:bg-rose-400/20"
+        }`}
+        title={stopFeedback ?? "Cancel all generation and image jobs, cancel model loading, and unload every model runtime. The API stays running."}
+        aria-label="Universal stop: stop all model work and unload model runtimes"
+      >
+        {isStopping ? <LoaderCircle size={12} className="animate-spin" /> : <OctagonX size={12} />}
+        <span>{isStopping ? "Stopping…" : stopFailed ? "Retry stop" : "Stop all"}</span>
+      </button>
+      <span className="sr-only" role="status" aria-live="polite">
+        {stopFeedback}
+      </span>
     </footer>
   );
 }

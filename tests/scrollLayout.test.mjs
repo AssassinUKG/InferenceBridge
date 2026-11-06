@@ -23,6 +23,10 @@ const globalStyles = await readFile(
   new URL("../src/styles/globals.css", import.meta.url),
   "utf8",
 );
+const statusBarSource = await readFile(
+  new URL("../src/components/common/StatusBar.tsx", import.meta.url),
+  "utf8",
+);
 
 test("every app workspace is height-bounded so its panel can own scrolling", () => {
   for (const tab of ["chat", "browse", "benchmark", "models", "context", "logs", "tools", "images", "debug", "settings"]) {
@@ -68,4 +72,13 @@ test("shared scroll regions reserve a visible, contained scrollbar gutter", () =
   assert.match(globalStyles, /\.ib-scroll-region,[\s\S]*scrollbar-gutter:\s*stable/);
   assert.match(globalStyles, /\.ib-scroll-region::\-webkit-scrollbar,[\s\S]*width:\s*10px/);
   assert.match(globalStyles, /overscroll-behavior:\s*contain/);
+});
+
+test("the global footer exposes one model selector and one universal stop", () => {
+  assert.match(statusBarSource, /onOpenModelPicker\(event\.currentTarget\)/);
+  assert.match(statusBarSource, /aria-controls="rich-model-picker"/);
+  assert.match(statusBarSource, /aria-expanded=\{modelPickerOpen\}/);
+  assert.match(statusBarSource, /aria-label="Universal stop: stop all model work and unload model runtimes"/);
+  assert.match(statusBarSource, /"Stop all"/);
+  assert.match(appSource, /const result = await api\.universalStop\(\)/);
 });

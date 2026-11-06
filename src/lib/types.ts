@@ -196,6 +196,14 @@ export interface LastUsedModelInfo {
   spec_type: string | null;
 }
 
+export interface UniversalStopResult {
+  generations_cancelled: number;
+  image_jobs_cancelled: number;
+  model_load_cancelled: boolean;
+  runtime_was_active: boolean;
+  message: string;
+}
+
 export interface RuntimeModelRef {
   source_kind: "local_file" | "hugging_face" | "provider" | string;
   local_path: string | null;

@@ -2180,9 +2180,21 @@ function App() {
           settings={settings}
           loadProgress={model.loadProgress}
           runtimeUpdate={runtimeUpdate}
+          modelPickerOpen={modelPickerOpen}
           onOpenRuntimeSettings={() => {
             setRuntimeSettingsFocusRequest((request) => request + 1);
             setActiveTab("settings");
+          }}
+          onOpenModelPicker={openModelPicker}
+          onUniversalStop={async () => {
+            const result = await api.universalStop();
+            try {
+              await model.refresh();
+            } catch {
+              // The stop completed even if the immediate status refresh fails;
+              // normal polling will reconcile the footer shortly afterwards.
+            }
+            return result.message;
           }}
         />
       </div>

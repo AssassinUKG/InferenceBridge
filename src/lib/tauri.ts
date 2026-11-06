@@ -34,6 +34,7 @@ import type {
   McpToolDescriptor,
   ToolAuditEntry,
   ToolApprovalRequest,
+  UniversalStopResult,
   RuntimeDoctorReport,
   ServerInfo,
   SessionInfo,
@@ -205,6 +206,8 @@ export const setActiveModelReasoning = (reasoningMode: "on" | "off") =>
   invoke<string>("set_active_model_reasoning", { reasoningMode });
 
 export const unloadModel = () => invoke<string>("unload_model");
+
+export const universalStop = () => invoke<UniversalStopResult>("universal_stop");
 
 export const swapModel = (modelName?: string, options?: LoadModelOptions) =>
   invoke<string>("swap_model", {

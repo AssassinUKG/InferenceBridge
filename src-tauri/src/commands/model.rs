@@ -3227,6 +3227,90 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
     Ok(result)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UniversalStopResult {
+    pub generations_cancelled: usize,
+    pub image_jobs_cancelled: usize,
+    pub model_load_cancelled: bool,
+    pub runtime_was_active: bool,
+    pub message: String,
+}
+
+pub async fn backend_universal_stop(state: SharedState) -> Result<UniversalStopResult, String> {
+    // Signal long-running work before waiting on either lifecycle mutex. This
+    // keeps the emergency stop responsive even when a model load or image swap
+    // currently owns the GPU transition lane.
+    let (model_load_cancelled, image_mutex) = {
+        let app_state = state.read().await;
+        let model_load_cancelled = matches!(
+            app_state.model_load_state,
+            crate::state::ModelLoadState::Loading | crate::state::ModelLoadState::Swapping
+        );
+        if model_load_cancelled {
+            app_state.model_load_cancel.cancel();
+        }
+        (
+            model_load_cancelled,
+            app_state.image_generation_mutex.clone(),
+        )
+    };
+
+    let generations_cancelled = crate::state::cancel_all_generations(&state).await;
+    let image_jobs_cancelled = crate::commands::image::cancel_all_image_jobs(&state).await;
+
+    // An image job restores the previous chat model as part of its cleanup.
+    // Wait for that contract to complete, then unload once more so a cancelled
+    // image swap cannot resurrect the model after the universal stop returns.
+    if image_jobs_cancelled > 0 {
+        let _image_guard = image_mutex.lock().await;
+    }
+
+    crate::engine::knowledge::shutdown(&state).await;
+    let runtime_was_active = {
+        let app_state = state.read().await;
+        app_state.loaded_model.is_some()
+            || app_state.process.has_child()
+            || !matches!(
+                app_state.model_load_state,
+                crate::state::ModelLoadState::Idle
+            )
+    };
+    backend_unload_model(state).await?;
+
+    let mut stopped = Vec::new();
+    if generations_cancelled > 0 {
+        stopped.push(format!(
+            "{generations_cancelled} generation{}",
+            if generations_cancelled == 1 { "" } else { "s" }
+        ));
+    }
+    if image_jobs_cancelled > 0 {
+        stopped.push(format!(
+            "{image_jobs_cancelled} image job{}",
+            if image_jobs_cancelled == 1 { "" } else { "s" }
+        ));
+    }
+    if model_load_cancelled {
+        stopped.push("the active model load".to_string());
+    }
+    if runtime_was_active {
+        stopped.push("all model runtimes".to_string());
+    }
+    let message = if stopped.is_empty() {
+        "Everything was already stopped. The API remains running.".to_string()
+    } else {
+        format!("Stopped {}. The API remains running.", stopped.join(", "))
+    };
+
+    Ok(UniversalStopResult {
+        generations_cancelled,
+        image_jobs_cancelled,
+        model_load_cancelled,
+        runtime_was_active,
+        message,
+    })
+}
+
 pub async fn stop_model_for_binary_update(state: SharedState) -> Result<Option<String>, String> {
     let loaded_model = {
         let s = state.read().await;
@@ -3278,6 +3362,13 @@ pub async fn stop_model_for_binary_update(state: SharedState) -> Result<Option<S
 #[tauri::command]
 pub async fn unload_model(state: tauri::State<'_, SharedState>) -> Result<String, String> {
     backend_unload_model(state.inner().clone()).await
+}
+
+#[tauri::command]
+pub async fn universal_stop(
+    state: tauri::State<'_, SharedState>,
+) -> Result<UniversalStopResult, String> {
+    backend_universal_stop(state.inner().clone()).await
 }
 
 #[tauri::command]
