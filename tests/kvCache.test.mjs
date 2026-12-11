@@ -50,6 +50,25 @@ test("unknown KV precision resets to automatic and invalid custom types reset sa
   );
 });
 
+test("FP8 survives saved settings and mixed custom cache selections", () => {
+  assert.deepEqual(
+    normalizeKvCacheSelection({
+      kvCachePrecision: "f8_e4m3",
+      kvCacheTypeK: "f8_e4m3",
+      kvCacheTypeV: "f8_e4m3",
+    }),
+    { kvCachePrecision: "f8_e4m3", kvCacheTypeK: "f8_e4m3", kvCacheTypeV: "f8_e4m3" },
+  );
+  assert.deepEqual(
+    normalizeKvCacheSelection({
+      kvCachePrecision: "custom",
+      kvCacheTypeK: "f8_e4m3",
+      kvCacheTypeV: "f16",
+    }),
+    { kvCachePrecision: "custom", kvCacheTypeK: "f8_e4m3", kvCacheTypeV: "f16" },
+  );
+});
+
 test("manual cache flags are removed without touching unrelated launch arguments", () => {
   assert.deepEqual(
     stripKvCacheTypeArgs([
@@ -67,7 +86,7 @@ test("manual cache flags are removed without touching unrelated launch arguments
 
 test("custom K and V controls are enabled only for custom precision", () => {
   assert.equal(isCustomKvCachePrecision("custom"), true);
-  for (const precision of ["auto", "f16", "bf16", "q8_0", "q4_0"]) {
+  for (const precision of ["auto", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0"]) {
     assert.equal(isCustomKvCachePrecision(precision), false);
   }
 });
@@ -130,7 +149,7 @@ test("Context offers persistent overview, telemetry, and compact dashboard views
   assert.match(contextPanelSource, /data-testid="context-compact-view"/);
   assert.match(contextPanelSource, /return "telemetry"/);
   assert.match(contextPanelSource, /id: "telemetry"[\s\S]*id: "overview"[\s\S]*id: "compact"/);
-  assert.match(contextPanelSource, /className="flex h-full w-full max-w-none/);
+  assert.match(contextPanelSource, /className="h-full w-full max-w-none/);
   assert.doesNotMatch(contextPanelSource, /xl:max-w-7xl/);
 });
 

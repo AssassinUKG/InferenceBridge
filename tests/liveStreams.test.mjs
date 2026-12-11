@@ -69,6 +69,34 @@ test("live deltas update the matching output once", () => {
   assert.equal(withReasoning.events.length, 3);
 });
 
+test("delta dedupe finds earlier duplicates with the same timestamp and accepts same-text deltas at new times", () => {
+  let stream = snapshot("request-dedupe");
+  const first = delta("request-dedupe", "content", "a", "2026-07-16T10:00:01.000Z");
+  const sameTimeOtherKind = delta("request-dedupe", "raw", "a", "2026-07-16T10:00:01.000Z");
+  const later = delta("request-dedupe", "content", "a", "2026-07-16T10:00:02.000Z");
+  stream = appendLiveStreamDelta(stream, first);
+  stream = appendLiveStreamDelta(stream, sameTimeOtherKind);
+  stream = appendLiveStreamDelta(stream, later);
+  assert.equal(stream.events.length, 3);
+  assert.equal(stream.visible_output, "aa");
+
+  // Replays of already-recorded deltas (e.g. after a snapshot reconcile) are ignored,
+  // including ones older than the newest event.
+  assert.equal(appendLiveStreamDelta(stream, first), stream);
+  assert.equal(appendLiveStreamDelta(stream, sameTimeOtherKind), stream);
+  assert.equal(appendLiveStreamDelta(stream, later), stream);
+
+  // A same-text delta at a newer timestamp is a real new token.
+  const newer = appendLiveStreamDelta(stream, delta("request-dedupe", "content", "a", "2026-07-16T10:00:03.000Z"));
+  assert.equal(newer.visible_output, "aaa");
+});
+
+test("logs archive persists on terminal stream changes, not on every delta", () => {
+  assert.match(appSource, /archiveSignature/);
+  assert.match(appSource, /\}, \[archiveEnabled, archiveSignature\]\);/);
+  assert.doesNotMatch(appSource, /\}, \[archiveEnabled, streams\]\);/);
+});
+
 test("request inspector data survives stale status snapshots", () => {
   const captured = snapshot("request-data", {
     request_data: '{"method":"POST","body":{"messages":["hello"]}}',

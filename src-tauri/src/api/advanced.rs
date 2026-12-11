@@ -26,6 +26,43 @@ struct BackgroundResponseRecord {
 static BACKGROUND_RESPONSES: OnceLock<Mutex<BTreeMap<String, BackgroundResponseRecord>>> =
     OnceLock::new();
 static BACKGROUND_CANCELS: OnceLock<Mutex<HashMap<String, CancellationToken>>> = OnceLock::new();
+/// Background task id -> generation request ids started on its behalf, so a
+/// cancel stops only that task's inference instead of every generation.
+static BACKGROUND_GENERATIONS: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+/// Upper bound on persisted background response records (oldest terminal
+/// records are evicted first).
+const MAX_BACKGROUND_RECORDS: usize = 500;
+
+fn background_generations() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    BACKGROUND_GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Called by `/v1/responses` when it serves a background run.
+pub(crate) fn register_background_generation(task_id: &str, request_id: &str) {
+    background_generations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(task_id.to_string())
+        .or_default()
+        .push(request_id.to_string());
+}
+
+/// Cancel only the generations started for `task_id`.
+async fn cancel_background_generations(state: &SharedState, task_id: &str) -> usize {
+    let request_ids = background_generations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(task_id)
+        .cloned()
+        .unwrap_or_default();
+    let mut cancelled = 0;
+    for request_id in request_ids {
+        if crate::state::cancel_generation_for_request(state, &request_id).await {
+            cancelled += 1;
+        }
+    }
+    cancelled
+}
 
 fn state_dir() -> PathBuf {
     crate::config::AppConfig::config_file_path()
@@ -64,11 +101,59 @@ fn background_responses() -> &'static Mutex<BTreeMap<String, BackgroundResponseR
     })
 }
 
+/// Evict the oldest terminal records beyond `MAX_BACKGROUND_RECORDS`.
+fn cap_background_records(records: &mut BTreeMap<String, BackgroundResponseRecord>) {
+    if records.len() <= MAX_BACKGROUND_RECORDS {
+        return;
+    }
+    let mut terminal = records
+        .values()
+        .filter(|record| {
+            !matches!(
+                record.status.as_str(),
+                "queued" | "in_progress" | "cancelling"
+            )
+        })
+        .map(|record| (record.updated_at.clone(), record.id.clone()))
+        .collect::<Vec<_>>();
+    terminal.sort();
+    let excess = records.len() - MAX_BACKGROUND_RECORDS;
+    for (_, id) in terminal.into_iter().take(excess) {
+        records.remove(&id);
+    }
+}
+
+/// Serialize under the records mutex (cheap, compact JSON) and write the file
+/// on a blocking thread. A generation counter keeps a slow older write from
+/// replacing a newer snapshot.
 fn persist_background_responses(records: &BTreeMap<String, BackgroundResponseRecord>) {
+    static WRITE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WRITE_LOCK: Mutex<u64> = Mutex::new(0);
+    let Ok(payload) = serde_json::to_vec(records) else {
+        return;
+    };
+    let generation = WRITE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let write = move || {
+        let mut written = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if *written > generation {
+            return;
+        }
+        write_background_store(&payload);
+        *written = generation;
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(write);
+        }
+        Err(_) => write(),
+    }
+}
+
+fn write_background_store(payload: &[u8]) {
     if let Some(parent) = background_store_path().parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(payload) = serde_json::to_vec_pretty(records) {
+    {
         let path = background_store_path();
         let temporary = path.with_extension("json.tmp");
         if std::fs::write(&temporary, payload).is_ok() {
@@ -132,6 +217,7 @@ pub async fn create_background_response(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         records.insert(id.clone(), record.clone());
+        cap_background_records(&mut records);
         persist_background_responses(&records);
     }
 
@@ -192,12 +278,16 @@ pub async fn create_background_response(
             }
             Err(error) if cancel.is_cancelled() => {
                 update_background_status(&task_id, "cancelled", None, Some(error));
-                let _ = crate::state::cancel_all_generations(&state).await;
+                let _ = cancel_background_generations(&state, &task_id).await;
             }
             Err(error) => update_background_status(&task_id, "failed", None, Some(error)),
         }
         BACKGROUND_CANCELS
             .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&task_id);
+        background_generations()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&task_id);
@@ -255,7 +345,7 @@ pub async fn cancel_background_response(
         .unwrap_or(false);
     if cancelled {
         update_background_status(&id, "cancelling", None, None);
-        let _ = crate::state::cancel_all_generations(&state).await;
+        let _ = cancel_background_generations(&state, &id).await;
         return Json(json!({"id": id, "status": "cancelling"})).into_response();
     }
     let records = background_responses()

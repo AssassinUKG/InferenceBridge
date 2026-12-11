@@ -1,6 +1,31 @@
 // Typed wrappers around Tauri invoke calls.
 
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
+import type { BenchmarkArchive } from "./benchmarkData";
+
+export interface ToolWorkflowInfo {
+  id: string; session_id: string; message_id: number; model: string;
+  status: "running" | "paused" | "needs_review" | "completed" | "abandoned" | "verification_failed" | "verification_required";
+  verification_status?: "not_required" | "required" | "failed" | "passed" | null;
+  revision: number; error: string | null; updated_at: string;
+  uncertain_actions: number; completed_actions: number;
+}
+export interface WorkflowActionInfo { turn: number; ordinal: number; call: { name?: string; arguments?: unknown }; status: string }
+export interface RequestTimelineEvent { sequence: number; request_id: string; kind: string; at: string; data: unknown }
+export interface RequestTimelineInfo { request_id: string; started_at: string; updated_at: string; events: number }
+/** Window (not Tauri) event fired after a workflow is resolved in the Tools view. */
+export const TOOL_WORKFLOWS_CHANGED_EVENT = "ib-tool-workflows-changed";
+export const listToolWorkflows = (refreshVerification = false) =>
+  invoke<ToolWorkflowInfo[]>("list_tool_workflows", { refreshVerification });
+export const listWorkflowActions = (id: string) => invoke<WorkflowActionInfo[]>("list_workflow_actions", { id });
+export const resumeToolWorkflow = (id: string, revision: number, replyLimit?: number) =>
+  invoke<void>("resume_tool_workflow", { id, revision, replyLimit: replyLimit ?? null });
+export const endToolWorkflow = (id: string, revision: number) => invoke<void>("end_tool_workflow", { id, revision });
+export const reviewWorkflowAction = (id: string, revision: number, turn: number, ordinal: number, notRun: boolean, result?: string, success = false) => invoke<void>("review_workflow_action", { id, revision, turn, ordinal, notRun, result: result ?? null, success });
+export const listRequestTimelines = () => invoke<RequestTimelineInfo[]>("list_request_timelines");
+export const getRequestTimeline = (id: string) => invoke<RequestTimelineEvent[]>("get_request_timeline", { id });
+export const exportRequestRegression = (id: string) => invoke<unknown>("export_request_regression", { id });
+export const replayRequestRegression = (caseData: unknown) => invoke<{ passed: boolean; turns: number; elapsed_ms: number; answer: string; real_tools_executed: number }>("replay_request_regression", { case: caseData });
 import type {
   AppSettings,
   ApiAccessInfo,
@@ -110,6 +135,9 @@ export const setModelRememberedLaunchConfig = (modelName: string, config: unknow
 export const setModelSavedLaunchConfigs = (modelName: string, configs: unknown[]) =>
   invoke<void>("set_model_saved_launch_configs", { modelName, configs });
 
+export const saveNamedModelLaunchConfig = (modelName: string, config: import("./benchmarkLaunch").SavedModelConfig) =>
+  invoke<void>("save_named_model_launch_config", { modelName, config });
+
 export interface LoadModelOptions {
   contextSize?: number;
   gpuLayers?: number;
@@ -138,6 +166,7 @@ export interface LoadModelOptions {
   ctxcp?: number | null;
   useJinja?: boolean;
   reasoningMode?: string;
+  reasoningEffort?: import("./reasoning").ReasoningEffort | "";
   reasoningPreserve?: boolean;
   templateMode?: string;
   templateName?: string | null;
@@ -185,6 +214,7 @@ export const loadModel = (modelName: string, options?: LoadModelOptions) =>
       ctxcp: options?.ctxcp ?? null,
       useJinja: options?.useJinja,
       reasoningMode: options?.reasoningMode,
+      reasoningEffort: options?.reasoningEffort,
       reasoningPreserve: options?.reasoningPreserve,
       templateMode: options?.templateMode,
       templateName: options?.templateName ?? null,
@@ -240,6 +270,7 @@ export const swapModel = (modelName?: string, options?: LoadModelOptions) =>
       ctxcp: options?.ctxcp ?? null,
       useJinja: options?.useJinja,
       reasoningMode: options?.reasoningMode,
+      reasoningEffort: options?.reasoningEffort,
       reasoningPreserve: options?.reasoningPreserve,
       templateMode: options?.templateMode,
       templateName: options?.templateName ?? null,
@@ -322,6 +353,7 @@ export const deleteChatKnowledgeDocument = (id: string) =>
 // Chat
 
 export interface SamplingParams {
+  reasoning_effort?: import("./reasoning").ReasoningEffort;
   temperature?: number;
   top_p?: number;
   top_k?: number;
@@ -338,7 +370,7 @@ export const sendMessage = (
   sessionId: string,
   content: string,
   sampling?: SamplingParams,
-  imageBase64?: string | null,
+  imagesBase64?: readonly string[],
   showThinking?: boolean | null
 ) =>
   invoke<string>("send_message", {
@@ -352,10 +384,11 @@ export const sendMessage = (
     repeatPenalty: sampling?.repeat_penalty,
     maxTokens: sampling?.max_tokens,
     seed: sampling?.seed,
-    imageBase64,
+    imagesBase64,
     showThinking,
     useKnowledge: sampling?.use_knowledge,
     contextNotes: sampling?.context_notes,
+    reasoningEffort: sampling?.reasoning_effort,
   });
 
 export const stopGeneration = (sessionId?: string | null) =>
@@ -663,6 +696,20 @@ export const deleteModelFile = (path: string) =>
   invoke<string>("delete_model_file", { path });
 
 // Benchmarks
+export const captureBenchmarkRuntime = () => invoke<unknown>("capture_benchmark_runtime");
+export const restoreBenchmarkRuntime = (checkpoint: unknown) => invoke<void>("restore_benchmark_runtime", { checkpoint });
+export const loadBenchmarkData = () => invoke<BenchmarkArchive | null>("load_benchmark_data");
+export const saveBenchmarkData = (data: unknown) => invoke<void>("save_benchmark_data", { data });
+export const loadBenchmarkJob = <TModel, TResult>() => invoke<import("./benchmarkRun").BenchmarkJob<TModel, TResult> | null>("load_benchmark_job");
+export const createBenchmarkJob = <TModel, TResult>(plan: import("./benchmarkRun").BenchmarkRunPlan<TModel>) =>
+  invoke<import("./benchmarkRun").BenchmarkJob<TModel, TResult>>("create_benchmark_job", { plan });
+export const resumeBenchmarkJob = <TModel, TResult>(id: string, revision: number) =>
+  invoke<import("./benchmarkRun").BenchmarkJob<TModel, TResult>>("resume_benchmark_job", { id, revision });
+export const saveBenchmarkJobProgress = (id: string, revision: number, result: unknown) =>
+  invoke<number>("save_benchmark_job_progress", { id, revision, result });
+export const finishBenchmarkJob = <TModel, TResult>(id: string, revision: number, outcome: "paused" | "completed" | "cancelled") =>
+  invoke<import("./benchmarkRun").BenchmarkJob<TModel, TResult>>("finish_benchmark_job", { id, revision, outcome });
+export const archiveBenchmarkJob = (id: string, revision: number) => invoke<number>("archive_benchmark_job", { id, revision });
 
 export interface ModelTestStats {
   model: string;
@@ -688,7 +735,11 @@ export interface ModelTestStats {
   end_to_end_tokens_per_second: number | null;
   prefill_ms: number | null;
   decode_ms: number | null;
+  gpu_memory_used_mb?: number | null;
+  gpu_memory_total_mb?: number | null;
+  timings?: import("./types").TokenTimings | null;
   sampling: {
+    reasoning_effort?: import("./reasoning").ReasoningEffort | null;
     temperature: number | null;
     top_p: number | null;
     top_k: number | null;
@@ -701,6 +752,12 @@ export interface ModelTestStats {
     spec_type: string;
     spec_draft_n_max: number;
     launch_args: string[];
+    kv_cache_precision?: string;
+    cache_type_k?: string | null;
+    cache_type_v?: string | null;
+    actual_context_size?: number | null;
+    backend_version?: string | null;
+    warmup_performed?: boolean;
   };
   agent_steps: Array<{
     turn: number;
@@ -711,6 +768,9 @@ export interface ModelTestStats {
   }>;
   agent_success: boolean | null;
   agent_failure: string | null;
+  output_limit_reached?: boolean;
+  output_retries?: number;
+  quality_checks?: import("./benchmarkAdvanced").AdvancedCheck[];
 }
 
 export interface BenchmarkRunRequest {
@@ -725,17 +785,34 @@ export interface BenchmarkRunRequest {
   seed?: number | null;
   specType?: string | null;
   specDraftNMax?: number | null;
+  reasoningEffort?: import("./reasoning").ReasoningEffort;
+  kvCachePrecision?: import("./types").KvCacheType;
+  warmup?: boolean;
+  benchmarkJobId?: string;
+  benchmarkJobRevision?: number;
+  benchmarkTrialId?: string;
+  advancedCase?: import("./benchmarkAdvanced").AdvancedBenchmarkId;
 }
+
+export type BenchmarkStage =
+  | { stage: "loading_model" | "checking_model" | "warming_up" | "evaluating_prompt" | "generating" | "checking_code" }
+  | { stage: "retrying_output"; max_tokens: number }
+  | { stage: "agent_turn"; turn: number; total_turns: number }
+  | { stage: "checking_tool"; turn: number; tool: string };
 
 export const runModelTest = (request: BenchmarkRunRequest & {
   prompt: string;
   maxTokens: number;
-}) =>
+  vision?: boolean;
+  qualityCheck?: boolean;
+}, onProgress?: (stage: BenchmarkStage) => void) =>
   invoke<ModelTestStats>("run_model_test", {
     modelName: request.modelName,
     contextSize: request.contextSize,
     prompt: request.prompt,
     maxTokens: request.maxTokens,
+    vision: request.vision ?? false,
+    qualityCheck: request.qualityCheck ?? false,
     temperature: request.temperature ?? null,
     topP: request.topP ?? null,
     topK: request.topK ?? null,
@@ -745,9 +822,17 @@ export const runModelTest = (request: BenchmarkRunRequest & {
     seed: request.seed ?? null,
     specType: request.specType ?? null,
     specDraftNMax: request.specDraftNMax ?? null,
+    kvCachePrecision: request.kvCachePrecision ?? "f16",
+    warmup: request.warmup ?? true,
+    reasoningEffort: request.reasoningEffort ?? null,
+    benchmarkJobId: request.benchmarkJobId ?? null,
+    benchmarkJobRevision: request.benchmarkJobRevision ?? null,
+    benchmarkTrialId: request.benchmarkTrialId ?? null,
+    progress: onProgress ? new Channel(onProgress) : null,
+    advancedCase: request.advancedCase ?? null,
   });
 
-export const runAgentToolLoop = (request: BenchmarkRunRequest) =>
+export const runAgentToolLoop = (request: BenchmarkRunRequest, onProgress?: (stage: BenchmarkStage) => void) =>
   invoke<ModelTestStats>("run_agent_tool_loop", {
     modelName: request.modelName,
     contextSize: request.contextSize,
@@ -760,4 +845,12 @@ export const runAgentToolLoop = (request: BenchmarkRunRequest) =>
     seed: request.seed ?? null,
     specType: request.specType ?? null,
     specDraftNMax: request.specDraftNMax ?? null,
+    kvCachePrecision: request.kvCachePrecision ?? "f16",
+    warmup: request.warmup ?? true,
+    reasoningEffort: request.reasoningEffort ?? null,
+    benchmarkJobId: request.benchmarkJobId ?? null,
+    benchmarkJobRevision: request.benchmarkJobRevision ?? null,
+    benchmarkTrialId: request.benchmarkTrialId ?? null,
+    progress: onProgress ? new Channel(onProgress) : null,
+    advancedCase: request.advancedCase ?? null,
   });

@@ -774,7 +774,7 @@ async fn attach_latest_session_reference_if_requested(
             .into_iter()
             .rev()
             .find(|message| message.role == "user" && message.image_base64.is_some())
-            .and_then(|message| message.image_base64)
+            .and_then(|mut message| message.additional_images.pop().or(message.image_base64))
     };
     request.reference_image = Some(reference.ok_or_else(|| {
         "The model requested the attached image as a reference, but this conversation has no image attachment."
@@ -796,7 +796,7 @@ pub async fn certify_image_model_swap_inner(
 
     let (original_image_config, model_name, restore_snapshot) = {
         let app_state = shared_state.read().await;
-        if app_state.active_generation.is_some() {
+        if app_state.inference_in_flight() {
             return Err(
                 "Wait for the current chat response to finish, then run certification.".to_string(),
             );
@@ -1605,7 +1605,7 @@ async fn restore_chat_after_image(
 async fn wait_for_chat_idle(state: &SharedState, cancel: &CancellationToken) -> Result<(), ()> {
     let mut announced = false;
     loop {
-        let chat_active = state.read().await.active_generation.is_some();
+        let chat_active = !state.read().await.generation_cancels.is_empty();
         if !chat_active {
             return Ok(());
         }

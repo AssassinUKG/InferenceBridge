@@ -15,7 +15,7 @@ fn is_legacy_automatic_chat_name(name: &str) -> bool {
 }
 
 pub struct SessionDb {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 
 impl SessionDb {
@@ -34,7 +34,41 @@ impl SessionDb {
         crate::config::app_support_dir().join("sessions.db")
     }
 
-    fn init_schema(&self) -> Result<()> {
+    /// Switch to WAL. Changing the journal mode can report SQLITE_BUSY without
+    /// consulting the busy handler while another connection is closing or
+    /// checkpointing, so retry briefly; skip entirely when already in WAL.
+    fn enable_wal(&self) -> Result<()> {
+        let mut attempt = 0;
+        loop {
+            let result = self
+                .conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .and_then(|mode| {
+                    if mode.eq_ignore_ascii_case("wal") {
+                        Ok(())
+                    } else {
+                        self.conn.execute_batch("PRAGMA journal_mode=WAL;")
+                    }
+                });
+            match result {
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy && attempt < 50 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return Ok(other?),
+            }
+        }
+    }
+
+    pub(super) fn init_schema(&self) -> Result<()> {
+        self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        self.enable_wal()?;
+        // Workflow intent must survive a system crash once a tool is allowed
+        // to run. Keep WAL commits durable. Timeline writes still batch
+        // multiple events into one commit on the background writer.
+        self.conn.execute_batch("PRAGMA synchronous=FULL;")?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS sessions (
@@ -57,11 +91,13 @@ impl SessionDb {
                 display_content   TEXT,
                 reasoning_content TEXT,
                 image_base64      TEXT,
+                additional_images_json TEXT,
                 image_path        TEXT,
                 image_metadata    TEXT,
                 token_count       INTEGER DEFAULT 0,
                 tokens_evaluated  INTEGER,
                 tokens_predicted  INTEGER,
+                output_incomplete INTEGER NOT NULL DEFAULT 0,
                 created_at        TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -105,6 +141,7 @@ impl SessionDb {
         self.ensure_message_columns()?;
         self.ensure_tool_call_columns()?;
         self.renumber_automatic_sessions()?;
+        super::workflows::init_schema(&self.conn)?;
         Ok(())
     }
 
@@ -173,6 +210,12 @@ impl SessionDb {
             self.conn
                 .execute("ALTER TABLE messages ADD COLUMN image_base64 TEXT", [])?;
         }
+        if !names.iter().any(|col| col == "additional_images_json") {
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN additional_images_json TEXT",
+                [],
+            )?;
+        }
         if !names.iter().any(|col| col == "image_path") {
             self.conn
                 .execute("ALTER TABLE messages ADD COLUMN image_path TEXT", [])?;
@@ -204,6 +247,12 @@ impl SessionDb {
         if !names.iter().any(|col| col == "request_id") {
             self.conn
                 .execute("ALTER TABLE messages ADD COLUMN request_id TEXT", [])?;
+        }
+        if !names.iter().any(|col| col == "output_incomplete") {
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN output_incomplete INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
 
         Ok(())
@@ -360,9 +409,33 @@ impl SessionDb {
         image_base64: Option<&str>,
         request_id: Option<&str>,
     ) -> Result<i64> {
+        self.add_message_with_images(
+            session_id,
+            role,
+            content,
+            token_count,
+            image_base64.as_slice(),
+            request_id,
+        )
+    }
+
+    pub fn add_message_with_images(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        token_count: u32,
+        images: &[&str],
+        request_id: Option<&str>,
+    ) -> Result<i64> {
+        let additional_images_json = images
+            .get(1..)
+            .filter(|additional| !additional.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
-            "INSERT INTO messages (session_id, role, content, image_base64, token_count, request_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![session_id, role, content, image_base64, token_count, request_id],
+            "INSERT INTO messages (session_id, role, content, image_base64, token_count, request_id, additional_images_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![session_id, role, content, images.first(), token_count, request_id, additional_images_json],
         )?;
         let message_id = self.conn.last_insert_rowid();
         self.conn.execute(
@@ -432,6 +505,14 @@ impl SessionDb {
         Ok(())
     }
 
+    pub fn mark_message_output_incomplete(&self, message_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET output_incomplete=1 WHERE id=?1",
+            [message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_message_content(
         &self,
         message_id: i64,
@@ -449,7 +530,7 @@ impl SessionDb {
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<MessageInfo>> {
         let mut messages = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, role, request_id, content, display_content, reasoning_content, image_base64, image_path, image_metadata, token_count, tokens_evaluated, tokens_predicted, created_at FROM messages WHERE session_id = ?1 ORDER BY id",
+                "SELECT id, role, request_id, content, display_content, reasoning_content, image_base64, image_path, image_metadata, token_count, tokens_evaluated, tokens_predicted, created_at, output_incomplete, additional_images_json FROM messages WHERE session_id = ?1 ORDER BY id",
             )?;
             let rows = stmt.query_map(rusqlite::params![session_id], |row| {
                 Ok(MessageInfo {
@@ -460,12 +541,26 @@ impl SessionDb {
                     display_content: row.get(4)?,
                     reasoning_content: row.get(5)?,
                     image_base64: row.get(6)?,
+                    additional_images: row
+                        .get::<_, Option<String>>(14)?
+                        .map(|json| {
+                            serde_json::from_str(&json).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    14,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
                     image_path: row.get(7)?,
                     image_metadata: row.get(8)?,
                     token_count: row.get(9)?,
                     tokens_evaluated: row.get(10)?,
                     tokens_predicted: row.get(11)?,
                     created_at: row.get(12)?,
+                    output_incomplete: row.get(13)?,
                     tool_calls: Vec::new(),
                 })
             })?;
@@ -488,12 +583,14 @@ impl SessionDb {
                     display_content: None,
                     reasoning_content: None,
                     image_base64: None,
+                    additional_images: Vec::new(),
                     image_path: None,
                     image_metadata: None,
                     token_count: None,
                     tokens_evaluated: None,
                     tokens_predicted: None,
                     created_at: String::new(),
+                    output_incomplete: false,
                     tool_calls: Vec::new(),
                 },
             );
@@ -656,6 +753,7 @@ impl SessionDb {
     }
 
     pub fn delete_message(&self, session_id: &str, message_id: i64) -> Result<()> {
+        self.ensure_no_pending_workflow(session_id)?;
         let transaction = self.conn.unchecked_transaction()?;
         let belongs = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2)",
@@ -685,6 +783,7 @@ impl SessionDb {
     }
 
     pub fn truncate_messages_from(&self, session_id: &str, message_id: i64) -> Result<()> {
+        self.ensure_no_pending_workflow(session_id)?;
         let transaction = self.conn.unchecked_transaction()?;
         let belongs = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2)",
@@ -796,6 +895,7 @@ impl SessionDb {
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        self.ensure_no_pending_workflow(session_id)?;
         let transaction = self.conn.unchecked_transaction()?;
         transaction.execute(
             "DELETE FROM tool_calls WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?1)",
@@ -838,13 +938,25 @@ pub struct MessageInfo {
     pub display_content: Option<String>,
     pub reasoning_content: Option<String>,
     pub image_base64: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_images: Vec<String>,
     pub image_path: Option<String>,
     pub image_metadata: Option<String>,
     pub token_count: Option<u32>,
     pub tokens_evaluated: Option<u32>,
     pub tokens_predicted: Option<u32>,
+    pub output_incomplete: bool,
     pub created_at: String,
     pub tool_calls: Vec<ToolCallInfo>,
+}
+
+impl MessageInfo {
+    pub fn inline_images(&self) -> impl Iterator<Item = &str> {
+        self.image_base64
+            .as_deref()
+            .into_iter()
+            .chain(self.additional_images.iter().map(String::as_str))
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -909,6 +1021,23 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("session name")
+    }
+
+    #[test]
+    fn persists_ordered_attachments_beside_legacy_single_images() {
+        let db = in_memory_db();
+        let session = db.create_automatic_session(None).unwrap();
+        db.add_message(&session, "user", "One", 0, Some("QUFB"))
+            .unwrap();
+        db.add_message_with_images(&session, "user", "Two", 0, &["QkJC", "Q0ND"], None)
+            .unwrap();
+        let messages = db.get_messages(&session).unwrap();
+        assert_eq!(messages[0].inline_images().collect::<Vec<_>>(), ["QUFB"]);
+        assert_eq!(
+            messages[1].inline_images().collect::<Vec<_>>(),
+            ["QkJC", "Q0ND"]
+        );
+        assert_eq!(messages[1].image_base64.as_deref(), Some("QkJC"));
     }
 
     #[test]
@@ -1199,5 +1328,22 @@ mod tests {
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].call_id.as_deref(), Some("call-after"));
         assert_eq!(db.get_messages(&session).unwrap()[0].tool_calls.len(), 2);
+    }
+
+    #[test]
+    fn schema_initialization_sets_full_commit_durability() {
+        let db = SessionDb {
+            conn: Connection::open_in_memory().unwrap(),
+        };
+        db.conn.execute_batch("PRAGMA synchronous=NORMAL;").unwrap();
+        db.init_schema().unwrap();
+        let mode: u32 = db
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            mode, 2,
+            "workflow journal commits must use FULL synchronization"
+        );
     }
 }

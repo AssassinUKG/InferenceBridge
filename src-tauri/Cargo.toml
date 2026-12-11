@@ -38,6 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 toml = "0.8"
 glob = "0.3"
 regex = "1"
+rquickjs = "=0.14.0"
 dirs = "5"
 zip = "2"
 clap = { version = "4", features = ["derive"] }
@@ -49,3 +50,7 @@ similar = "2.7"
 rayon = "1"
 memmap2 = "0.9"
 rmcp = { version = "3.4", default-features = false, features = ["client", "transport-child-process"] }
+jsonschema = { version = "=0.62.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

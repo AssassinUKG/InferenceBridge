@@ -29,6 +29,11 @@ const statusBarSource = await readFile(
 );
 
 test("every app workspace is height-bounded so its panel can own scrolling", () => {
+  assert.match(
+    appSource,
+    /className="flex min-w-0 min-h-0 flex-1 flex-col overflow-hidden"/,
+    "the main app column must shrink within the native window instead of clipping scrollable tabs",
+  );
   for (const tab of ["chat", "browse", "benchmark", "models", "context", "logs", "tools", "images", "debug", "settings"]) {
     assert.ok(
       appSource.includes(`className={\`h-full min-h-0 overflow-hidden \${activeTab === "${tab}"`),
@@ -40,7 +45,7 @@ test("every app workspace is height-bounded so its panel can own scrolling", () 
 test("context and long document-style panels expose dedicated vertical scrollers", () => {
   assert.match(
     contextSource,
-    /className="flex h-full w-full max-w-none min-h-0[^\"]*overflow-y-auto[^\"]*ib-scroll-region" data-testid="context-scroll-region"/,
+    /className="h-full w-full max-w-none min-h-0[^\"]*overflow-y-auto[^\"]*ib-scroll-region" data-testid="context-scroll-region"/,
   );
   assert.match(
     modelBrowserSource,

@@ -149,6 +149,7 @@ fn build_launch_config(
         ctxcp: None,
         use_jinja: false,
         reasoning_mode: None,
+        reasoning_effort: None,
         reasoning_preserve: false,
         template_mode: "builtin".to_string(),
         template_source: None,

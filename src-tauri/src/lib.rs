@@ -30,9 +30,22 @@ fn command_no_window(program: &str) -> std::process::Command {
     cmd
 }
 
+/// Extra llama-server executables (besides IB's managed build) that the orphan
+/// sweep may match: the configured custom `llama_server_path`, if any.
+fn configured_server_paths(llama_server_path: &str) -> Vec<std::path::PathBuf> {
+    let trimmed = llama_server_path.trim();
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![std::path::PathBuf::from(trimmed)]
+    }
+}
+
 #[cfg(windows)]
-fn clear_stale_managed_runtime_on_startup(api_host: &str, api_port: u16) {
-    let killed = match engine::process::LlamaProcess::kill_all_managed_processes() {
+fn clear_stale_managed_runtime_on_startup(api_host: &str, api_port: u16, llama_server_path: &str) {
+    let killed = match engine::process::LlamaProcess::kill_orphaned_managed_processes(
+        &configured_server_paths(llama_server_path),
+    ) {
         Ok(killed) => killed,
         Err(error) => {
             tracing::warn!(
@@ -311,7 +324,11 @@ fn run_desktop(
     // new UI or public API starts. A second launch while IB is genuinely alive
     // returns above and therefore never interrupts its loaded model.
     #[cfg(windows)]
-    clear_stale_managed_runtime_on_startup(&app_config.server.host, app_config.server.port);
+    clear_stale_managed_runtime_on_startup(
+        &app_config.server.host,
+        app_config.server.port,
+        &app_config.process.llama_server_path,
+    );
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -348,6 +365,7 @@ fn run_desktop(
             commands::model::get_model_launch_preferences,
             commands::model::set_model_remembered_launch_config,
             commands::model::set_model_saved_launch_configs,
+            commands::model::save_named_model_launch_config,
             commands::model::scan_models,
             commands::model::load_model,
             commands::model::set_active_model_reasoning,
@@ -413,11 +431,30 @@ fn run_desktop(
             commands::tools::get_session_desktop_tool_settings,
             commands::tools::update_session_desktop_tool_settings,
             commands::tools::list_desktop_tool_audit,
+            commands::workflows::list_tool_workflows,
+            commands::workflows::list_workflow_actions,
+            commands::workflows::end_tool_workflow,
+            commands::workflows::review_workflow_action,
+            commands::workflows::list_request_timelines,
+            commands::workflows::get_request_timeline,
+            commands::workflows::export_request_regression,
+            commands::workflows::replay_request_regression,
+            commands::chat::resume_tool_workflow,
             commands::tools::clear_desktop_tool_audit,
             commands::tools::respond_desktop_tool_approval,
             commands::tools::inspect_mcp_server_tools,
             commands::benchmark::run_model_test,
             commands::benchmark::run_agent_tool_loop,
+            commands::benchmark::capture_benchmark_runtime,
+            commands::benchmark::restore_benchmark_runtime,
+            commands::benchmark::load_benchmark_data,
+            commands::benchmark::save_benchmark_data,
+            commands::benchmark_jobs::load_benchmark_job,
+            commands::benchmark_jobs::create_benchmark_job,
+            commands::benchmark_jobs::resume_benchmark_job,
+            commands::benchmark_jobs::save_benchmark_job_progress,
+            commands::benchmark_jobs::finish_benchmark_job,
+            commands::benchmark_jobs::archive_benchmark_job,
             commands::model::get_hf_sidecar_cache_status,
             commands::model::check_hf_sidecar_updates,
             commands::model::sync_hf_sidecar_cache,
@@ -468,6 +505,13 @@ fn run_desktop(
             let api_host = app_config.server.host.clone();
             let mut app_state =
                 state::AppState::new(app_config).expect("Failed to initialize app state");
+            // Only the primary desktop instance owns tool workers. Opening the
+            // same database from a CLI/helper must not pause its live workflows.
+            app_state
+                .session_db
+                .lock()
+                .map_err(|e| e.to_string())?
+                .recover_interrupted_workflows()?;
             // Store the app handle so API/backend paths can emit GUI events.
             app_state.app_handle = Some(app.handle().clone());
             // Also give the llama-server process handle the ability to push live
@@ -477,6 +521,9 @@ fn run_desktop(
 
             // Register state so Tauri commands can access it
             app.manage(shared_state.clone());
+            tauri::async_runtime::spawn(commands::model::install_crash_watchdog(
+                shared_state.clone(),
+            ));
 
             // Download metadata is restored before state registration. Resume only
             // transfers that were active when the previous process ended; downloads
@@ -579,11 +626,16 @@ fn run_desktop(
                             }
                         }
                         crate::engine::knowledge::shutdown(&shared).await;
-                        match crate::engine::process::LlamaProcess::kill_all_managed_processes() {
+                        let server_paths = configured_server_paths(
+                            &shared.read().await.config.process.llama_server_path,
+                        );
+                        match crate::engine::process::LlamaProcess::kill_orphaned_managed_processes(
+                            &server_paths,
+                        ) {
                             Ok(killed) if killed > 0 => {
                                 tracing::info!(
                                     killed,
-                                    "Killed stale managed llama-server process(es) on GUI exit"
+                                    "Killed orphaned llama-server process(es) on GUI exit"
                                 );
                             }
                             Ok(_) => {}
@@ -750,6 +802,7 @@ pub fn run_headless(
         rt.block_on(async move {
         let app_state = state::AppState::new(app_config).expect("Failed to initialize app state");
         let shared_state: state::SharedState = Arc::new(RwLock::new(app_state));
+        commands::model::install_crash_watchdog(shared_state.clone()).await;
 
         // Auto-scan models
         {
@@ -855,9 +908,12 @@ pub fn run_headless(
             }
         }
         crate::engine::knowledge::shutdown(&shutdown_state).await;
-        match crate::engine::process::LlamaProcess::kill_all_managed_processes() {
+        let server_paths = configured_server_paths(
+            &shutdown_state.read().await.config.process.llama_server_path,
+        );
+        match crate::engine::process::LlamaProcess::kill_orphaned_managed_processes(&server_paths) {
             Ok(killed) if killed > 0 => {
-                tracing::info!(killed, "Killed stale managed llama-server process(es) on headless shutdown");
+                tracing::info!(killed, "Killed orphaned llama-server process(es) on headless shutdown");
             }
             Ok(_) => {}
             Err(e) => {
@@ -974,6 +1030,7 @@ async fn legacy_headless_load_model(
             reasoning_mode: Some(s.config.process.reasoning_mode.clone())
                 .filter(|value| !value.trim().is_empty()),
             reasoning_preserve: s.config.process.reasoning_preserve,
+            reasoning_effort: s.config.process.reasoning_effort.clone(),
             template_mode: s.config.process.template_mode.clone(),
             template_source,
             template_file: None,
@@ -1709,6 +1766,7 @@ pub fn run_model_test_cli(
             false,
             &prompt,
             max_tokens,
+            false,
             crate::engine::benchmark::BenchmarkSamplingSettings {
                 temperature,
                 top_p,
@@ -1717,6 +1775,7 @@ pub fn run_model_test_cli(
                 ..Default::default()
             },
             Default::default(),
+            None,
         )
         .await
         {

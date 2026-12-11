@@ -212,12 +212,12 @@ export function speculationTypeIsEnabled(value: string | null | undefined) {
 
 export type MtpLoadMode = "off" | "self" | "companion";
 
-export function defaultMtpSettings(supportsMtp: boolean) {
+export function defaultMtpSettings(supportsMtp: boolean, model?: Pick<LoadProfileModel, "filename" | "hf_repo">) {
   return {
     speculativeEnabled: supportsMtp,
     draftModelPath: "",
     specType: "draft-mtp",
-    specDraftNMax: supportsMtp ? 2 : 0,
+    specDraftNMax: supportsMtp ? (model && isRvnQwen38UnrestrictedQ4(model) ? 3 : 2) : 0,
   } as const;
 }
 

@@ -9,7 +9,7 @@ export interface DeferredChatTurn {
   status?: "queued" | "failed";
   error?: string | null;
   sampling?: SamplingParams;
-  imageBase64?: string | null;
+  imagesBase64?: readonly string[];
   showThinking?: boolean | null;
 }
 

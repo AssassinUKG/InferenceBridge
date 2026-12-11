@@ -3,6 +3,7 @@ import type { KvCachePrecision, KvCacheType } from "./types";
 export const ALLOWED_KV_CACHE_TYPES: readonly KvCacheType[] = [
   "f16",
   "bf16",
+  "f8_e4m3",
   "q8_0",
   "q4_0",
 ];

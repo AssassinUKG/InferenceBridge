@@ -750,6 +750,11 @@ async fn backend_proxy_fallback(
 // Auth middleware
 // ---------------------------------------------------------------------------
 
+/// Maximum JSON request body accepted by the inference endpoints and buffered
+/// by the BOM normalizer. Large agent contexts with inline images can exceed
+/// axum's 2 MiB default; 64 MiB keeps headroom without unbounded buffering.
+pub(crate) const API_JSON_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
 async fn strip_json_bom(
     req: axum::http::Request<Body>,
     next: axum::middleware::Next,
@@ -757,9 +762,17 @@ async fn strip_json_bom(
     if !should_strip_json_bom(&req) {
         return next.run(req).await;
     }
+    let declared_length = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if declared_length.is_some_and(|length| length > API_JSON_BODY_LIMIT) {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
 
     let (parts, body) = req.into_parts();
-    let body_bytes = match axum::body::to_bytes(body, 128 * 1024 * 1024).await {
+    let body_bytes = match axum::body::to_bytes(body, API_JSON_BODY_LIMIT).await {
         Ok(bytes) => strip_utf8_bom(bytes),
         Err(error) => {
             tracing::warn!(error = %error, "Failed to read JSON request body for BOM normalization");
@@ -892,7 +905,8 @@ fn api_routes() -> Router<SharedState> {
     Router::new()
         .route(
             "/responses",
-            axum::routing::post(super::responses::responses),
+            axum::routing::post(super::responses::responses)
+                .layer(axum::extract::DefaultBodyLimit::max(API_JSON_BODY_LIMIT)),
         )
         .route(
             "/responses/:id",
@@ -901,20 +915,28 @@ fn api_routes() -> Router<SharedState> {
         )
         .route(
             "/responses/input_tokens",
-            axum::routing::post(backend_proxy_fallback),
+            axum::routing::post(backend_proxy_fallback)
+                .layer(axum::extract::DefaultBodyLimit::max(API_JSON_BODY_LIMIT)),
         )
         .route(
             "/chat/completions",
-            axum::routing::post(super::completions::chat_completions),
+            axum::routing::post(super::completions::chat_completions)
+                .layer(axum::extract::DefaultBodyLimit::max(API_JSON_BODY_LIMIT)),
         )
         .route(
             "/chat/completions/input_tokens",
-            axum::routing::post(backend_proxy_fallback),
+            axum::routing::post(backend_proxy_fallback)
+                .layer(axum::extract::DefaultBodyLimit::max(API_JSON_BODY_LIMIT)),
         )
-        .route("/messages", axum::routing::post(super::messages::messages))
+        .route(
+            "/messages",
+            axum::routing::post(super::messages::messages)
+                .layer(axum::extract::DefaultBodyLimit::max(API_JSON_BODY_LIMIT)),
+        )
         .route(
             "/completions",
-            axum::routing::post(super::completions::text_completions),
+            axum::routing::post(super::completions::text_completions)
+                .layer(axum::extract::DefaultBodyLimit::max(API_JSON_BODY_LIMIT)),
         )
         .route(
             "/embeddings",

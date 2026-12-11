@@ -76,10 +76,11 @@ pub async fn set_session_pinned(
 pub async fn get_session_messages(
     state: tauri::State<'_, SharedState>,
     session_id: String,
-) -> Result<Vec<crate::session::db::MessageInfo>, String> {
+) -> Result<Vec<crate::session::workflows::ChatMessageInfo>, String> {
     let s = state.read().await;
-    let db = s.session_db.lock().map_err(|e| e.to_string())?;
-    db.get_messages(&session_id).map_err(|e| e.to_string())
+    // Turn usage reads request_timeline; persist queued events first.
+    s.with_flushed_session_db(|db| db.get_chat_messages(&session_id))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

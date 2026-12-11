@@ -68,7 +68,8 @@ export function conversationMarkdown(session: SessionInfo, messages: MessageInfo
       message.display_content ?? message.content ?? "",
     );
     const sections = [`## ${role}`, visible.trim() || "_(empty message)_"];
-    if (message.image_base64) sections.push("_[Image attachment]_ ");
+    const imageCount = Number(!!message.image_base64) + (message.additional_images?.length ?? 0);
+    if (imageCount) sections.push(imageCount === 1 ? "_[Image attachment]_" : `_[${imageCount} image attachments]_`);
     if (message.tool_calls?.length) {
       sections.push(
         "### Tool selections",

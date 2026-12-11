@@ -1,18 +1,27 @@
 import type { MessageInfo } from "./types";
 
+export function chatMessageImages(message: MessageInfo): string[] {
+  return [
+    ...(message.image_base64 ? [message.image_base64] : []),
+    ...(message.additional_images ?? []),
+  ];
+}
+
 export function createOptimisticUserMessage(
   id: number,
   content: string,
-  imageBase64: string | null | undefined,
+  imagesBase64: readonly string[] | undefined,
   createdAt = new Date().toISOString(),
 ): MessageInfo {
+  const [first, ...additional] = imagesBase64 ?? [];
   return {
     id,
     role: "user",
     content,
     display_content: null,
     reasoning_content: null,
-    image_base64: imageBase64 ?? null,
+    image_base64: first ?? null,
+    additional_images: additional,
     token_count: 0,
     tokens_evaluated: null,
     tokens_predicted: null,
@@ -25,7 +34,7 @@ export function latestAssistantOutputTokens(messages: readonly MessageInfo[]) {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message.role !== "assistant") continue;
-    return message.tokens_predicted ?? message.token_count ?? null;
+    return message.turn_usage?.completion_tokens ?? message.tokens_predicted ?? message.token_count ?? null;
   }
   return null;
 }
@@ -41,12 +50,15 @@ function persistedCopyOfOptimisticMessage(
   persisted: MessageInfo,
   optimistic: MessageInfo,
 ) {
+  const images = chatMessageImages(optimistic);
+  const savedImages = chatMessageImages(persisted);
   return (
     persisted.id >= 0 &&
     persisted.role === "user" &&
     optimistic.role === "user" &&
     persisted.content === optimistic.content &&
-    (persisted.image_base64 ?? null) === (optimistic.image_base64 ?? null) &&
+    images.length === savedImages.length &&
+    images.every((image, index) => image === savedImages[index]) &&
     timestampsAreClose(persisted.created_at, optimistic.created_at)
   );
 }

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { CheckCircle2, ChevronDown, ChevronRight, RefreshCw, Search, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import type { ToolAuditEntry } from "../../lib/types";
-import { clearDesktopToolAudit, listDesktopToolAudit } from "../../lib/tauri";
+import { WorkflowTimelinePanel } from "./WorkflowTimelinePanel";
+import { listToolWorkflows, clearDesktopToolAudit, listDesktopToolAudit } from "../../lib/tauri";
 
 function parseJson(value: string | null): unknown {
   if (!value) return null;
@@ -27,7 +28,7 @@ function pretty(value: string | null) {
   return parsed == null ? "—" : typeof parsed === "string" ? parsed : JSON.stringify(parsed, null, 2);
 }
 
-export function ToolAuditPanel() {
+function ToolAuditEntries() {
   const [entries, setEntries] = useState<ToolAuditEntry[]>([]);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -172,4 +173,10 @@ export function ToolAuditPanel() {
       </div>
     </section>
   );
+}
+
+export function ToolAuditPanel() {
+  const [view, setView] = useState<"calls" | "workflows" | "timeline">("calls");
+  useEffect(() => { let mounted = true; void listToolWorkflows().then(rows => { if (mounted && rows.some(row => ["paused", "needs_review"].includes(row.status))) setView("workflows"); }).catch(() => {}); return () => { mounted = false; }; }, []);
+  return <div className="flex h-full min-h-0 flex-col"><nav aria-label="Tool audit views" className="flex shrink-0 gap-2 border-b border-white/10 p-3">{(["calls", "workflows", "timeline"] as const).map(tab => <button key={tab} className={`ib-button px-3 py-2 text-xs ${view === tab ? "ib-button-primary" : ""}`} aria-pressed={view === tab} onClick={() => setView(tab)}>{tab === "calls" ? "Tool calls" : tab === "workflows" ? "Workflows" : "Request timeline"}</button>)}</nav><div className="min-h-0 flex-1">{view === "calls" ? <ToolAuditEntries /> : <WorkflowTimelinePanel mode={view} />}</div></div>;
 }

@@ -181,12 +181,18 @@ fn provider_failure_code(
 }
 
 pub async fn collect_runtime_doctor(state: SharedState) -> RuntimeDoctorReport {
+    // Binary discovery spawns `where`; keep it off the runtime and the lock.
+    let planner = state.read().await.process.launch_planner();
+    let discovered_binary = tokio::task::spawn_blocking(move || planner.find_server_binary())
+        .await
+        .ok()
+        .flatten();
     let snapshot = {
         let s = state.read().await;
         let api_url =
             crate::api::server::reachable_api_url(&s.config.server.host, s.config.server.port);
         let detected_backend = s.process.detected_backend();
-        let server_binary = s.process.find_server_binary();
+        let server_binary = discovered_binary.clone();
         (
             format!("{:?}", s.api_server_state),
             api_url,

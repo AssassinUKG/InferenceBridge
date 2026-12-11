@@ -1,5 +1,59 @@
+import type { BenchmarkRecord } from "./benchmarkRecords";
+
 export interface BenchmarkDataRecord {
   id: string;
+}
+
+export interface BenchmarkArchive {
+  version: number;
+  results: unknown[];
+  history: unknown[];
+  promptTable?: string[];
+  records?: BenchmarkRecord[];
+}
+
+function mapArchiveRows(data: BenchmarkArchive, map: (row: unknown) => unknown): BenchmarkArchive {
+  return {
+    ...data,
+    results: data.results.map(map),
+    history: data.history.map(run => {
+      if (!run || typeof run !== "object" || !("results" in run) || !Array.isArray(run.results)) return run;
+      return { ...run, results: run.results.map(map) };
+    }),
+  };
+}
+
+/** Store repeated long-context prompts once across current results and history. */
+export function packBenchmarkPrompts(data: BenchmarkArchive): BenchmarkArchive {
+  const promptTable: string[] = [];
+  const indices = new Map<string, number>();
+  const packed = mapArchiveRows(data, row => {
+    if (!row || typeof row !== "object" || !("stats" in row) || !row.stats || typeof row.stats !== "object"
+      || !("prompt" in row.stats) || typeof row.stats.prompt !== "string") return row;
+    const prompt = row.stats.prompt;
+    let promptIndex = indices.get(prompt);
+    if (promptIndex == null) {
+      promptIndex = promptTable.length;
+      indices.set(prompt, promptIndex);
+      promptTable.push(prompt);
+    }
+    return { ...row, stats: { ...row.stats, prompt: "" }, promptIndex };
+  });
+  return { ...packed, promptTable };
+}
+
+export function unpackBenchmarkPrompts(data: BenchmarkArchive): BenchmarkArchive {
+  if (!data.promptTable) return data;
+  const { promptTable, ...rest } = data;
+  return mapArchiveRows(rest, row => {
+    if (!row || typeof row !== "object" || !("promptIndex" in row)) return row;
+    const { promptIndex, ...record } = row;
+    if (typeof promptIndex !== "number" || !Number.isInteger(promptIndex) || typeof promptTable[promptIndex] !== "string"
+      || !("stats" in record) || !record.stats || typeof record.stats !== "object") {
+      throw new Error("Invalid benchmark prompt reference; saved data has been left intact.");
+    }
+    return { ...record, stats: { ...record.stats, prompt: promptTable[promptIndex] } };
+  });
 }
 
 export interface BenchmarkComparisonInput {
@@ -19,7 +73,7 @@ export interface BenchmarkComparison {
   decode: number;
 }
 
-const THROUGHPUT_TESTS = new Set(["chat", "decode", "prompt"]);
+const THROUGHPUT_TESTS = new Set(["chat", "decode", "decode_controlled", "prompt"]);
 
 function median(values: number[]) {
   if (values.length === 0) return 0;
@@ -36,7 +90,7 @@ export function summarizeBenchmarkComparisons(results: readonly BenchmarkCompari
     const key = `${result.cohortKey}\u0000${result.modelKey}`;
     const entry = grouped.get(key) ?? { label: result.label, cohortKey: result.cohortKey, quality: new Map<string, number[]>(), speed: [] as number[] };
     if (THROUGHPUT_TESTS.has(result.testId)) {
-      if ((result.testId === "chat" || result.testId === "decode") && result.decodeTokensPerSecond != null && Number.isFinite(result.decodeTokensPerSecond) && result.decodeTokensPerSecond > 0) {
+      if ((result.testId === "chat" || result.testId === "decode" || result.testId === "decode_controlled") && result.decodeTokensPerSecond != null && Number.isFinite(result.decodeTokensPerSecond) && result.decodeTokensPerSecond > 0) {
         entry.speed.push(result.decodeTokensPerSecond);
       }
     } else {

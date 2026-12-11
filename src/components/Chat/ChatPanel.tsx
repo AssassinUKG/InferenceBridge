@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { REASONING_EFFORTS, isReasoningEffort, effortLabel, type ReasoningEffort } from "../../lib/reasoning";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowUp,
@@ -35,6 +36,9 @@ import {
   getImageJobs,
   deleteSavedPrompt,
   listSavedPrompts,
+  listToolWorkflows,
+  TOOL_WORKFLOWS_CHANGED_EVENT,
+  type ToolWorkflowInfo,
   savePrompt,
   setSessionSystemPrompt,
   type SamplingParams,
@@ -62,16 +66,24 @@ import {
 import { Button, IconButton } from "../ui/Controls";
 import { ModelArtwork } from "../Model/modelPresentation";
 import { MessageBubble } from "./MessageBubble";
-import { StreamingText } from "./StreamingText";
+import { StreamElapsed, StreamingText } from "./StreamingText";
+import { ErrorBoundary } from "../common/ErrorBoundary";
 import { CanvasPanel, type CanvasVersion } from "./CanvasPanel";
 import { DesktopToolControls } from "./DesktopToolControls";
 import { KnowledgeControls, KNOWLEDGE_TEXT_EXTENSIONS } from "./KnowledgeControls";
+
+interface ChatImageAttachment {
+  id: number;
+  file: File;
+  dataUrl: string | null;
+}
 
 interface Props {
   messages: MessageInfo[];
   isStreaming: boolean;
   streamingText: string;
   streamingReasoning: string;
+  retryStatus?: string | null;
   streamingStartedAt?: number | null;
   generationSessionId?: string | null;
   tokensPerSecond: number | null;
@@ -92,14 +104,14 @@ interface Props {
   onSend: (
     content: string,
     sampling?: SamplingParams,
-    imageBase64?: string | null,
+    imagesBase64?: readonly string[],
     showThinking?: boolean | null
   ) => Promise<void>;
   onSendForSession: (
     sessionId: string,
     content: string,
     sampling?: SamplingParams,
-    imageBase64?: string | null,
+    imagesBase64?: readonly string[],
     showThinking?: boolean | null,
   ) => Promise<void>;
   onStop: () => void;
@@ -125,7 +137,50 @@ interface Props {
   onReasoningModeChange: (enabled: boolean) => Promise<unknown>;
   onConfigureVision?: (trigger: HTMLElement | null) => void;
   onOpenImageSettings: () => void;
+  onOpenToolAudit?: () => void;
+  /** Whether the chat workspace is the visible tab (it stays mounted when hidden). */
+  isActive?: boolean;
 }
+
+interface ChatMessageListProps {
+  messages: MessageInfo[];
+  actionsDisabled: boolean;
+  onOpenHtml: (html: string) => void;
+  onRetry: (messageId: number) => void;
+  onEditAndResend: (messageId: number, content: string) => void;
+  onDelete: (messageId: number) => void;
+  onReuseImage: (metadata: GeneratedImageMetadata, variation: boolean) => void;
+}
+
+// Memoized so composer keystrokes, stream tokens and clock ticks in ChatPanel
+// do not re-render (and re-parse markdown for) every stored message.
+const ChatMessageList = memo(function ChatMessageList({
+  messages,
+  actionsDisabled,
+  onOpenHtml,
+  onRetry,
+  onEditAndResend,
+  onDelete,
+  onReuseImage,
+}: ChatMessageListProps) {
+  return (
+    <>
+      {messages.map((message) => (
+        <ErrorBoundary key={message.id} label="message" compact resetKey={message}>
+          <MessageBubble
+            message={message}
+            onOpenHtml={onOpenHtml}
+            actionsDisabled={actionsDisabled}
+            onRetry={onRetry}
+            onEditAndResend={onEditAndResend}
+            onDelete={onDelete}
+            onReuseImage={onReuseImage}
+          />
+        </ErrorBoundary>
+      ))}
+    </>
+  );
+});
 
 const suggestionPrompts = [
   "Explain this error and suggest a fix",
@@ -138,6 +193,7 @@ export function ChatPanel({
   isStreaming,
   streamingText,
   streamingReasoning,
+  retryStatus = null,
   streamingStartedAt = null,
   generationSessionId = null,
   tokensPerSecond,
@@ -171,16 +227,48 @@ export function ChatPanel({
   onReasoningModeChange,
   onConfigureVision,
   onOpenImageSettings,
+  onOpenToolAudit,
+  isActive = true,
 }: Props) {
   const [input, setInput] = useState("");
+  const [pendingWorkflow, setPendingWorkflow] = useState<ToolWorkflowInfo | null>(null);
+  const [workflowCheck, setWorkflowCheck] = useState(0);
+  useEffect(() => {
+    // ChatPanel stays mounted while other tabs are shown, so re-check the paused
+    // workflow when a workflow is resolved elsewhere or the window regains focus.
+    const recheck = () => setWorkflowCheck((current) => current + 1);
+    const recheckIfVisible = () => { if (!document.hidden) recheck(); };
+    window.addEventListener(TOOL_WORKFLOWS_CHANGED_EVENT, recheck);
+    document.addEventListener("visibilitychange", recheckIfVisible);
+    return () => {
+      window.removeEventListener(TOOL_WORKFLOWS_CHANGED_EVENT, recheck);
+      document.removeEventListener("visibilitychange", recheckIfVisible);
+    };
+  }, []);
+  useEffect(() => {
+    if (!isActive) return undefined;
+    let mounted = true;
+    void listToolWorkflows().then(rows => {
+      if (mounted) setPendingWorkflow(rows.find(row => row.session_id === sessionId && ["paused", "needs_review"].includes(row.status)) ?? null);
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, [sessionId, error, processStatus?.active_requests, isActive, workflowCheck]);
   const draftsRef = useRef<Record<string, string>>({});
-  const [streamClock, setStreamClock] = useState(Date.now());
-  const [image, setImage] = useState<File | null>(null);
-  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [imageAttachments, setImageAttachments] = useState<ChatImageAttachment[]>([]);
+  const imageAttachmentsRef = useRef<ChatImageAttachment[]>([]);
+  const nextImageId = useRef(0);
+  const updateImageAttachments = useCallback((update: (current: ChatImageAttachment[]) => ChatImageAttachment[]) => {
+    const next = update(imageAttachmentsRef.current);
+    imageAttachmentsRef.current = next;
+    setImageAttachments(next);
+  }, []);
+  const hasImages = imageAttachments.length > 0;
+  const imagesLoading = imageAttachments.some((attachment) => attachment.dataUrl == null);
   const [textAttachments, setTextAttachments] = useState<Array<{ name: string; content: string; bytes: number }>>([]);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [sampling, setSampling] = useState<SamplingParams>({});
   const [showThinking, setShowThinking] = useState(false);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort | undefined>();
   const [reasoningChanging, setReasoningChanging] = useState(false);
   const [reasoningControlError, setReasoningControlError] = useState<string | null>(null);
   const [activePreset, setActivePreset] = useState<string | null>(null);
@@ -243,10 +331,23 @@ export function ChatPanel({
     setKnowledgeEnabled(enabled);
     try { window.localStorage.setItem(`ib:chat-knowledge:${sessionId}`, String(enabled)); } catch { /* Session still works without local storage. */ }
   };
+  const briefWriteRef = useRef<{ timer: number; key: string; notes: string } | null>(null);
+  const flushContextBrief = useCallback(() => {
+    const pending = briefWriteRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    briefWriteRef.current = null;
+    try { window.localStorage.setItem(pending.key, pending.notes); } catch { /* Chat still works without local storage. */ }
+  }, []);
+  // Flush a pending (debounced) brief write when switching chats or unmounting.
+  useEffect(() => flushContextBrief, [flushContextBrief, sessionId]);
   const changeContextBrief = (notes: string) => {
     if (!sessionId) return;
     setContextBrief(notes);
-    try { window.localStorage.setItem(`ib:chat-brief:${sessionId}`, notes); } catch { /* Chat still works without local storage. */ }
+    const key = `ib:chat-brief:${sessionId}`;
+    if (briefWriteRef.current && briefWriteRef.current.key !== key) flushContextBrief();
+    if (briefWriteRef.current) window.clearTimeout(briefWriteRef.current.timer);
+    briefWriteRef.current = { key, notes, timer: window.setTimeout(flushContextBrief, 400) };
   };
 
   useEffect(() => {
@@ -281,6 +382,7 @@ export function ChatPanel({
   ]);
 
   const canThink = loadedModelInfo?.supports_reasoning ?? modelSupportsThinking(loadedModel);
+  const reasoningLevels = processStatus?.last_launch_preview?.reasoning_effort_levels ?? [];
   const reasoningMode = processStatus?.last_launch_preview?.reasoning_mode?.trim().toLowerCase() || "auto";
   const tessQwenPresets = loadedModelInfo ? recommendedLoadPresets(loadedModelInfo) : [];
   const generationPresets = tessQwenPresets.length > 0
@@ -319,13 +421,13 @@ export function ChatPanel({
   );
   const generationControlSummary = [
     activePresetConfig?.label ?? (hasCustomSampling ? "Custom sampler" : null),
-    reasoningMode === "on" ? "Reasoning on" : null,
+    reasoningEffort ? effortLabel(reasoningEffort) : reasoningMode === "on" ? "Reasoning on" : null,
     showThinking ? "Output shown" : null,
   ]
     .filter((label): label is string => !!label)
     .join(" / ");
-  const messageSampling = hasCustomSampling || activeKnowledge || !!activeBrief.trim()
-    ? { ...sampling, use_knowledge: activeKnowledge, context_notes: activeBrief.trim() || undefined }
+  const messageSampling = hasCustomSampling || reasoningEffort || activeKnowledge || !!activeBrief.trim()
+    ? { ...sampling, reasoning_effort: reasoningEffort, use_knowledge: activeKnowledge, context_notes: activeBrief.trim() || undefined }
     : undefined;
   const imageJobActive = !!imageProgress && !imageProgress.done;
   const activeImageQueueJob = !!imageQueue?.active_job && !imageQueue.active_job.done;
@@ -334,9 +436,6 @@ export function ChatPanel({
     imageJobActive || activeImageQueueJob || waitingImageJobs > 0 || imageSubmitting;
   const otherChatGenerating = !!generationSessionId && generationSessionId !== sessionId;
   const thisChatGenerationPending = !!generationSessionId && generationSessionId === sessionId;
-  const streamElapsedSeconds = isStreaming && streamingStartedAt
-    ? Math.max(0, Math.floor((streamClock - streamingStartedAt) / 1000))
-    : 0;
   const runningModelLabel = loadedModel?.replace(/\.gguf$/i, "") ?? "Choose a model";
   const chatRuntimeWillRestore = imageHandoffBusy && !!(
     lastChatRuntimeRef.current?.model || processStatus?.previous_model
@@ -369,9 +468,9 @@ export function ChatPanel({
         : modelIsLoading || reasoningChanging
           ? "The model is reloading."
           : null;
-  const hasComposerPayload = !!input.trim() || !!image;
+  const hasComposerPayload = !!input.trim() || hasImages;
   const canSubmit =
-    hasSession &&
+    hasSession && !pendingWorkflow && !imagesLoading &&
     (
       primaryAction === "send_message"
         ? hasComposerPayload &&
@@ -380,7 +479,11 @@ export function ChatPanel({
           ? !!input.trim() && !generationSessionId && !imageJobActive && !imageSubmitting
           : false
     );
-  const sendDisabledReason = queueingChatTurn
+  const sendDisabledReason = imagesLoading
+    ? "Wait for the images to finish attaching"
+    : pendingWorkflow && hasSession
+    ? "This chat has a paused tool workflow. Resolve it in workflow recovery before sending."
+    : queueingChatTurn
     ? "Queue message until the active work finishes and the chat model is ready"
     : otherChatGenerating
       ? "Another chat is generating. Your message will queue behind it."
@@ -392,7 +495,7 @@ export function ChatPanel({
           ? "Select a conversation before sending"
           : primaryAction === "unavailable"
             ? "Set up image generation in Settings"
-            : !input.trim() && !image
+            : !input.trim() && !hasImages
                 ? primaryAction === "generate_image"
                   ? "Describe the image you want to generate"
                   : "Enter a message or attach an image"
@@ -427,7 +530,7 @@ export function ChatPanel({
       next.sessionId,
       next.content,
       next.sampling,
-      next.imageBase64,
+      next.imagesBase64,
       next.showThinking,
     )
       .then(
@@ -489,8 +592,7 @@ export function ChatPanel({
 
   useEffect(() => {
     setInput(sessionId ? draftsRef.current[sessionId] ?? "" : "");
-    setImage(null);
-    setImagePreview(null);
+    updateImageAttachments(() => []);
     setTextAttachments([]);
     setAddMenuOpen(false);
     setComposerError(null);
@@ -500,14 +602,7 @@ export function ChatPanel({
     lastScrollTopRef.current = 0;
     const frame = window.requestAnimationFrame(() => scrollToLatest(false));
     return () => window.cancelAnimationFrame(frame);
-  }, [scrollToLatest, sessionId, updateFollowingOutput]);
-
-  useEffect(() => {
-    if (!isStreaming) return;
-    setStreamClock(Date.now());
-    const timer = window.setInterval(() => setStreamClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [isStreaming]);
+  }, [scrollToLatest, sessionId, updateFollowingOutput, updateImageAttachments]);
 
   const updateInput = (value: string) => {
     if (sessionId) draftsRef.current[sessionId] = value;
@@ -640,6 +735,24 @@ export function ChatPanel({
     processStatus?.last_launch_preview?.reasoning_mode,
   ]);
 
+  useEffect(() => {
+    if (!loadedModel) { setReasoningEffort(undefined); return; }
+    let saved: string | null = null;
+    try { saved = localStorage.getItem(`ib-reasoning-effort:${loadedModel}`); } catch { /* optional browser storage */ }
+    const configured = processStatus?.last_launch_preview?.reasoning_effort;
+    setReasoningEffort(isReasoningEffort(saved) && reasoningLevels.includes(saved) ? saved
+      : configured && reasoningLevels.includes(configured) ? configured : undefined);
+  }, [loadedModel, processStatus?.last_launch_preview?.reasoning_effort, JSON.stringify(reasoningLevels)]);
+
+  const changeReasoningEffort = (effort: ReasoningEffort | undefined) => {
+    setReasoningEffort(effort);
+    if (loadedModel) { try {
+      if (effort) localStorage.setItem(`ib-reasoning-effort:${loadedModel}`, effort);
+      else localStorage.removeItem(`ib-reasoning-effort:${loadedModel}`);
+    } catch { /* optional browser storage */ } }
+    if (effort && effort !== "none") setShowThinking(true);
+  };
+
   const applyPreset = (key: string) => {
     const preset = generationPresets.find((candidate) => candidate.key === key);
     if (!preset) return;
@@ -654,6 +767,7 @@ export function ChatPanel({
     setReasoningControlError(null);
     try {
       await onReasoningModeChange(enabled);
+      changeReasoningEffort(undefined);
       setShowThinking(enabled);
     } catch (reasoningError) {
       setReasoningControlError(String(reasoningError));
@@ -665,37 +779,50 @@ export function ChatPanel({
   const resetControls = () => {
     setActivePreset(null);
     setSampling({});
+    changeReasoningEffort(undefined);
     setShowThinking(false);
   };
 
-  const attachImage = (file: File) => {
-    if (!file.type.startsWith("image/")) {
-      setComposerError("Only image attachments are supported in chat.");
-      return;
+  const attachImages = (files: readonly File[]) => {
+    if (!files.length) return;
+    const additions: ChatImageAttachment[] = [];
+    let error: string | null = null;
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) {
+        error ??= `${file.name}: choose an image file.`;
+      } else if (file.size > 15 * 1024 * 1024) {
+        error ??= `${file.name}: images must be 15 MB or smaller.`;
+      } else {
+        additions.push({ id: nextImageId.current++, file, dataUrl: null });
+      }
     }
-    if (file.size > 15 * 1024 * 1024) {
-      setComposerError("Images must be 15 MB or smaller.");
-      return;
-    }
+    setComposerError(error);
+    updateImageAttachments((current) => [...current, ...additions]);
 
-    setImage(file);
-    setComposerError(null);
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result;
-      if (typeof result === "string") setImagePreview(result);
-    };
-    reader.onerror = () => {
-      setImage(null);
-      setImagePreview(null);
-      setComposerError("InferenceBridge could not read that image.");
-    };
-    reader.readAsDataURL(file);
+    for (const { id, file } of additions) {
+      const reader = new FileReader();
+      const failed = () => {
+        if (!imageAttachmentsRef.current.some((attachment) => attachment.id === id)) return;
+        updateImageAttachments((current) => current.filter((attachment) => attachment.id !== id));
+        setComposerError(`InferenceBridge could not read ${file.name || "the pasted image"}.`);
+      };
+      reader.onload = () => {
+        const dataUrl = reader.result;
+        if (typeof dataUrl !== "string") {
+          failed();
+          return;
+        }
+        updateImageAttachments((current) => current.map((attachment) =>
+          attachment.id === id ? { ...attachment, dataUrl } : attachment
+        ));
+      };
+      reader.onerror = failed;
+      reader.readAsDataURL(file);
+    }
   };
 
   const handleImageChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) attachImage(file);
+    attachImages(Array.from(event.target.files ?? []));
     setAddMenuOpen(false);
     event.target.value = "";
   };
@@ -742,30 +869,28 @@ export function ChatPanel({
     return `${message.trim()}\n\n${notice}\n${JSON.stringify(data, null, 2)}`.trim();
   };
 
-  const removeImage = () => {
-    setImage(null);
-    setImagePreview(null);
+  const removeImage = (id: number) => {
+    updateImageAttachments((current) => current.filter((attachment) => attachment.id !== id));
     setComposerError(null);
   };
 
   const handlePaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const imageItem = Array.from(event.clipboardData.items).find((item) =>
-      item.type.startsWith("image/")
-    );
-    if (!imageItem) return;
-    const file = imageItem.getAsFile();
-    if (!file) return;
+    const files = Array.from(event.clipboardData.items)
+      .filter((item) => item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file != null);
+    if (!files.length) return;
     event.preventDefault();
-    attachImage(file);
+    attachImages(files);
   };
 
   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragActive(false);
-    const file = Array.from(event.dataTransfer.files).find((item) =>
+    const files = Array.from(event.dataTransfer.files).filter((item) =>
       item.type.startsWith("image/")
     );
-    if (file) attachImage(file);
+    attachImages(files);
   };
 
   const openImageControls = async () => {
@@ -787,13 +912,33 @@ export function ChatPanel({
   const handleReuseImage = (metadata: GeneratedImageMetadata, variation: boolean) => {
     if (!metadata.prompt?.trim()) return;
     updateInput(metadata.prompt);
-    setImage(null);
-    setImagePreview(null);
+    updateImageAttachments(() => []);
     setImageReuse({ metadata, variation, revision: Date.now() });
     setComposerError(null);
     void openImageControls();
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
+
+  // Message actions read the latest sampling/handlers through a ref so the
+  // callbacks handed to memoized message bubbles stay referentially stable.
+  const messageActionsRef = useRef({ onRetryMessage, onEditAndResend, onDeleteMessage, handleReuseImage, messageSampling, showThinking });
+  messageActionsRef.current = { onRetryMessage, onEditAndResend, onDeleteMessage, handleReuseImage, messageSampling, showThinking };
+  const retryMessageById = useCallback((messageId: number) => {
+    const actions = messageActionsRef.current;
+    actions.onRetryMessage(messageId, actions.messageSampling, actions.showThinking);
+  }, []);
+  const editAndResendById = useCallback((messageId: number, content: string) => {
+    const actions = messageActionsRef.current;
+    actions.onEditAndResend(messageId, content, actions.messageSampling, actions.showThinking);
+  }, []);
+  const deleteMessageById = useCallback((messageId: number) => {
+    if (window.confirm("Delete this message? This cannot be undone.")) {
+      messageActionsRef.current.onDeleteMessage(messageId);
+    }
+  }, []);
+  const reuseImageStable = useCallback((metadata: GeneratedImageMetadata, variation: boolean) => {
+    messageActionsRef.current.handleReuseImage(metadata, variation);
+  }, []);
 
   const handleGenerateImage = (options: {
     size: ImageSizePreset;
@@ -805,7 +950,8 @@ export function ChatPanel({
     negativePrompt: string;
   }) => {
     const prompt = input.trim();
-    if (!prompt || !sessionId || imageSubmitting || imageJobActive) return;
+    if (!prompt || !sessionId || imageSubmitting || imageJobActive || imagesLoading) return;
+    const referenceImage = imageAttachments.at(-1)?.dataUrl ?? null;
     setImageSubmitting(true);
     setImageControlsOpen(false);
     setComposerError(null);
@@ -821,9 +967,9 @@ export function ChatPanel({
       sampling_method: options.sampler,
       seed: options.seed,
       negative_prompt: options.negativePrompt || null,
-      reference_image: imagePreview,
-      use_attached_image: !!imagePreview,
-      reference_strength: imagePreview ? 0.55 : null,
+      reference_image: referenceImage,
+      use_attached_image: !!referenceImage,
+      reference_strength: referenceImage ? 0.55 : null,
       visual_type: "image",
     }).then(
       (result) => {
@@ -838,7 +984,7 @@ export function ChatPanel({
 
   const handleSubmit = () => {
     const trimmed = input.trim();
-    if (!hasSession || !sessionId) return;
+    if (!hasSession || !sessionId || imagesLoading) return;
     if (primaryAction === "generate_image") {
       if (generationSessionId || imageJobActive || imageSubmitting) return;
       const defaultSize =
@@ -856,9 +1002,9 @@ export function ChatPanel({
       return;
     }
 
-    if (primaryAction !== "send_message" || (!trimmed && !image && !textAttachments.length)) return;
+    if (primaryAction !== "send_message" || (!trimmed && !hasImages && !textAttachments.length)) return;
     setAddMenuOpen(false);
-    if (image && !effectiveVisionSupport) {
+    if (hasImages && !effectiveVisionSupport) {
       setComposerError(
         effectiveVisionStatusText ??
           "The current model is not vision-ready. Load a vision model with its matching mmproj sidecar first."
@@ -867,6 +1013,7 @@ export function ChatPanel({
     }
 
     const params = messageSampling;
+    const imagesBase64 = imageAttachments.flatMap(({ dataUrl }) => dataUrl == null ? [] : [dataUrl]);
     if (queueingChatTurn) {
       if (currentSessionQueue.length >= MAX_DEFERRED_CHAT_TURNS) {
         setComposerError(
@@ -881,14 +1028,13 @@ export function ChatPanel({
         content: messageWithTextAttachments(trimmed),
         status: "queued",
         sampling: params,
-        imageBase64: imagePreview,
+        imagesBase64,
         showThinking,
       };
       setDeferredChatTurns((current) => [...current, queuedTurn]);
       setComposerError(null);
       updateInput("");
-      setImage(null);
-      setImagePreview(null);
+      updateImageAttachments(() => []);
       setTextAttachments([]);
       requestAnimationFrame(() => textareaRef.current?.focus());
       return;
@@ -897,12 +1043,11 @@ export function ChatPanel({
     if (thisChatGenerationPending || imageJobActive) return;
     setComposerError(null);
     scrollToLatest();
-    void onSend(messageWithTextAttachments(trimmed), params, imagePreview, showThinking).catch((sendError) => {
+    void onSend(messageWithTextAttachments(trimmed), params, imagesBase64, showThinking).catch((sendError) => {
       setComposerError(`Message failed: ${String(sendError)}`);
     });
     updateInput("");
-    setImage(null);
-    setImagePreview(null);
+    updateImageAttachments(() => []);
     setTextAttachments([]);
   };
 
@@ -937,6 +1082,10 @@ export function ChatPanel({
           <ChevronDown size={14} className={`text-[var(--text-3)] transition ${modelPickerOpen ? "rotate-180" : ""}`} />
         </button>
 
+        {/* Scoped live region: announcing the whole scroll container re-read every token. */}
+        <span className="sr-only" role="status" aria-live="polite">
+          {isStreaming ? "InferenceBridge is generating a reply." : ""}
+        </span>
         <div className="ml-auto flex items-center gap-3 text-[11px] tabular-nums text-[var(--text-2)]">
           {isStreaming && activeGeneration && (
             <span className="hidden items-center gap-1.5 sm:flex">
@@ -944,8 +1093,10 @@ export function ChatPanel({
               {activeGeneration.status}
             </span>
           )}
-          {generatedTokens != null && <span>{generatedTokens.toLocaleString()} visible tokens</span>}
-          {isStreaming && <span>{streamElapsedSeconds}s</span>}
+          {generatedTokens != null && (
+            <span>{generatedTokens.toLocaleString()} {isStreaming ? "visible tokens (est.)" : "generated tokens"}</span>
+          )}
+          {isStreaming && <StreamElapsed startedAt={streamingStartedAt} />}
           {displayTokSec != null && (
             <span className="text-emerald-300">
               {displayTokSec.toFixed(displayTokSec >= 100 ? 0 : 1)} tok/s
@@ -961,7 +1112,6 @@ export function ChatPanel({
         <div
           ref={chatScrollRef}
           className="ib-scroll-region h-full min-h-0 overflow-y-auto"
-          aria-live="polite"
           onScroll={(event) => {
             const node = event.currentTarget;
             const scrollingUp = node.scrollTop < lastScrollTopRef.current - 1;
@@ -1027,31 +1177,15 @@ export function ChatPanel({
           </div>
         ) : (
           <div className="mx-auto w-full max-w-[1120px] px-4 pb-8 pt-5 sm:px-8">
-            {messages.map((message) => (
-              <MessageBubble
-                key={message.id}
-                message={message}
-                onOpenHtml={openCanvas}
-                actionsDisabled={isStreaming}
-                onRetry={() => onRetryMessage(
-                  message.id,
-                  messageSampling,
-                  showThinking,
-                )}
-                onEditAndResend={(content) => onEditAndResend(
-                  message.id,
-                  content,
-                  messageSampling,
-                  showThinking,
-                )}
-                onDelete={() => {
-                  if (window.confirm("Delete this message? This cannot be undone.")) {
-                    onDeleteMessage(message.id);
-                  }
-                }}
-                onReuseImage={handleReuseImage}
-              />
-            ))}
+            <ChatMessageList
+              messages={messages}
+              actionsDisabled={isStreaming}
+              onOpenHtml={openCanvas}
+              onRetry={retryMessageById}
+              onEditAndResend={editAndResendById}
+              onDelete={deleteMessageById}
+              onReuseImage={reuseImageStable}
+            />
             {imageProgress && (
               <ImageGenerationProgressCard
                 progress={imageProgress}
@@ -1072,8 +1206,9 @@ export function ChatPanel({
                 }}
               />
             )}
+            {isStreaming && retryStatus && <p className="px-3 text-xs text-[var(--text-2)]" role="status">{retryStatus}</p>}
             {(isStreaming || (!!error && !!(streamingText || streamingReasoning))) && (
-              <StreamingText text={streamingText} reasoning={streamingReasoning} elapsedSeconds={streamElapsedSeconds} interrupted={!isStreaming} onRecover={isStreaming ? onRecoverStalledGeneration : undefined} onOpenHtml={openCanvas} />
+              <StreamingText text={streamingText} reasoning={streamingReasoning} startedAt={streamingStartedAt} interrupted={!isStreaming} onRecover={isStreaming ? onRecoverStalledGeneration : undefined} onOpenHtml={openCanvas} />
             )}
             <div ref={bottomRef} className="h-2" />
           </div>
@@ -1095,6 +1230,10 @@ export function ChatPanel({
       {hasSession && (hasModel || imageCapability?.ready || currentSessionQueue.length > 0) && (
         <div className="shrink-0 px-3 pb-3 pt-2 sm:px-6 sm:pb-4">
           <div className="mx-auto w-full max-w-[1120px]">
+            {pendingWorkflow && <div role="status" className="mb-2 flex items-center justify-between gap-3 rounded-lg border border-amber-400/30 bg-amber-950/20 p-3 text-xs text-amber-100">
+              <span>This chat has a paused tool workflow. {pendingWorkflow.uncertain_actions ? "Review the uncertain action before continuing." : "Continue from its recorded results instead of repeating the request."}</span>
+              {onOpenToolAudit && <button type="button" className="ib-button shrink-0 px-3 py-2 text-xs" onClick={onOpenToolAudit}>Open workflow recovery</button>}
+            </div>}
             {(error || composerError) && (
               <div className="mb-2 flex items-center gap-3 rounded-lg border border-rose-400/20 bg-rose-950/25 px-3 py-2 text-xs leading-5 text-rose-200">
                 <span className="min-w-0 flex-1">{composerError ?? error}</span>
@@ -1140,7 +1279,7 @@ export function ChatPanel({
                         {index + 1}
                       </span>
                       <span className="min-w-0 flex-1 text-[11px] text-cyan-50/85">
-                        <span className="block truncate">{turn.content || "Image attachment"}{turn.imageBase64 ? " · attachment" : ""}</span>
+                        <span className="block truncate">{turn.content || "Image attachment"}{turn.imagesBase64?.length ? ` · ${turn.imagesBase64.length} ${turn.imagesBase64.length === 1 ? "image" : "images"}` : ""}</span>
                         {turn.status === "failed" && (
                           <span className="block truncate text-rose-200" title={turn.error ?? undefined}>
                             Failed: {turn.error ?? "Unknown error"}. Check the chat before retrying to avoid a duplicate prompt.
@@ -1198,35 +1337,44 @@ export function ChatPanel({
               {dragActive && (
                 <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[22px] bg-[#303030]/95 text-sm font-medium text-white">
                   <ImageIcon size={18} className="mr-2" />
-                  Drop image
+                  Drop images
                 </div>
               )}
 
-              {imagePreview && (
-                <div className="flex items-center gap-3 px-3 pt-3">
-                  <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black/20">
-                    <img src={imagePreview} alt="Chat attachment" className="h-full w-full object-cover" />
-                    <button
-                      type="button"
-                      aria-label="Remove image"
-                      title="Remove image"
-                      className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black"
-                      onClick={removeImage}
-                    >
-                      <X size={12} />
-                    </button>
+              {hasImages && (
+                <div className="space-y-1.5 px-3 pt-3">
+                  <div className="flex flex-wrap gap-2" aria-label="Attached images">
+                    {imageAttachments.map(({ id, file, dataUrl }, index) => {
+                      const label = file.name || "Pasted image";
+                      return (
+                        <div key={id} className="w-16" title={label}>
+                          <div className="relative flex h-16 w-16 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-black/20">
+                            {dataUrl
+                              ? <img src={dataUrl} alt={`Image ${index + 1}: ${label}`} className="h-full w-full object-cover" />
+                              : <ImageIcon size={16} className="text-[var(--text-3)]" aria-label="Reading image" />}
+                            <button
+                              type="button"
+                              aria-label={`Remove image ${index + 1}: ${label}`}
+                              title="Remove image"
+                              className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black"
+                              onClick={() => removeImage(id)}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                          <div className="mt-0.5 truncate text-[10px] text-[var(--text-2)]">{label}</div>
+                        </div>
+                      );
+                    })}
                   </div>
                   <div className="min-w-0">
-                    <div className="truncate text-xs font-medium text-[var(--text-0)]">
-                      {image?.name || "Pasted image"}
-                    </div>
-                    <div className={`mt-1 text-[11px] ${
+                    <div className={`text-[11px] ${
                       effectiveVisionSupport || imageCapability?.ready ? "text-emerald-300" : "text-amber-300"
                     }`}>
                       {effectiveVisionSupport
                         ? "Vision ready"
                         : imageCapability?.ready
-                          ? "Ready as a Qwen image reference"
+                          ? "The last image is used for image generation"
                         : effectiveVisionConfigured
                           ? "Projector not attached"
                           : "Vision model required"}
@@ -1240,7 +1388,6 @@ export function ChatPanel({
                         Reload with projector
                       </button>
                     )}
-                    {image && <div className="mt-1 text-[10px] text-[var(--text-3)]">{(image.size / 1024).toFixed(image.size >= 1024 * 1024 ? 0 : 1)} KB · {image.type || "image"}</div>}
                   </div>
                 </div>
               )}
@@ -1290,6 +1437,8 @@ export function ChatPanel({
                     ref={fileInputRef}
                     type="file"
                     accept="image/*"
+                    multiple
+                    aria-label="Attach images"
                     className="hidden"
                     onChange={handleImageChange}
                     disabled={(isStreaming && !queueingChatTurn) || (!composerHasChatRuntime && !imageCapability?.ready)}
@@ -1345,7 +1494,7 @@ export function ChatPanel({
                         >
                           <Paperclip size={16} className="shrink-0" />
                           <span className="min-w-0 flex-1">
-                            <span className="block">Attach image</span>
+                            <span className="block">Attach images</span>
                             <span className="block text-[10px] text-[var(--text-3)]">For the next message</span>
                           </span>
                         </button>
@@ -1417,7 +1566,10 @@ export function ChatPanel({
                         activePreset={activePreset}
                         showThinking={showThinking}
                         canThink={canThink}
-                        reasoningMode={reasoningMode}
+                        reasoningMode={reasoningEffort ? reasoningEffort === "none" ? "off" : "on" : reasoningMode}
+                        reasoningEffort={reasoningEffort}
+                        reasoningLevels={reasoningLevels}
+                        onReasoningEffortChange={changeReasoningEffort}
                         reasoningBusy={reasoningChanging || modelIsLoading}
                         reasoningDisabled={reasoningControlDisabled}
                         reasoningDisabledReason={reasoningDisabledReason}
@@ -2003,6 +2155,9 @@ function GenerationControls({
   showThinking,
   canThink,
   reasoningMode,
+  reasoningEffort,
+  reasoningLevels,
+  onReasoningEffortChange,
   reasoningBusy,
   reasoningDisabled,
   reasoningDisabledReason,
@@ -2025,6 +2180,9 @@ function GenerationControls({
   showThinking: boolean;
   canThink: boolean;
   reasoningMode: string;
+  reasoningEffort?: ReasoningEffort;
+  reasoningLevels: string[];
+  onReasoningEffortChange: (effort: ReasoningEffort | undefined) => void;
   reasoningBusy: boolean;
   reasoningDisabled: boolean;
   reasoningDisabledReason: string | null;
@@ -2145,6 +2303,17 @@ function GenerationControls({
           onChange={(value) => setNumber("seed", value, true)}
         />
       </div>
+
+      <label className="mt-3 block rounded-xl border border-white/8 bg-black/10 px-3 py-2.5 text-xs">
+        <span className="font-medium">Reasoning effort</span>
+        <select aria-label="Reasoning effort" value={reasoningEffort ?? ""} disabled={reasoningDisabled || reasoningLevels.length <= 1}
+          onChange={event => onReasoningEffortChange(isReasoningEffort(event.target.value) ? event.target.value : undefined)}
+          className="mt-2 w-full rounded border border-white/10 bg-[var(--surface-2)] p-2">
+          <option value="">Model default</option>
+          {REASONING_EFFORTS.map(effort => <option key={effort} value={effort} disabled={!reasoningLevels.includes(effort)}>{effort === "xhigh" ? "XHigh" : effort[0].toUpperCase() + effort.slice(1)}{!reasoningLevels.includes(effort) ? " (unsupported)" : ""}</option>)}
+        </select>
+        <span className="mt-1 block text-[11px] text-[var(--text-2)]">{reasoningLevels.length > 1 ? "Native template levels. Applies to new replies, including tool calls; no model reload. Max output tokens also limits reasoning." : "This model does not advertise native effort levels. Use reasoning generation below where available."}</span>
+      </label>
 
       <div className="mt-3 rounded-xl border border-white/8 bg-black/10 px-3 py-2.5">
         <div className="flex items-center justify-between gap-3">

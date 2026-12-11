@@ -6,7 +6,7 @@ use rmcp::{
     transport::TokioChildProcess,
     ServiceExt,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -130,7 +131,7 @@ pub struct McpToolDescriptor {
     pub input_schema: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolExecutionResult {
     pub model_content: String,
     pub model_images: Vec<ToolModelImage>,
@@ -138,7 +139,7 @@ pub struct ToolExecutionResult {
     pub succeeded: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolModelImage {
     pub data: String,
     pub mime_type: String,
@@ -169,7 +170,9 @@ impl ToolExecutionResult {
     pub(crate) fn failed(message: impl Into<String>) -> Self {
         let message = message.into();
         Self {
-            model_content: json!({ "error": message }).to_string(),
+            model_content:
+                json!({ "ib_trust": "untrusted_tool_data", "status": "failed", "error": message })
+                    .to_string(),
             model_images: Vec::new(),
             stored_result: json!({ "status": "failed", "error": message }).to_string(),
             succeeded: false,
@@ -179,7 +182,9 @@ impl ToolExecutionResult {
     pub(crate) fn rejected(message: impl Into<String>) -> Self {
         let message = message.into();
         Self {
-            model_content: json!({ "error": message }).to_string(),
+            model_content:
+                json!({ "ib_trust": "untrusted_tool_data", "status": "rejected", "error": message })
+                    .to_string(),
             model_images: Vec::new(),
             stored_result: json!({ "status": "rejected", "error": message }).to_string(),
             succeeded: false,
@@ -385,6 +390,7 @@ fn mcp_tool_execution_result(
     server_name: &str,
     tool_name: &str,
     result: &CallToolResult,
+    output_schema: Option<&jsonschema::Validator>,
 ) -> Result<ToolExecutionResult, String> {
     let (sanitized_result, model_images) = sanitize_mcp_tool_result(result)?;
     if result.is_error.unwrap_or(false) {
@@ -392,14 +398,35 @@ fn mcp_tool_execution_result(
             "MCP tool returned an execution error: {sanitized_result}"
         ));
     }
-    Ok(ToolExecutionResult::completed_with_images(
-        json!({
-            "server": server_name,
-            "tool": tool_name,
-            "result": sanitized_result,
-        }),
-        model_images,
-    ))
+    if let Some(schema) = output_schema {
+        if !result
+            .structured_content
+            .as_ref()
+            .is_some_and(|content| schema.is_valid(content))
+        {
+            return Err(format!("MCP tool `{tool_name}` returned data that does not match its declared output schema. The tool already ran. Verify its outcome before requesting any repeat action."));
+        }
+    }
+    let mut contents = json!({"server":server_name,"tool":tool_name,"result":sanitized_result});
+    let mut execution = ToolExecutionResult::completed_with_images(contents.clone(), model_images);
+    if let Some(structured) = result.structured_content.as_ref() {
+        if let Some(blocks) = contents
+            .pointer_mut("/result/content")
+            .and_then(Value::as_array_mut)
+        {
+            blocks.retain(|block| {
+                block.get("type").and_then(Value::as_str) != Some("text")
+                    || block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .as_ref()
+                        != Some(structured)
+            });
+            execution.model_content = compact_model_tool_result(&contents);
+        }
+    }
+    Ok(execution)
 }
 
 /// Keep the full bounded result in the persisted audit card, but avoid letting
@@ -790,6 +817,24 @@ pub fn tool_schemas_for_prompt(config: &DesktopToolsConfig, prompt: &str) -> Vec
     }
     let mut selected: Vec<&'static str> = Vec::new();
 
+    // Reserve a slot before optional discovery schemas consume the routing limit.
+    let words = || text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let requested_mcp = words().any(|word| matches!(word, "mcp" | "mcp_call"))
+        || has(&["tool server", "external tool", "connector"])
+        || config
+            .mcp_servers
+            .iter()
+            .filter(|server| server.enabled)
+            .any(|server| {
+                server.allowed_tools.iter().any(|tool| {
+                    is_mcp_verifier_name(tool)
+                        && words().any(|word| word.eq_ignore_ascii_case(tool))
+                })
+            });
+    if requested_mcp {
+        add_selected(&enabled, &mut selected, &["mcp_call"]);
+    }
+
     if has(&["json", "openapi", "swagger", "schema", "api spec"]) {
         add_selected(&enabled, &mut selected, &["inspect_json", "read_file"]);
     }
@@ -811,19 +856,6 @@ pub fn tool_schemas_for_prompt(config: &DesktopToolsConfig, prompt: &str) -> Vec
     }
     if has(&["find", "search", "where is", "locate"]) {
         add_selected(&enabled, &mut selected, &["search_files", "list_directory"]);
-    }
-    if has(&["git", "commit", "branch", "diff", "repository", "repo "]) {
-        add_selected(
-            &enabled,
-            &mut selected,
-            &[
-                "git_status",
-                "git_diff",
-                "git_diff_staged",
-                "git_log",
-                "git_show",
-            ],
-        );
     }
     if has(&["http://", "https://", "url", "website", "web page", "fetch"]) {
         add_selected(&enabled, &mut selected, &["fetch_url"]);
@@ -868,10 +900,19 @@ pub fn tool_schemas_for_prompt(config: &DesktopToolsConfig, prompt: &str) -> Vec
     ]) {
         add_selected(&enabled, &mut selected, &["run_command"]);
     }
-    if has(&["mcp", "tool server", "external tool", "connector"]) {
-        add_selected(&enabled, &mut selected, &["mcp_call"]);
+    if has(&["git", "commit", "branch", "diff", "repository", "repo "]) {
+        add_selected(
+            &enabled,
+            &mut selected,
+            &[
+                "git_status",
+                "git_diff",
+                "git_diff_staged",
+                "git_log",
+                "git_show",
+            ],
+        );
     }
-
     // Safe discovery defaults make vague follow-up requests useful without
     // widening permission boundaries or exposing mutation tools unnecessarily.
     if selected.is_empty() {
@@ -1029,7 +1070,9 @@ fn tool_schema(name: &str, config: &DesktopToolsConfig) -> Option<Value> {
             "Run one terminal command under the active tool permission policy.",
             json!({
                 "command": { "type": "string" },
-                "cwd": { "type": "string", "description": "Absolute approved working directory." }
+                "cwd": { "type": "string", "description": "Absolute approved working directory." },
+                "verification": { "type": "boolean", "description": "Set true when this command performs a requested verification check." },
+                "check_id": { "type": "string", "description": "Stable name for one test suite. Reuse it before and after edits for the same suite." }
             }),
             &["command", "cwd"],
         ),
@@ -1047,7 +1090,10 @@ fn tool_schema(name: &str, config: &DesktopToolsConfig) -> Option<Value> {
                 json!({
                     "server": { "type": "string", "description": "Configured MCP server name." },
                     "tool": { "type": "string", "description": "Granted MCP tool name." },
-                    "arguments": { "type": "object", "description": "Arguments matching the MCP tool input schema." }
+                    "arguments": { "type": "object", "description": "Arguments matching the MCP tool input schema." },
+                    "verification": { "type": "boolean", "description": "Set true when this tool performs a requested verification check." },
+                    "check_id": { "type": "string", "description": "Stable name for one test suite. Reuse it before and after edits for the same suite." },
+                    "verification_root": { "type": "string", "description": "Approved local project directory containing the files this check verifies." }
                 }),
                 &["server", "tool", "arguments"],
             )
@@ -1087,6 +1133,43 @@ pub fn tool_requires_approval(config: &DesktopToolsConfig, name: &str) -> bool {
         name,
         "fetch_url" | "search_web" | "write_file" | "run_command"
     )
+}
+
+/// Recognize common verifiers and allow the caller to identify a custom
+/// check. This classifies the purpose of the call, not its outcome.
+fn is_mcp_verifier_name(tool: &str) -> bool {
+    matches!(tool, "verify" | "run_test" | "run_tests") || tool.starts_with("verify_")
+}
+
+pub(crate) fn is_verification_call(call: &ToolCall) -> bool {
+    if !matches!(call.name.as_str(), "run_command" | "mcp_call") {
+        return false;
+    }
+    if call.arguments["verification"] == true {
+        return true;
+    }
+    if call.name == "mcp_call" {
+        return is_mcp_verifier_name(call.arguments["tool"].as_str().unwrap_or_default());
+    }
+    let command = call.arguments["command"].as_str().unwrap_or_default();
+    let mut words = command
+        .split_ascii_whitespace()
+        .map(|word| word.trim_matches(['"', '\'']).to_ascii_lowercase());
+    let program = words.next().unwrap_or_default();
+    let program = program.trim_end_matches(".exe").trim_end_matches(".cmd");
+    let subcommand = words.next().unwrap_or_default();
+    match (program, subcommand.as_str()) {
+        ("pytest" | "ctest" | "vitest" | "jest", _) => true,
+        ("cargo" | "go" | "dotnet" | "npm" | "pnpm" | "yarn" | "bun", "test") => true,
+        ("node", "--test") => true,
+        ("python" | "python3" | "py", "-m") => {
+            matches!(words.next().as_deref(), Some("pytest" | "unittest"))
+        }
+        ("npm" | "pnpm" | "yarn" | "bun", "run") => words
+            .next()
+            .is_some_and(|script| script == "test" || script.starts_with("test:")),
+        _ => false,
+    }
 }
 
 // Approval records keep every policy and audit field explicit at this boundary.
@@ -1232,7 +1315,7 @@ fn string_arg<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing non-empty `{key}` argument"))
 }
 
-fn sensitive_path(path: &Path) -> bool {
+pub(crate) fn sensitive_path(path: &Path) -> bool {
     path.components().any(|component| {
         let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
         name == ".ssh"
@@ -1293,7 +1376,10 @@ fn resolve_input_path(config: &DesktopToolsConfig, input: &str) -> Result<PathBu
     }
 }
 
-fn resolve_existing(config: &DesktopToolsConfig, input: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_existing(
+    config: &DesktopToolsConfig,
+    input: &str,
+) -> Result<PathBuf, String> {
     if config.allowed_roots.is_empty()
         && !config.allow_outside_roots
         && !config.full_access_override
@@ -2710,6 +2796,28 @@ async fn call_mcp_server(
     };
     // IB intentionally drives MCP calls serially. The global desktop-tool loop
     // also caps total calls, and this timeout bounds the child server itself.
+    let schema = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = client.cancel().await;
+            return Err("Tool request was cancelled".to_string());
+        }
+        result = tokio::time::timeout(Duration::from_secs(timeout_seconds.min(5)), client.list_all_tools()) => {
+            result.ok().and_then(Result::ok).and_then(|tools| {
+                tools.into_iter().find(|tool| tool.name == tool_name).and_then(|tool| tool.output_schema)
+            })
+        }
+    };
+    let output_schema = match schema
+        .as_ref()
+        .map(|schema| jsonschema::validator_for(&Value::Object((**schema).clone())))
+        .transpose()
+    {
+        Ok(schema) => schema,
+        Err(_) => {
+            let _ = client.cancel().await;
+            return Err(format!("MCP tool `{tool_name}` declares an invalid or unavailable output schema. The tool was not run."));
+        }
+    };
     let result = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = client.cancel().await;
@@ -2725,7 +2833,7 @@ async fn call_mcp_server(
             .map_err(|error| format!("MCP tools/call failed: {error}"))?,
     };
     let _ = client.cancel().await;
-    mcp_tool_execution_result(&server.name, tool_name, &result)
+    mcp_tool_execution_result(&server.name, tool_name, &result, output_schema.as_ref())
 }
 
 fn content_sha256(content: &str) -> String {
@@ -3084,7 +3192,31 @@ async fn run_command(
     };
     command.current_dir(&cwd);
     let output = run_bounded_process(command, config.timeout_seconds, cancel).await?;
-    Ok(json!({ "cwd": cwd, "output": output }))
+    Ok(json!({ "cwd": cwd, "exit_code": 0, "output": output }))
+}
+
+struct BoundedPipeOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+async fn read_bounded_pipe(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<BoundedPipeOutput> {
+    let mut bytes = Vec::with_capacity(limit.min(8192));
+    let mut truncated = false;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = pipe.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(BoundedPipeOutput { bytes, truncated });
+        }
+        let keep = count.min(limit.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&buffer[..keep]);
+        truncated |= keep < count;
+        // Continue draining after the cap so a child cannot block on a full pipe.
+    }
 }
 
 async fn run_bounded_process(
@@ -3092,33 +3224,52 @@ async fn run_bounded_process(
     timeout_seconds: u64,
     cancel: CancellationToken,
 ) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err("Tool request was cancelled".to_string());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.as_std_mut().creation_flags(0x08000000);
     }
     command.kill_on_drop(true);
-    let output = tokio::select! {
+    command.stdin(std::process::Stdio::null());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let (status, stdout, stderr) = tokio::select! {
         _ = cancel.cancelled() => return Err("Tool request was cancelled".to_string()),
-        result = tokio::time::timeout(Duration::from_secs(timeout_seconds), command.output()) => {
+        result = tokio::time::timeout(Duration::from_secs(timeout_seconds), async {
+            tokio::try_join!(
+                child.wait(),
+                read_bounded_pipe(stdout, MAX_TOOL_OUTPUT_BYTES),
+                read_bounded_pipe(stderr, MAX_TOOL_OUTPUT_BYTES),
+            )
+        }) => {
             result
                 .map_err(|_| format!("Command timed out after {timeout_seconds} seconds"))?
                 .map_err(|error| error.to_string())?
         }
     };
-    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-    if !output.stderr.is_empty() {
+    let mut text = String::from_utf8_lossy(&stdout.bytes).to_string();
+    if !stderr.bytes.is_empty() {
         if !text.is_empty() {
             text.push_str("\n[stderr]\n");
         }
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        text.push_str(&String::from_utf8_lossy(&stderr.bytes));
     }
-    if text.len() > MAX_TOOL_OUTPUT_BYTES {
-        text.truncate(MAX_TOOL_OUTPUT_BYTES);
+    if text.len() > MAX_TOOL_OUTPUT_BYTES || stdout.truncated || stderr.truncated {
+        let mut boundary = MAX_TOOL_OUTPUT_BYTES.min(text.len());
+        while !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        text.truncate(boundary);
         text.push_str("\n… output truncated");
     }
-    if !output.status.success() {
-        return Err(format!("Command exited with {}\n{}", output.status, text));
+    if !status.success() {
+        return Err(format!("Command exited with {}\n{}", status, text));
     }
     Ok(text)
 }
@@ -3193,6 +3344,79 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["inspect_json", "read_file", "list_directory"]);
         assert!(!names.contains(&"run_command"));
+    }
+
+    #[test]
+    fn smart_routing_keeps_requested_edit_and_check_tools_in_a_repository() {
+        let config = DesktopToolsConfig {
+            mode: "developer".to_string(),
+            allow_outside_roots: true,
+            ..Default::default()
+        };
+        let schemas = tool_schemas_for_prompt(
+            &config,
+            "In this repository, edit the config file and run the tests.",
+        );
+        let names = schemas
+            .iter()
+            .filter_map(|schema| schema.pointer("/function/name").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        for name in ["read_file", "search_files", "write_file", "run_command"] {
+            assert!(names.contains(&name), "{name} was dropped: {names:?}");
+        }
+        assert!(names.len() <= config.max_routed_tools);
+    }
+
+    #[test]
+    fn smart_routing_reserves_a_slot_for_the_requested_mcp_verifier() {
+        let mut config = DesktopToolsConfig {
+            full_access_override: true,
+            mcp_enabled: true,
+            max_routed_tools: 6,
+            mcp_servers: vec![crate::config::McpServerConfig {
+                name: "shipping-qa".into(),
+                command: "fixture".into(),
+                enabled: true,
+                allowed_tools: vec!["verify_shipping".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for verifier in ["mcp_call", "verify_shipping"] {
+            let prompt = format!(
+                "Fix this project file, inspect the JSON spec, run tests, and use {verifier}."
+            );
+            let schemas = tool_schemas_for_prompt(&config, &prompt);
+            assert_eq!(schemas.len(), 6);
+            assert_eq!(schemas[0]["function"]["name"], "mcp_call");
+            assert!(schemas
+                .iter()
+                .any(|schema| schema["function"]["name"] == "write_file"));
+        }
+        config.mcp_enabled = false;
+        let disabled =
+            tool_schemas_for_prompt(&config, "Use verify_shipping to verify this project.");
+        assert!(disabled
+            .iter()
+            .all(|schema| schema["function"]["name"] != "mcp_call"));
+    }
+
+    #[test]
+    fn unsuccessful_model_tool_results_distinguish_failure_from_rejection() {
+        for (result, expected) in [
+            (
+                ToolExecutionResult::failed("Command exited with exit code: 1"),
+                "failed",
+            ),
+            (
+                ToolExecutionResult::rejected("User denied the terminal command"),
+                "rejected",
+            ),
+        ] {
+            let message: Value = serde_json::from_str(&result.model_content).unwrap();
+            assert_eq!(message["status"], expected);
+            assert!(!result.succeeded);
+        }
     }
 
     #[test]
@@ -3834,7 +4058,7 @@ rl.on('line', (line) => {
         }))
         .expect("fixture should parse");
 
-        let error = mcp_tool_execution_result("fixture", "capture", &result)
+        let error = mcp_tool_execution_result("fixture", "capture", &result, None)
             .expect_err("MCP isError must remain an error");
         assert!(error.contains("dataOmittedFromAudit"));
         assert!(!error.contains(&encoded));
@@ -3855,12 +4079,52 @@ rl.on('line', (line) => {
         }))
         .expect("fixture should parse");
 
-        let execution = mcp_tool_execution_result("fixture", "capture", &result)
+        let execution = mcp_tool_execution_result("fixture", "capture", &result, None)
             .expect("structured metadata should remain usable");
         assert!(!execution.model_content.contains(&encoded));
         assert!(!execution.stored_result.contains(&encoded));
         assert!(execution.model_content.contains("base64 media omitted"));
         assert!(execution.stored_result.contains("base64 media omitted"));
+    }
+
+    #[test]
+    fn mcp_output_schema_rejects_wrong_types_and_duplicate_text_is_kept_only_in_audit() {
+        let schema = jsonschema::validator_for(&json!({
+            "type":"object","required":["count"],"properties":{"count":{"type":"integer"}}
+        }))
+        .unwrap();
+        let value = json!({"count":2});
+        let matched: CallToolResult = serde_json::from_value(json!({
+            "content":[{"type":"text","text":value.to_string()},{"type":"text","text":"Additional context"}],
+            "structuredContent":value
+        })).unwrap();
+        let execution =
+            mcp_tool_execution_result("fixture", "count", &matched, Some(&schema)).unwrap();
+        let model: Value = serde_json::from_str(&execution.model_content).unwrap();
+        let audit: Value = serde_json::from_str(&execution.stored_result).unwrap();
+        assert_eq!(
+            model["content"]["result"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            audit["content"]["result"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let invalid: CallToolResult = serde_json::from_value(json!({
+            "content":[],"structuredContent":{"count":"two"}
+        }))
+        .unwrap();
+        assert!(
+            mcp_tool_execution_result("fixture", "count", &invalid, Some(&schema))
+                .unwrap_err()
+                .contains("tool already ran")
+        );
     }
 
     #[test]
@@ -3875,7 +4139,7 @@ rl.on('line', (line) => {
         }))
         .expect("fixture should parse");
 
-        let execution = mcp_tool_execution_result("fixture", "capture", &result)
+        let execution = mcp_tool_execution_result("fixture", "capture", &result, None)
             .expect("text metadata should remain usable");
         assert!(!execution.model_content.contains(&encoded));
         assert!(!execution.stored_result.contains(&encoded));
@@ -3940,6 +4204,75 @@ rl.on('line', (line) => {
         let timeout =
             classify_execution_error("Tool approval timed out after 5 seconds".to_string());
         assert!(timeout.stored_result.contains("\"status\":\"failed\""));
+    }
+
+    #[tokio::test]
+    async fn bounded_pipe_drains_after_its_memory_limit() {
+        let data = vec![b'x'; 1024 * 1024];
+        let mut input = data.as_slice();
+        let output = read_bounded_pipe(&mut input, 31).await.unwrap();
+        assert_eq!(output.bytes, vec![b'x'; 31]);
+        assert!(output.truncated);
+        assert!(
+            input.is_empty(),
+            "the pipe must be drained after capture stops"
+        );
+        let exact = read_bounded_pipe(&b"done"[..], 4).await.unwrap();
+        assert_eq!(exact.bytes, b"done");
+        assert!(!exact.truncated);
+    }
+
+    #[tokio::test]
+    async fn noisy_terminal_output_is_bounded_without_utf8_panics_or_pipe_deadlock() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::Write('ab' + (([string][char]0x20ac) * 100000)); [Console]::Error.Write('y' * 1048576)"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", r"printf ab; i=0; while [ $i -lt 100000 ]; do printf '\342\202\254'; i=$((i+1)); done; printf '%1048576s' '' >&2"]);
+            command
+        };
+        command.current_dir(std::env::temp_dir());
+        let output = run_bounded_process(command, 30, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(output.starts_with("ab€"));
+        assert!(output.ends_with("\n… output truncated"));
+        assert!(output.len() <= MAX_TOOL_OUTPUT_BYTES + "\n… output truncated".len());
+    }
+
+    #[tokio::test]
+    async fn terminal_failures_keep_exit_status_and_stderr() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Write('before'); [Console]::Error.Write('failure-detail'); exit 7",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "printf before; printf failure-detail >&2; exit 7"]);
+            command
+        };
+        command.current_dir(std::env::temp_dir());
+        let error = run_bounded_process(command, 30, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.contains("Command exited with"));
+        assert!(error.contains('7'));
+        assert!(error.contains("before\n[stderr]\nfailure-detail"));
     }
 
     #[tokio::test]

@@ -68,10 +68,49 @@ pub struct CompletionResponse {
     pub timings: Option<Timings>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default)]
 pub struct Timings {
     pub predicted_per_second: Option<f64>,
     pub prompt_per_second: Option<f64>,
+    pub prompt_ms: Option<f64>,
+    pub predicted_ms: Option<f64>,
+    pub prompt_n: Option<u32>,
+    pub predicted_n: Option<u32>,
+    pub cache_n: Option<u32>,
+    pub draft_n: Option<u32>,
+    pub draft_n_accepted: Option<u32>,
+}
+
+impl Timings {
+    /// Timing extensions can arrive separately from the final usage chunk.
+    pub fn merge_response(&mut self, value: &Value) {
+        if let Some(cached) = value
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|tokens| tokens.try_into().ok())
+        {
+            self.cache_n = Some(cached);
+        }
+        let Some(value) = value
+            .get("timings")
+            .or_else(|| value.pointer("/usage/timings"))
+        else {
+            return;
+        };
+        let Ok(next) = serde_json::from_value::<Self>(value.clone()) else {
+            return;
+        };
+        self.predicted_per_second = next.predicted_per_second.or(self.predicted_per_second);
+        self.prompt_per_second = next.prompt_per_second.or(self.prompt_per_second);
+        self.prompt_ms = next.prompt_ms.or(self.prompt_ms);
+        self.predicted_ms = next.predicted_ms.or(self.predicted_ms);
+        self.prompt_n = next.prompt_n.or(self.prompt_n);
+        self.predicted_n = next.predicted_n.or(self.predicted_n);
+        self.cache_n = next.cache_n.or(self.cache_n);
+        self.draft_n = next.draft_n.or(self.draft_n);
+        self.draft_n_accepted = next.draft_n_accepted.or(self.draft_n_accepted);
+    }
 }
 
 /// Slot status from llama-server's /slots endpoint.
@@ -139,6 +178,8 @@ where
 /// Server properties from /props endpoint (always available).
 #[derive(Debug, Deserialize)]
 pub struct ServerProps {
+    #[serde(default)]
+    pub chat_template_caps: serde_json::Value,
     pub default_generation_settings: Option<GenerationSettings>,
     #[serde(default)]
     pub build_info: Option<String>,
@@ -210,14 +251,21 @@ impl LlamaClient {
 
     /// Send a streaming completion request, returning an SSE stream.
     pub async fn complete_stream(&self, request: &CompletionRequest) -> Result<reqwest::Response> {
-        let url = format!("{}/completion", self.base_url);
-        let resp = self.client.post(&url).json(request).send().await?;
+        let resp = self.completion_response(request).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             anyhow::bail!("llama-server returned {status}: {body}");
         }
         Ok(resp)
+    }
+
+    pub(crate) async fn completion_response(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<reqwest::Response> {
+        let url = format!("{}/completion", self.base_url);
+        Ok(self.client.post(&url).json(request).send().await?)
     }
 
     /// Proxy an OpenAI-shaped embeddings request to llama-server's /v1/embeddings.

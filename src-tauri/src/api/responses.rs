@@ -571,6 +571,10 @@ pub async fn responses(
     }
 
     crate::api::advanced::augment_response_request_with_knowledge(&state, &mut body).await;
+    let background_run_id = headers
+        .get("x-inference-bridge-background-run")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
 
     let original_request_body = body.clone();
     let client_request_id =
@@ -600,7 +604,8 @@ pub async fn responses(
         s.effective_profile_for_model(&model_name)
     };
 
-    let (server_defaults, launch_defaults, llama_port, context_limit, scheduler) = {
+    let permit = crate::api::completions::acquire_api_slot(&state, &model_name).await?;
+    let (server_defaults, launch_defaults, llama_port, context_limit) = {
         let s = state.read().await;
         (
             (
@@ -620,12 +625,9 @@ pub async fn responses(
                         .and_then(|preview| preview.context_size)
                 })
                 .or(requested_context_size),
-            s.request_scheduler.clone(),
         )
     };
     let client = LlamaClient::new(llama_port);
-    let permit = scheduler.acquire().await;
-
     let use_native_chat = uses_native_chat_api(&profile);
     let has_images = api_messages_have_images(&chat_request.messages);
     let mut native_chat_body = use_native_chat.then(|| {
@@ -689,11 +691,12 @@ pub async fn responses(
     .await?;
 
     {
-        let mut s = state.write().await;
-        s.last_prompt = Some(match native_chat_body.as_ref() {
+        // Serialize before taking the global write lock.
+        let last_prompt = match native_chat_body.as_ref() {
             Some(body) => serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string()),
             None => request.prompt.clone(),
-        });
+        };
+        state.write().await.last_prompt = Some(last_prompt);
     }
 
     let generation_started_at = chrono::Utc::now().to_rfc3339();
@@ -719,6 +722,9 @@ pub async fn responses(
 
         let gen = begin_api_generation(&state, model_name.clone()).await;
         let request_id = gen.request_id.clone();
+        if let Some(task_id) = background_run_id.as_deref() {
+            crate::api::advanced::register_background_generation(task_id, &request_id);
+        }
         crate::state::capture_live_stream_request_for_request(
             &state,
             &request_id,
@@ -751,6 +757,7 @@ pub async fn responses(
                 stream_cancel,
             );
             let mut full_text = String::new();
+            let mut first_token_at = None;
             let opening = serde_json::json!({
                 "type": "response.created",
                 "response": {
@@ -767,6 +774,7 @@ pub async fn responses(
             while let Some(event) = rx.recv().await {
                 match event {
                     StreamEvent::RawDelta(raw) => {
+                        if !raw.is_empty() { first_token_at.get_or_insert_with(std::time::Instant::now); }
                         append_live_stream_delta_for_request(&state_for_stream, &request_id, "raw", &raw).await;
                     }
                     StreamEvent::Token(token) => {
@@ -791,6 +799,7 @@ pub async fn responses(
                         yield Ok(Event::default().data(chunk.to_string()));
                     }
                     StreamEvent::ToolCallDelta(tool_call) => {
+                        if !tool_call.is_empty() { first_token_at.get_or_insert_with(std::time::Instant::now); }
                         append_live_stream_delta_for_request(&state_for_stream, &request_id, "tool_call", &tool_call).await;
                     }
                     StreamEvent::Done {
@@ -801,6 +810,7 @@ pub async fn responses(
                         prompt_tokens_per_second,
                         stopped_limit,
                         stop_type,
+                    timings,
                     } => {
                         let (response_output, function_calls, visible, reasoning) =
                             build_response_items(&profile, &text);
@@ -820,20 +830,21 @@ pub async fn responses(
                             &replay_visible,
                             None,
                         ));
-                        s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+                        s.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
                             source: "responses-api".to_string(),
                             model: model_name.clone(),
                             request_id: request_id.clone(),
                             started_at: generation_started_at.clone(),
                             finished_at: chrono::Utc::now().to_rfc3339(),
                             elapsed_ms,
-                            time_to_first_token_ms: None,
+                            time_to_first_token_ms: first_token_at.map(|t| t.duration_since(generation_started).as_millis() as u64),
                             prompt_tokens: Some(tokens_evaluated),
                             completion_tokens: Some(tokens_predicted),
                             total_tokens: Some(tokens_evaluated + tokens_predicted),
                             prompt_tokens_per_second,
                             decode_tokens_per_second: Some(decode_tokens_per_second),
                             end_to_end_tokens_per_second: end_to_end_tps,
+                            timings: timings.clone(),
                         });
                         drop(s);
                         let stream_response = CompletionResponse {
@@ -846,6 +857,7 @@ pub async fn responses(
                             timings: Some(Timings {
                                 predicted_per_second: Some(decode_tokens_per_second),
                                 prompt_per_second: prompt_tokens_per_second,
+                                ..timings.clone().unwrap_or_default()
                             }),
                         };
                         let canonical = crate::replay::build_canonical_response(
@@ -945,6 +957,9 @@ pub async fn responses(
 
     let gen = begin_api_generation(&state, model_name.clone()).await;
     let request_id = gen.request_id.clone();
+    if let Some(task_id) = background_run_id.as_deref() {
+        crate::api::advanced::register_background_generation(task_id, &request_id);
+    }
     crate::state::capture_live_stream_request_for_request(
         &state,
         &request_id,
@@ -1011,7 +1026,7 @@ pub async fn responses(
             &visible_text,
             None,
         ));
-        s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+        s.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
             source: "responses-api".to_string(),
             model: model_name.clone(),
             request_id: request_id.clone(),
@@ -1034,6 +1049,7 @@ pub async fn responses(
                 .as_ref()
                 .and_then(|timings| timings.predicted_per_second),
             end_to_end_tokens_per_second: end_to_end_tps,
+            timings: response.timings.clone(),
         });
     }
 

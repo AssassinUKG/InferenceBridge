@@ -17,15 +17,7 @@ struct SseChunkData {
     #[serde(default)]
     tokens_evaluated: Option<u64>,
     #[serde(default)]
-    timings: Option<SseTimings>,
-}
-
-#[derive(serde::Deserialize)]
-struct SseTimings {
-    #[serde(default)]
-    predicted_per_second: Option<f64>,
-    #[serde(default)]
-    prompt_per_second: Option<f64>,
+    timings: Option<crate::engine::client::Timings>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,8 +34,28 @@ pub enum StreamEvent {
         prompt_tokens_per_second: Option<f64>,
         stopped_limit: Option<bool>,
         stop_type: Option<String>,
+        timings: Option<crate::engine::client::Timings>,
     },
     Error(String),
+}
+
+async fn next_sse_line(
+    buffer: &mut Vec<u8>,
+    tx: &mpsc::Sender<StreamEvent>,
+) -> anyhow::Result<Option<String>> {
+    let Some(end) = buffer.iter().position(|byte| *byte == b'\n') else {
+        return Ok(None);
+    };
+    let line = std::str::from_utf8(&buffer[..end]).map(|line| line.trim().to_owned());
+    buffer.drain(..=end);
+    match line {
+        Ok(line) => Ok(Some(line)),
+        Err(error) => {
+            let message = format!("llama-server sent an invalid UTF-8 stream line: {error}");
+            let _ = tx.send(StreamEvent::Error(message.clone())).await;
+            anyhow::bail!(message);
+        }
+    }
 }
 
 fn longest_partial_suffix(buffer: &str, candidates: &[&str]) -> usize {
@@ -266,7 +278,7 @@ pub async fn consume_sse_stream_with_timeouts(
 ) -> anyhow::Result<String> {
     let mut full_text = String::new();
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let mut parser_buffer = String::new();
     let mut in_think = false;
     let mut hidden_tool_close: Option<&'static str> = None;
@@ -275,6 +287,7 @@ pub async fn consume_sse_stream_with_timeouts(
     let mut tokens_evaluated: u32 = 0;
     let mut decode_tokens_per_second: f64 = 0.0;
     let mut prompt_tokens_per_second: Option<f64> = None;
+    let mut backend_timings = None;
     let mut got_first_token = false;
 
     let first_token_timeout = std::time::Duration::from_secs(first_token_timeout_secs);
@@ -323,34 +336,14 @@ pub async fn consume_sse_stream_with_timeouts(
                     "llama-server took too long to start generating (prompt evaluation timeout)"
                         .to_string()
                 };
-                if full_text.is_empty() {
-                    let _ = tx.send(StreamEvent::Error(message)).await;
-                } else {
-                    let _ = tx
-                        .send(StreamEvent::Done {
-                            full_text: full_text.clone(),
-                            tokens_predicted,
-                            tokens_evaluated,
-                            decode_tokens_per_second,
-                            prompt_tokens_per_second,
-                            stopped_limit: None,
-                            stop_type: None,
-                        })
-                        .await;
-                }
-                return Ok(full_text);
+                cancel.cancel();
+                let _ = tx.send(StreamEvent::Error(message.clone())).await;
+                return Err(anyhow::anyhow!(message));
             }
         };
 
-        match std::str::from_utf8(&chunk) {
-            Ok(s) => buffer.push_str(s),
-            Err(_) => buffer.push_str(&String::from_utf8_lossy(&chunk)),
-        }
-
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer.drain(..line_end + 1);
-
+        buffer.extend_from_slice(&chunk);
+        while let Some(line) = next_sse_line(&mut buffer, &tx).await? {
             if line.is_empty() || line.starts_with(':') {
                 continue;
             }
@@ -379,11 +372,24 @@ pub async fn consume_sse_stream_with_timeouts(
                             prompt_tokens_per_second,
                             stopped_limit: None,
                             stop_type: None,
+                            timings: backend_timings.clone(),
                         })
                         .await;
                     return Ok(full_text);
                 }
 
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                    if value.get("error").is_some() {
+                        let message = value
+                            .pointer("/error/message")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| value["error"].as_str())
+                            .unwrap_or("llama-server reported a stream error")
+                            .to_string();
+                        let _ = tx.send(StreamEvent::Error(message.clone())).await;
+                        return Err(anyhow::anyhow!(message));
+                    }
+                }
                 match serde_json::from_str::<SseChunkData>(data) {
                     Ok(json) => {
                         if let Some(content) = json.content.as_deref() {
@@ -404,6 +410,7 @@ pub async fn consume_sse_stream_with_timeouts(
                         }
 
                         if json.stop {
+                            backend_timings = json.timings.clone();
                             if let Some(value) = json.tokens_predicted {
                                 tokens_predicted = value as u32;
                             }
@@ -441,51 +448,27 @@ pub async fn consume_sse_stream_with_timeouts(
                                     prompt_tokens_per_second,
                                     stopped_limit: json.stopped_limit,
                                     stop_type: json.stop_type.clone(),
+                                    timings: backend_timings.clone(),
                                 })
                                 .await;
                             return Ok(full_text);
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(data, error = %error, "Failed to parse SSE data");
+                        let message =
+                            format!("llama-server sent invalid completion stream data: {error}");
+                        let _ = tx.send(StreamEvent::Error(message.clone())).await;
+                        anyhow::bail!(message);
                     }
                 }
             }
         }
     }
 
-    if !parser_buffer.is_empty() {
-        emit_parsed_content(
-            &tx,
-            &mut parser_buffer,
-            &mut in_think,
-            &mut hidden_tool_close,
-            &mut hit_generation_boundary,
-        )
-        .await;
-    }
-
-    if full_text.is_empty() {
-        let _ = tx
-            .send(StreamEvent::Error(
-                "llama-server returned empty response".to_string(),
-            ))
-            .await;
-    } else {
-        let _ = tx
-            .send(StreamEvent::Done {
-                full_text: full_text.clone(),
-                tokens_predicted,
-                tokens_evaluated,
-                decode_tokens_per_second,
-                prompt_tokens_per_second,
-                stopped_limit: None,
-                stop_type: None,
-            })
-            .await;
-    }
-
-    Ok(full_text)
+    let message =
+        "llama-server stream ended before a completion marker; partial output was not completed";
+    let _ = tx.send(StreamEvent::Error(message.into())).await;
+    Err(anyhow::anyhow!(message))
 }
 
 #[derive(Debug, Default)]
@@ -497,6 +480,7 @@ struct NativeToolCallAccumulator {
 
 #[derive(Debug, Default)]
 struct NativeChatAccumulator {
+    timings: crate::engine::client::Timings,
     content: String,
     reasoning: String,
     tool_calls: std::collections::BTreeMap<usize, NativeToolCallAccumulator>,
@@ -511,6 +495,7 @@ fn merge_native_chat_chunk(
     value: &serde_json::Value,
     accumulator: &mut NativeChatAccumulator,
 ) -> (Option<String>, Option<String>, Option<String>) {
+    accumulator.timings.merge_response(value);
     let timings = value
         .get("timings")
         .or_else(|| value.pointer("/usage/timings"));
@@ -669,7 +654,7 @@ pub async fn consume_chat_sse_stream_with_timeouts(
     inter_token_timeout_secs: u64,
 ) -> anyhow::Result<String> {
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let mut accumulator = NativeChatAccumulator::default();
     let stream_started = std::time::Instant::now();
     let mut first_output_at = None;
@@ -716,12 +701,8 @@ pub async fn consume_chat_sse_stream_with_timeouts(
                 return Err(error.into());
             }
         };
-        let raw = String::from_utf8_lossy(&chunk);
-        buffer.push_str(&raw);
-
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer.drain(..line_end + 1);
+        buffer.extend_from_slice(&chunk);
+        while let Some(line) = next_sse_line(&mut buffer, &tx).await? {
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
@@ -730,7 +711,7 @@ pub async fn consume_chat_sse_stream_with_timeouts(
             }
             if data == "[DONE]" {
                 let full_text = native_chat_full_text(&accumulator);
-                if full_text.is_empty() {
+                if full_text.is_empty() && accumulator.finish_reason.as_deref() != Some("length") {
                     let _ = tx
                         .send(StreamEvent::Error(
                             "llama-server returned empty response".to_string(),
@@ -749,12 +730,23 @@ pub async fn consume_chat_sse_stream_with_timeouts(
                         prompt_tokens_per_second: accumulator.prompt_tokens_per_second,
                         stopped_limit: Some(accumulator.finish_reason.as_deref() == Some("length")),
                         stop_type: accumulator.finish_reason.clone(),
+                        timings: Some(accumulator.timings.clone()),
                     })
                     .await;
                 return Ok(full_text);
             }
             match serde_json::from_str::<serde_json::Value>(data) {
                 Ok(value) => {
+                    if value.get("error").is_some() {
+                        let message = value
+                            .pointer("/error/message")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| value["error"].as_str())
+                            .unwrap_or("llama-server reported a stream error")
+                            .to_string();
+                        let _ = tx.send(StreamEvent::Error(message.clone())).await;
+                        return Err(anyhow::anyhow!(message));
+                    }
                     let (content, reasoning, tool_call_delta) =
                         merge_native_chat_chunk(&value, &mut accumulator);
                     if first_output_at.is_none()
@@ -784,14 +776,21 @@ pub async fn consume_chat_sse_stream_with_timeouts(
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(data, error = %error, "Failed to parse native chat SSE data");
+                    let message = format!("llama-server sent invalid chat stream data: {error}");
+                    let _ = tx.send(StreamEvent::Error(message.clone())).await;
+                    anyhow::bail!(message);
                 }
             }
         }
     }
 
+    if accumulator.finish_reason.is_none() {
+        let message="llama-server chat stream ended before a completion marker; partial output was not completed";
+        let _ = tx.send(StreamEvent::Error(message.into())).await;
+        return Err(anyhow::anyhow!(message));
+    }
     let full_text = native_chat_full_text(&accumulator);
-    if full_text.is_empty() {
+    if full_text.is_empty() && accumulator.finish_reason.as_deref() != Some("length") {
         let _ = tx
             .send(StreamEvent::Error(
                 "llama-server returned empty response".to_string(),
@@ -810,6 +809,7 @@ pub async fn consume_chat_sse_stream_with_timeouts(
             prompt_tokens_per_second: accumulator.prompt_tokens_per_second,
             stopped_limit: Some(accumulator.finish_reason.as_deref() == Some("length")),
             stop_type: accumulator.finish_reason,
+            timings: Some(accumulator.timings),
         })
         .await;
     Ok(full_text)
@@ -822,10 +822,143 @@ mod tests {
         merge_native_chat_chunk, native_chat_full_text, native_decode_rate, NativeChatAccumulator,
         StreamEvent,
     };
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    async fn failure_stream(
+        native: bool,
+        body: &str,
+        stall: bool,
+        cancel_after_token: bool,
+    ) -> (bool, Vec<StreamEvent>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _request_len = socket.read(&mut request).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            if stall {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+        let response = reqwest::Client::new()
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let stream_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            if native {
+                consume_chat_sse_stream_with_timeouts(response, tx, stream_cancel, 1, 1).await
+            } else {
+                super::consume_sse_stream_with_timeouts(response, tx, stream_cancel, 1, 1).await
+            }
+        });
+        let mut events = vec![];
+        while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+        {
+            if cancel_after_token && matches!(&event, StreamEvent::Token(_)) {
+                cancel.cancel();
+            }
+            events.push(event);
+        }
+        let failed = task.await.unwrap().is_err();
+        server.abort();
+        (failed, events)
+    }
+
+    #[tokio::test]
+    async fn partial_eof_and_stalled_streams_are_failures_not_successful_completions() {
+        for native in [true, false] {
+            for stall in [true, false] {
+                let body = if native {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+                } else {
+                    "data: {\"content\":\"partial\",\"stop\":false}\n\n"
+                };
+                let (failed, events) = failure_stream(native, body, stall, false).await;
+                assert!(failed);
+                assert!(events.iter().any(|e| matches!(e, StreamEvent::Error(_))));
+                assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_line_preserves_a_utf8_character_split_between_chunks() {
+        let (tx, _) = mpsc::channel(2);
+        let mut buffer = b"data: reply \xF0\x9F".to_vec();
+        assert_eq!(super::next_sse_line(&mut buffer, &tx).await.unwrap(), None);
+        buffer.extend_from_slice(b"\xA6\x80\r\n");
+        assert_eq!(
+            super::next_sse_line(&mut buffer, &tx)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("data: reply 🦀")
+        );
+    }
+
+    #[tokio::test]
+    async fn length_stop_without_visible_text_can_trigger_recovery() {
+        let (failed, events) = failure_stream(
+            true,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            false,
+            false,
+        )
+        .await;
+        assert!(!failed);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Done {
+                stopped_limit: Some(true),
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_partial_output_never_completes_a_tool_turn() {
+        let (_, events) = failure_stream(
+            true,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            true,
+            true,
+        )
+        .await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e,StreamEvent::Error(message) if message.contains("cancelled"))));
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn cuda_allocation_error_frames_are_reported_and_a_new_request_can_finish() {
+        for native in [true, false] {
+            let (failed, events) = failure_stream(
+                native,
+                "data: {\"error\":{\"message\":\"CUDA out of memory: allocation failed\"}}\n\n",
+                false,
+                false,
+            )
+            .await;
+            assert!(failed);
+            assert!(events.iter().any(|e|matches!(e,StreamEvent::Error(message) if message.contains("CUDA out of memory"))));
+        }
+        let(failed,events)=failure_stream(true,"data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",false,false).await;
+        assert!(!failed);
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+    }
 
     #[tokio::test]
     async fn native_chat_stream_reports_a_stalled_first_token() {

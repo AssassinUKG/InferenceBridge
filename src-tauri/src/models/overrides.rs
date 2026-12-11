@@ -244,11 +244,15 @@ pub fn last_used_launch() -> Option<serde_json::Value> {
 }
 
 pub fn set_last_used_launch(config: serde_json::Value) -> Result<(), String> {
+    restore_last_used_launch(Some(config))
+}
+
+pub fn restore_last_used_launch(config: Option<serde_json::Value>) -> Result<(), String> {
     let _guard = overrides_store_lock()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_overrides_unlocked();
-    store.last_used_launch = Some(config);
+    store.last_used_launch = config;
     save_overrides(&store)
 }
 
@@ -336,6 +340,34 @@ pub fn set_saved_launch_configs(
     } else {
         Some(configs)
     };
+    save_overrides(&store)
+}
+
+pub fn save_named_launch_config(model_name: &str, config: serde_json::Value) -> Result<(), String> {
+    let name = config
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| "A model profile name is required.".to_string())?;
+    let key = normalized_model_key(model_name)?;
+    let _guard = overrides_store_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = load_overrides_unlocked();
+    let configs = store
+        .models
+        .entry(key)
+        .or_default()
+        .saved_launch_configs
+        .get_or_insert_with(Vec::new);
+    if let Some(existing) = configs
+        .iter_mut()
+        .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
+    {
+        *existing = config;
+    } else {
+        configs.push(config);
+    }
     save_overrides(&store)
 }
 

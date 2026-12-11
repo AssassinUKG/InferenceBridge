@@ -1,6 +1,5 @@
 use crate::engine::download;
 use crate::engine::process::{detect_llama_flag_support, LlamaFlagSupport, LlamaProcess};
-use crate::engine::scheduler::RequestScheduler;
 use crate::state::SharedState;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, UdpSocket};
@@ -435,7 +434,7 @@ pub async fn update_settings(
         s.config.process.use_mlock = settings.use_mlock;
         s.config.process.cont_batching = settings.cont_batching;
         s.config.process.parallel_slots = settings.parallel_slots;
-        s.request_scheduler = std::sync::Arc::new(RequestScheduler::new(settings.parallel_slots));
+        s.request_scheduler.set_limit(settings.parallel_slots);
         s.config.process.main_gpu = settings.main_gpu;
         s.config.process.defrag_thold = settings.defrag_thold;
         s.config.process.rope_freq_scale = settings.rope_freq_scale;
@@ -694,7 +693,7 @@ fn managed_backend_family(
 pub async fn get_llama_info(
     state: tauri::State<'_, SharedState>,
 ) -> Result<LlamaServerInfo, String> {
-    let (binary_path, desired_backend) = {
+    let (planner, desired_backend) = {
         let s = state.read().await;
         let desired_backend = match s
             .config
@@ -706,9 +705,17 @@ pub async fn get_llama_info(
             "cpu" | "avx2" => "cpu",
             _ => "cuda",
         };
-        (s.process.find_server_binary(), desired_backend.to_string())
+        (s.process.launch_planner(), desired_backend.to_string())
     };
-    let flag_support = detect_llama_flag_support(binary_path.as_deref());
+    // `where llama-server` and `llama-server --help` are blocking process
+    // spawns; run them off the async runtime and without the state lock.
+    let (binary_path, flag_support) = tokio::task::spawn_blocking(move || {
+        let binary_path = planner.find_server_binary();
+        let flag_support = detect_llama_flag_support(binary_path.as_deref());
+        (binary_path, flag_support)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let managed_dir = LlamaProcess::managed_binary_dir();
     let has_managed = managed_dir.join("llama-server.exe").exists();
     let version = download::current_version();

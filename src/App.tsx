@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Activity, AlertTriangle, Archive, Bell, Brain, CheckCircle2, CircleDot, Columns3, Copy, Download, FileText, GitBranch, ListTree, LoaderCircle, MessageSquare, Network, Play, Search, ShieldCheck, Square, Terminal, Wrench, X } from "lucide-react";
 import { useModel } from "./hooks/useModel";
@@ -7,6 +7,8 @@ import { useChat } from "./hooks/useChat";
 import { useContext } from "./hooks/useContext";
 import { useGpuStats } from "./hooks/useGpuStats";
 import { StatusBar } from "./components/common/StatusBar";
+import { RetainedWorkspace } from "./components/common/RetainedWorkspace";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { AppSidebar, type AppNavId } from "./components/common/AppSidebar";
 import { CommandPalette } from "./components/common/CommandPalette";
 import { AppContextMenu } from "./components/common/AppContextMenu";
@@ -508,6 +510,17 @@ type LogsWorkspaceView = "trace" | "timeline" | "compare" | "terminal";
 const LOGS_ARCHIVE_ENABLED_KEY = "inferencebridge.logs.archive.enabled.v1";
 const LOGS_ARCHIVE_STORAGE_KEY = "inferencebridge.logs.archive.v1";
 
+// Stream snapshots are replaced (never mutated) on update, so a redacted copy
+// can be cached per snapshot object.
+const redactedArchiveCache = new WeakMap<LiveStreamSnapshot, LiveStreamSnapshot>();
+function cachedRedactLiveStreamForArchive(stream: LiveStreamSnapshot): LiveStreamSnapshot {
+  const cached = redactedArchiveCache.get(stream);
+  if (cached) return cached;
+  const redacted = redactLiveStreamForArchive(stream);
+  redactedArchiveCache.set(stream, redacted);
+  return redacted;
+}
+
 function readLogsArchive() {
   try {
     return parseLiveStreamArchive(window.localStorage.getItem(LOGS_ARCHIVE_STORAGE_KEY));
@@ -585,6 +598,16 @@ function LiveStreamFeedV2({
     };
   }, []);
 
+  // Only completed streams are archived, so persist when the set of terminal
+  // streams changes rather than on every `llm-stream-delta`.
+  const archiveSignature = useMemo(() => streams
+    .filter((stream) => !isLiveStreamRunningStatus(stream.status) || isRedactedLiveStreamArchive(stream))
+    .slice(-LIVE_STREAM_ARCHIVE_LIMIT)
+    .map((stream) => `${stream.request_id}:${stream.status}:${stream.raw_output.length}:${stream.events.length}`)
+    .join("|"), [streams]);
+  const streamsRef = useRef(streams);
+  streamsRef.current = streams;
+
   useEffect(() => {
     try {
       window.localStorage.setItem(LOGS_ARCHIVE_ENABLED_KEY, String(archiveEnabled));
@@ -592,10 +615,10 @@ function LiveStreamFeedV2({
         setArchiveError("");
         return;
       }
-      const archived = streams
+      const archived = streamsRef.current
         .filter((stream) => !isLiveStreamRunningStatus(stream.status) || isRedactedLiveStreamArchive(stream))
-        .map(redactLiveStreamForArchive)
-        .slice(-LIVE_STREAM_ARCHIVE_LIMIT);
+        .slice(-LIVE_STREAM_ARCHIVE_LIMIT)
+        .map(cachedRedactLiveStreamForArchive);
       window.localStorage.setItem(LOGS_ARCHIVE_STORAGE_KEY, JSON.stringify({
         version: LIVE_STREAM_ARCHIVE_VERSION,
         streams: archived,
@@ -604,7 +627,7 @@ function LiveStreamFeedV2({
     } catch (error) {
       setArchiveError(error instanceof Error ? error.message : String(error));
     }
-  }, [archiveEnabled, streams]);
+  }, [archiveEnabled, archiveSignature]);
 
   const activeStreams = streams.filter((stream) => isLiveStreamRunningStatus(stream.status));
   const active = activeLiveStream(activeStreams);
@@ -674,7 +697,8 @@ function LiveStreamFeedV2({
       ? active
       : null,
   );
-  const copyOutput = visibleStreams.map((stream) => liveStreamBlock(stream, mode)).join("\n\n");
+  // Built on click only; formatting every visible stream on each delta is wasted work.
+  const copyOutput = () => visibleStreams.map((stream) => liveStreamBlock(stream, mode)).join("\n\n");
   const isExpanded = (stream: LiveStreamSnapshot) =>
     expandOverride[stream.request_id] ??
     (stream.request_id === latestCompletedOrActive?.request_id || isLiveStreamRunningStatus(stream.status));
@@ -813,7 +837,7 @@ function LiveStreamFeedV2({
               ))}
             </div>
           )}
-          <button type="button" className="ib-logs-tool-button" onClick={() => void navigator.clipboard.writeText(copyOutput)} title="Copy the visible log selection">
+          <button type="button" className="ib-logs-tool-button" onClick={() => void navigator.clipboard.writeText(copyOutput())} title="Copy the visible log selection">
             <Copy size={13} /> Copy
           </button>
           <button type="button" className="ib-logs-tool-button" onClick={() => downloadLiveStreamExport(visibleStreams)} disabled={visibleStreams.length === 0} title="Export visible requests as structured JSON">
@@ -1814,7 +1838,7 @@ function App() {
         onSearchSessions={session.searchSessions}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex min-w-0 min-h-0 flex-1 flex-col overflow-hidden">
         <header className="ib-page-header">
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold text-[var(--text-0)]">{TAB_LABELS[activeTab]}</div>
@@ -1983,12 +2007,14 @@ function App() {
         <main className="flex min-h-0 flex-1 overflow-hidden">
         <div className="min-h-0 flex-1 overflow-hidden">
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "chat" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Chat">
             <Suspense fallback={<WorkspaceFallback />}>
               <ChatPanel
               messages={chat.messages}
               isStreaming={chat.isStreaming}
               streamingText={chat.streamingText}
               streamingReasoning={chat.streamingReasoning}
+              retryStatus={chat.retryStatus}
               streamingStartedAt={chat.startedAt}
               generationSessionId={chat.generationSessionId}
               tokensPerSecond={chat.tokensPerSecond}
@@ -2010,7 +2036,7 @@ function App() {
               onSendForSession={chat.sendMessageForSession}
               onStop={chat.stopGeneration}
               onRecoverStalledGeneration={loadedModelEntry ? () => {
-                void chat.stopGeneration().finally(() => {
+                void chat.stopGeneration().catch(() => undefined).finally(() => {
                   setModelLoadRequest({ model: loadedModelEntry, mode: "reload", returnFocus: null, safeMode: true });
                 });
               } : undefined}
@@ -2025,6 +2051,8 @@ function App() {
               onCreateSession={() => { void handleNewSession(); }}
               onOpenModelPicker={openModelPicker}
               onLoadLastUsedModel={() => { void model.loadLastUsedModel(); }}
+              onOpenToolAudit={() => setActiveTab("tools")}
+              isActive={activeTab === "chat"}
               onReasoningModeChange={(enabled) => model.setReasoningMode(enabled ? "on" : "off")}
               onConfigureVision={(trigger) => {
                 if (loadedModelEntry) requestModelLoad(loadedModelEntry, trigger);
@@ -2035,9 +2063,11 @@ function App() {
               }}
               />
             </Suspense>
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "browse" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Model browser">
             {activeTab === "browse" && (
               <Suspense fallback={<WorkspaceFallback />}>
                 <ModelBrowser
@@ -2047,10 +2077,12 @@ function App() {
                 />
               </Suspense>
             )}
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "benchmark" ? "block" : "hidden"}`}>
-            {activeTab === "benchmark" && (
+            <ErrorBoundary label="Benchmarks">
+            <RetainedWorkspace active={activeTab === "benchmark"}>
               <Suspense fallback={<WorkspaceFallback />}>
                 <BenchmarkPanel
                   models={model.models}
@@ -2059,10 +2091,12 @@ function App() {
                   focusRequest={benchmarkFocus.request}
                 />
               </Suspense>
-            )}
+            </RetainedWorkspace>
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "models" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Models">
             <div className="box-border h-full min-h-0">
               {activeTab === "models" && (
                 <Suspense fallback={<WorkspaceFallback />}>
@@ -2084,9 +2118,11 @@ function App() {
                 </Suspense>
               )}
             </div>
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "context" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Context">
             {activeTab === "context" && (
               <Suspense fallback={<WorkspaceFallback />}>
                 <ContextWorkspace
@@ -2102,26 +2138,32 @@ function App() {
                 />
               </Suspense>
             )}
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "logs" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Logs">
             {activeTab === "logs" && (
               <LogsWorkspace
                 snapshot={model.processStatus?.live_stream ?? null}
                 snapshots={model.processStatus?.live_streams ?? []}
               />
             )}
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "tools" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Tools">
             {activeTab === "tools" && (
               <Suspense fallback={<WorkspaceFallback />}>
                 <ToolAuditPanel />
               </Suspense>
             )}
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "images" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Images">
             {activeTab === "images" && (
               <Suspense fallback={<WorkspaceFallback />}>
                 <ImageJobsPanel
@@ -2137,9 +2179,11 @@ function App() {
                 />
               </Suspense>
             )}
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "debug" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Debug">
             {activeTab === "debug" && (
               <Suspense fallback={<WorkspaceFallback />}>
                 <DebugInspector
@@ -2155,9 +2199,11 @@ function App() {
                 />
               </Suspense>
             )}
+            </ErrorBoundary>
           </div>
 
           <div className={`h-full min-h-0 overflow-hidden ${activeTab === "settings" ? "block" : "hidden"}`}>
+            <ErrorBoundary label="Settings">
             {activeTab === "settings" && (
               <Suspense fallback={<WorkspaceFallback />}>
                 <SettingsPanel
@@ -2170,6 +2216,7 @@ function App() {
                 />
               </Suspense>
             )}
+            </ErrorBoundary>
           </div>
         </div>
         </main>

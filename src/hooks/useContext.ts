@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { ContextStatus } from "../lib/types";
 import * as api from "../lib/tauri";
+import { startVisiblePolling } from "../lib/polling";
 
 const EMPTY_STATUS: ContextStatus = {
   total_tokens: 0,
@@ -42,19 +43,20 @@ export function useContext(pollInterval = 5000) {
       }
     };
 
-    poll();
-    const intervalId = setInterval(poll, pollInterval);
+    const stopPolling = startVisiblePolling(poll, pollInterval);
     let unlisten: (() => void) | null = null;
 
     listen("context-pressure", () => {
       void poll();
     }).then((dispose) => {
-      unlisten = dispose;
+      // Dispose immediately if the effect was torn down before listen resolved.
+      if (active) unlisten = dispose;
+      else dispose();
     }).catch(() => undefined);
 
     return () => {
       active = false;
-      clearInterval(intervalId);
+      stopPolling();
       unlisten?.();
     };
   }, [pollInterval]);

@@ -1,0 +1,113 @@
+.ib-records {
+  --record-accent: #6ee7cf;
+  display: grid;
+  gap: 14px;
+  max-width: 1440px;
+  margin: 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.ib-record-picker, .ib-record-metrics, .ib-record-profiles {
+  display: grid;
+  gap: 10px;
+}
+
+.ib-record-picker { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
+.ib-record-metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); }
+.ib-record-profiles { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); margin-top: 12px; }
+
+.ib-record-picker button, .ib-record-section, .ib-record-overview,
+.ib-record-metric, .ib-record-profiles > div, .ib-record-empty {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-1);
+}
+
+.ib-record-picker button {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 13px 14px;
+  text-align: left;
+}
+
+.ib-record-picker button > span:first-child { flex: 1; min-width: 0; }
+.ib-record-picker button strong { display: block; overflow-wrap: anywhere; font-size: 14px; }
+.ib-record-picker button small { display: block; margin-top: 3px; color: var(--text-1); font-size: 11px; }
+.ib-record-picker button[aria-pressed="true"] { border-color: #3b786d; background: #1c2b28; }
+.ib-record-picker button:hover { border-color: var(--record-accent); }
+.ib-record-picker button svg { flex: 0 0 auto; color: var(--text-2); }
+.ib-record-picker button[aria-pressed="true"] svg, .ib-record-picker-score strong { color: var(--record-accent); }
+.ib-record-picker-score { text-align: right; white-space: nowrap; }
+
+.ib-record-overview { padding: 18px; border-color: #34534d; background: linear-gradient(125deg, #1e2c29, var(--surface-1) 72%); }
+.ib-record-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
+.ib-record-heading h3 { font-size: clamp(22px, 2.6vw, 30px); font-weight: 700; line-height: 1.15; overflow-wrap: anywhere; }
+.ib-record-heading p, .ib-record-note, .ib-record-footnote, .ib-record-section p, .ib-record-empty p { color: var(--text-1); font-size: 12px; line-height: 1.5; }
+.ib-record-heading p { margin-top: 6px; }
+.ib-record-note { margin: 12px 0; max-width: 80ch; }
+.ib-record-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.ib-record-tags li, .ib-record-selected-label {
+  border: 1px solid #396158;
+  border-radius: 5px;
+  padding: 3px 7px;
+  background: #20322e;
+  color: var(--record-accent);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.ib-record-metric { padding: 11px 12px; background: #191f1e; }
+.ib-record-metric dt { display: flex; align-items: center; gap: 6px; color: var(--text-1); font-size: 11px; font-weight: 650; }
+.ib-record-metric dt svg { height: 14px; width: 14px; flex: 0 0 auto; color: var(--record-accent); }
+.ib-record-metric dd { margin-top: 5px; font-size: 20px; font-weight: 700; overflow-wrap: anywhere; }
+.ib-record-metric small { display: block; margin-top: 2px; font-size: 11px; font-weight: 400; color: var(--text-1); }
+.ib-record-footnote { margin-top: 10px; }
+
+.ib-record-section, .ib-record-empty { min-width: 0; padding: 14px 16px; }
+.ib-record-section h3, .ib-record-empty h3 { font-size: 15px; font-weight: 650; }
+.ib-record-section p, .ib-record-empty p { margin-top: 3px; }
+.ib-record-profiles > div { background: var(--surface-0); padding: 10px 12px; }
+.ib-record-profiles h4 { font-size: 13px; font-weight: 650; }
+.ib-record-sampler { margin-top: 7px; font-size: 11px; }
+.ib-record-sampler summary, .ib-record-source summary { width: fit-content; cursor: pointer; color: var(--text-1); }
+.ib-record-sampler summary:hover, .ib-record-source summary:hover { color: var(--text-0); }
+.ib-record-sampler dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; margin-top: 8px; }
+.ib-record-sampler dt { color: var(--text-1); }
+.ib-record-sampler dd { font-weight: 650; }
+
+.ib-record-table-wrap { margin-top: 10px; overflow-x: auto; }
+.ib-record-table-wrap table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+.ib-record-table-wrap :is(th, td) { padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.ib-record-table-wrap thead { color: var(--text-1); background: var(--surface-0); font-size: 11px; }
+.ib-record-table-wrap th { font-weight: 650; }
+.ib-record-table-wrap tbody tr:last-child > * { border-bottom: 0; }
+.ib-record-table-wrap tbody tr:hover { background: var(--surface-2); }
+.ib-record-table-wrap .ib-record-chosen { background: #1c2b28; }
+.ib-record-selected-label { display: inline-block; margin-left: 4px; padding: 1px 4px; font-size: 10px; }
+.ib-record-pass { display: inline-flex; align-items: center; gap: 4px; color: var(--record-accent); }
+.ib-record-fail { color: var(--danger); }
+.ib-record-source { padding: 0 4px 4px; font-size: 11px; color: var(--text-1); }
+.ib-record-source ul { margin-top: 7px; overflow-wrap: anywhere; }
+.ib-records :is(button, summary, [tabindex]):focus-visible { outline: 2px solid var(--record-accent); outline-offset: 2px; }
+
+.ib-records .ib-records { margin: 0; max-width: none; }
+.ib-record-select { display: grid; gap: 5px; min-width: 0; max-width: 740px; color: var(--text-1); font-size: 12px; font-weight: 600; }
+.ib-record-select select {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border-mid);
+  border-radius: 6px;
+  color: var(--text-0);
+  background: var(--surface-1);
+}
+.ib-record-select select:focus-visible { outline: 2px solid var(--record-accent); outline-offset: 2px; }
+.ib-record-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 11px; }
+.ib-record-actions button:disabled { opacity: .45; }
+.ib-record-sampling { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 10px; font-size: 12px; }
+.ib-record-sampling dt { color: var(--text-1); }
+.ib-record-sampling dd { font-weight: 650; }
+.ib-record-trial-link { color: #83e2d1; text-align: left; }
+.ib-record-trial-link:hover { text-decoration: underline; }
+.ib-record-trial-evidence { display: grid; gap: 7px; margin-top: 10px; color: var(--text-1); font-size: 12px; }
+.ib-record-trial-evidence pre { max-height: 240px; overflow: auto; padding: 10px; background: var(--surface-0); border-radius: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }

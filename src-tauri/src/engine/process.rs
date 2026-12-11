@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -36,6 +37,7 @@ pub const LLAMA_FLAG_DETECTION_TARGETS: &[&str] = &[
     "--load-mode",
     "--jinja",
     "--reasoning",
+    "--reasoning-effort",
     "--reasoning-preserve",
     "--chat-template",
     "--chat-template-file",
@@ -119,10 +121,56 @@ pub struct LlamaFlagSupport {
     pub supports_mmap_mlock_mode: bool,
     #[serde(default)]
     pub supports_bf16_cache: bool,
+    #[serde(default)]
+    pub supports_fp8_cache: bool,
     pub error: Option<String>,
 }
 
+/// Cache key for flag detection: the binary is re-probed only when its
+/// path, size or modification time changes (e.g. after a runtime update).
+type FlagSupportKey = (PathBuf, Option<std::time::SystemTime>, u64);
+
+static FLAG_SUPPORT_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (FlagSupportKey, LlamaFlagSupport)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn flag_support_key(binary_path: &Path) -> Option<FlagSupportKey> {
+    let metadata = std::fs::metadata(binary_path).ok()?;
+    Some((
+        binary_path.to_path_buf(),
+        metadata.modified().ok(),
+        metadata.len(),
+    ))
+}
+
+/// Detect which llama-server flags the binary supports. Spawning
+/// `llama-server --help` is slow, so successful probes are cached per
+/// (path, mtime, size). Callers on async paths should still invoke this from
+/// a blocking context (`spawn_blocking`) and never while holding app locks.
 pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport {
+    let Some(path) = binary_path else {
+        return detect_llama_flag_support_uncached(None);
+    };
+    let key = flag_support_key(path);
+    if let Some(key) = key.as_ref() {
+        if let Ok(cache) = FLAG_SUPPORT_CACHE.lock() {
+            if let Some((cached_key, support)) = cache.get(path) {
+                if cached_key == key {
+                    return support.clone();
+                }
+            }
+        }
+    }
+    let support = detect_llama_flag_support_uncached(Some(path));
+    if let (Some(key), true) = (key, support.checked) {
+        if let Ok(mut cache) = FLAG_SUPPORT_CACHE.lock() {
+            cache.insert(path.to_path_buf(), (key, support.clone()));
+        }
+    }
+    support
+}
+
+fn detect_llama_flag_support_uncached(binary_path: Option<&Path>) -> LlamaFlagSupport {
     let Some(binary_path) = binary_path else {
         return LlamaFlagSupport {
             checked: false,
@@ -134,6 +182,7 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
                 .collect(),
             supports_mmap_mlock_mode: false,
             supports_bf16_cache: false,
+            supports_fp8_cache: false,
             error: Some("llama-server binary not found".to_string()),
         };
     };
@@ -172,6 +221,7 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
                 missing_critical_flags,
                 supports_mmap_mlock_mode: text.contains("mmap+mlock"),
                 supports_bf16_cache: text.to_ascii_lowercase().contains("bf16"),
+                supports_fp8_cache: text.contains("f8_e4m3"),
                 error: None,
             }
         }
@@ -182,6 +232,7 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
             missing_critical_flags: Vec::new(),
             supports_mmap_mlock_mode: false,
             supports_bf16_cache: false,
+            supports_fp8_cache: false,
             error: Some(format!(
                 "Unable to inspect llama-server flags{}",
                 last_error
@@ -192,8 +243,9 @@ pub fn detect_llama_flag_support(binary_path: Option<&Path>) -> LlamaFlagSupport
     }
 }
 
-pub const ALLOWED_CACHE_TYPES: &[&str] = &["f16", "bf16", "q8_0", "q4_0"];
-pub const ALLOWED_KV_CACHE_PRECISIONS: &[&str] = &["auto", "f16", "bf16", "q8_0", "q4_0", "custom"];
+pub const ALLOWED_CACHE_TYPES: &[&str] = &["f16", "bf16", "f8_e4m3", "q8_0", "q4_0"];
+pub const ALLOWED_KV_CACHE_PRECISIONS: &[&str] =
+    &["auto", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "custom"];
 
 pub fn normalize_kv_cache_precision(value: &str) -> String {
     let normalized = value.trim().to_ascii_lowercase();
@@ -228,7 +280,7 @@ pub fn resolve_kv_cache_types(
                 || !ALLOWED_CACHE_TYPES.contains(&cache_type_v.as_str())
             {
                 anyhow::bail!(
-                    "Custom KV cache precision requires valid K and V values: f16, bf16, q8_0, or q4_0"
+                    "Custom KV cache precision requires valid K and V values: f16, bf16, f8_e4m3, q8_0, or q4_0"
                 );
             }
             Ok((precision, Some(cache_type_k), Some(cache_type_v)))
@@ -826,6 +878,7 @@ mod tests {
             ("auto", None, None),
             ("f16", Some("f16"), Some("f16")),
             ("bf16", Some("bf16"), Some("bf16")),
+            ("f8_e4m3", Some("f8_e4m3"), Some("f8_e4m3")),
             ("q8_0", Some("q8_0"), Some("q8_0")),
             ("q4_0", Some("q4_0"), Some("q4_0")),
         ] {
@@ -850,6 +903,12 @@ mod tests {
         append_resolved_kv_cache_args(&mut args, cache_type_k.as_deref(), cache_type_v.as_deref());
         assert_eq!(precision, "custom");
         assert_eq!(args, ["--cache-type-k", "q8_0", "--cache-type-v", "f16"]);
+        let (precision, cache_type_k, cache_type_v) =
+            resolve_kv_cache_types("custom", " F8_E4M3 ", "f16").unwrap();
+        let mut args = Vec::new();
+        append_resolved_kv_cache_args(&mut args, cache_type_k.as_deref(), cache_type_v.as_deref());
+        assert_eq!(precision, "custom");
+        assert_eq!(args, ["--cache-type-k", "f8_e4m3", "--cache-type-v", "f16"]);
     }
 
     #[test]
@@ -919,6 +978,7 @@ mod tests {
             missing_critical_flags: Vec::new(),
             supports_mmap_mlock_mode: false,
             supports_bf16_cache: false,
+            supports_fp8_cache: false,
             error: None,
         };
         assert_eq!(
@@ -1383,6 +1443,7 @@ mod tests {
                 ctxcp: None,
                 use_jinja: false,
                 reasoning_mode: None,
+                reasoning_effort: None,
                 reasoning_preserve: false,
                 template_mode: "repo".to_string(),
                 template_source: None,
@@ -1470,6 +1531,7 @@ mod tests {
             ctxcp: None,
             use_jinja: false,
             reasoning_mode: None,
+            reasoning_effort: None,
             reasoning_preserve: false,
             template_mode: "repo".to_string(),
             template_source: None,
@@ -1528,6 +1590,33 @@ mod tests {
         bytes.extend_from_slice(&(architecture.len() as u64).to_le_bytes());
         bytes.extend_from_slice(architecture.as_bytes());
         std::fs::write(path, bytes).expect("write architecture test GGUF");
+    }
+
+    #[test]
+    fn saved_effort_defaults_override_off_and_none_returns_to_direct_answers() {
+        let dir = std::env::temp_dir().join(format!("ib-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Qwen3.8-27B.gguf");
+        write_test_gguf_with_arch(&model, "qwen35");
+        let server = dir.join("llama-server.exe");
+        std::fs::write(&server, b"").unwrap();
+        let mut process = LlamaProcess::new();
+        process.set_server_path(server);
+        let mut config = test_launch_config(model);
+        config.reasoning_mode = Some("off".into());
+        config.reasoning_effort = Some("low".into());
+        let preview = process.build_args_preview(&config).unwrap();
+        assert_eq!(preview.reasoning_mode.as_deref(), Some("on"));
+        assert_eq!(preview.reasoning_effort.as_deref(), Some("low"));
+        assert!(preview
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--reasoning-effort", "low"]));
+        config.reasoning_effort = Some("none".into());
+        let preview = process.build_args_preview(&config).unwrap();
+        assert_eq!(preview.reasoning_mode.as_deref(), Some("off"));
+        assert!(!preview.args.iter().any(|arg| arg == "--reasoning-effort"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2119,6 +2208,7 @@ pub struct LaunchConfig {
     pub ctxcp: Option<u32>,
     pub use_jinja: bool,
     pub reasoning_mode: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub reasoning_preserve: bool,
     pub template_mode: String,
     pub template_source: Option<String>,
@@ -2149,6 +2239,7 @@ pub struct LaunchConfig {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LaunchPreview {
+    pub reasoning_effort_levels: Vec<String>,
     pub runtime: String,
     pub server_path: String,
     pub model_path: String,
@@ -2171,6 +2262,7 @@ pub struct LaunchPreview {
     pub use_mlock: bool,
     pub use_jinja: bool,
     pub reasoning_mode: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub reasoning_preserve: bool,
     pub template_mode: String,
     pub template_source: Option<String>,
@@ -2210,6 +2302,26 @@ pub struct SamplingDefaults {
     pub repeat_penalty: Option<f32>,
 }
 
+/// Batching window for `llama-server-log` GUI events.
+const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(200);
+/// Max lines buffered per batch; older lines are dropped from the GUI event
+/// (they remain in tracing and the stderr ring).
+const LOG_BATCH_MAX_LINES: usize = 2_000;
+
+/// A validated launch with its argument preview and (optional) reserved port,
+/// produced off-lock by `LlamaProcess::prepare_launch`.
+pub struct PreparedLaunch {
+    config: LaunchConfig,
+    preview: LaunchPreview,
+    port_reservation: Option<std::net::TcpListener>,
+}
+
+impl PreparedLaunch {
+    pub fn port(&self) -> u16 {
+        self.config.port
+    }
+}
+
 /// Resources extracted from a live LlamaProcess for async shutdown outside the AppState lock.
 /// Produced by `LlamaProcess::begin_shutdown()`; consumed by `PendingShutdown::complete()`.
 pub struct PendingShutdown {
@@ -2234,14 +2346,13 @@ impl PendingShutdown {
         let _ = client.post(&shutdown_url).send().await;
 
         if terminate_child_after_grace(&mut self.child, Duration::from_secs(2)).await {
-            tracing::info!("llama-server exited gracefully");
+            tracing::info!(pid = ?self.pid, "llama-server exited gracefully");
         } else {
-            tracing::warn!("llama-server did not exit gracefully and was force-killed");
+            tracing::warn!(pid = ?self.pid, "llama-server did not exit gracefully and was force-killed");
         }
-
-        if let Some(pid) = self.pid {
-            let _ = LlamaProcess::force_kill_process_tree(pid);
-        }
+        // No PID-based kill after the child has been reaped: the PID may
+        // already belong to an unrelated process. The process tree is killed
+        // inside `terminate_child_after_grace` while the handle is still open.
 
         *self.detected_backend.lock().await = None;
         self.stderr_lines.lock().await.clear();
@@ -2266,6 +2377,13 @@ async fn terminate_child_after_grace(child: &mut Child, grace: Duration) -> bool
     match tokio::time::timeout(grace, child.wait()).await {
         Ok(_) => true,
         Err(_) => {
+            // The child is still running and unreaped, so its PID cannot have
+            // been reused yet: kill its whole tree first, then the child.
+            if let Some(pid) = child.id() {
+                let _ =
+                    tokio::task::spawn_blocking(move || LlamaProcess::force_kill_process_tree(pid))
+                        .await;
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             false
@@ -2343,12 +2461,54 @@ pub struct LlamaProcess {
     stderr_lines: Arc<TokioMutex<VecDeque<String>>>,
     /// Handles for background I/O reader tasks — aborted on shutdown to prevent leaks.
     io_tasks: Vec<JoinHandle<()>>,
+    /// GPU KV allocations reported by the current server, including its draft context.
+    cuda_kv_mib: Arc<AtomicU64>,
     /// App handle for pushing live GUI events (llama-server output + state
     /// changes) so the UI updates in real time instead of polling.
     app_handle: Option<tauri::AppHandle>,
     /// Real load progress (0.0–1.0) parsed from llama-server stderr during the
     /// current launch. Monotonic; reset to `None` on each launch/shutdown.
     load_progress: Arc<TokioMutex<Option<f32>>>,
+    /// Crash watchdog channel; receives `launch_id` when stderr hits EOF.
+    exit_notifier: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    launch_id: u64,
+}
+
+fn cuda_kv_buffer_mib(line: &str) -> Option<u64> {
+    let (device, size) = line.split_once(" KV buffer size =")?;
+    if !device.contains("llama_kv_cache") {
+        return None;
+    }
+    let index = device.split_whitespace().last()?.strip_prefix("CUDA")?;
+    index.parse::<u32>().ok()?;
+    let mut parts = size.split_whitespace();
+    let mib: f64 = parts.next()?.parse().ok()?;
+    (parts.next()? == "MiB" && mib.is_finite() && mib > 0.0).then(|| mib.ceil() as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn only_cuda_kv_buffers_count_toward_context_growth() {
+    assert_eq!(
+        cuda_kv_buffer_mib("llama_kv_cache:        CUDA0 KV buffer size =   552.50 MiB"),
+        Some(553)
+    );
+    assert_eq!(
+        cuda_kv_buffer_mib("llama_kv_cache:        CUDA1 KV buffer size =    34.00 MiB"),
+        Some(34)
+    );
+    assert_eq!(
+        cuda_kv_buffer_mib("llama_kv_cache:          CPU KV buffer size =    34.00 MiB"),
+        None
+    );
+    assert_eq!(
+        cuda_kv_buffer_mib("llama_context:        CUDA0 compute buffer size =    78.00 MiB"),
+        None
+    );
+    assert_eq!(
+        cuda_kv_buffer_mib("llama_kv_cache:        CUDA0 KV buffer size = NaN MiB"),
+        None
+    );
 }
 
 /// Parse a coarse load-progress fraction (0.0–1.0) from a single llama-server
@@ -2539,7 +2699,14 @@ impl LlamaProcess {
             None
         };
 
-        let (reasoning_mode, chat_template_kwargs_json) = normalize_reasoning_configuration(
+        let reasoning_effort = config
+            .reasoning_effort
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        if let Some(effort) = reasoning_effort {
+            crate::engine::reasoning::validate(effort).map_err(anyhow::Error::msg)?;
+        }
+        let (mut reasoning_mode, chat_template_kwargs_json) = normalize_reasoning_configuration(
             config.chat_template_kwargs_json.as_deref(),
             config.reasoning_mode.as_deref(),
             &profile,
@@ -2549,6 +2716,15 @@ impl LlamaProcess {
             &config.cache_type_k,
             &config.cache_type_v,
         )?;
+        if (cache_type_k.as_deref() == Some("f8_e4m3")
+            || cache_type_v.as_deref() == Some("f8_e4m3"))
+            && flag_support.checked
+            && !flag_support.supports_fp8_cache
+        {
+            anyhow::bail!(
+                "The configured llama.cpp runtime does not advertise FP8 (f8_e4m3) KV cache support. Update the runtime or choose another cache precision."
+            );
+        }
         let extra_args = strip_cache_type_args(&config.extra_args);
 
         let mut args = vec![];
@@ -2628,6 +2804,12 @@ impl LlamaProcess {
         }
         if config.use_jinja {
             args.push("--jinja".to_string());
+        }
+        if let Some(effort) = reasoning_effort {
+            reasoning_mode = Some(if effort == "none" { "off" } else { "on" }.into());
+        }
+        if let Some(effort) = reasoning_effort.filter(|effort| *effort != "none") {
+            args.extend(["--reasoning-effort".to_string(), effort.to_string()]);
         }
         if let Some(reasoning_mode) = reasoning_mode.as_ref() {
             args.push("--reasoning".to_string());
@@ -2813,6 +2995,8 @@ impl LlamaProcess {
             use_mlock: config.use_mlock,
             use_jinja: config.use_jinja,
             reasoning_mode,
+            reasoning_effort: config.reasoning_effort.clone(),
+            reasoning_effort_levels: vec![],
             reasoning_preserve: config.reasoning_preserve,
             template_mode: config.template_mode.clone(),
             template_source: config.template_source.clone(),
@@ -2899,6 +3083,8 @@ impl LlamaProcess {
             use_mlock: config.use_mlock,
             use_jinja: false,
             reasoning_mode: config.reasoning_mode.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
+            reasoning_effort_levels: vec![],
             reasoning_preserve: false,
             template_mode: "diffusion-cli".to_string(),
             template_source: Some("llama-diffusion-cli:-cnv".to_string()),
@@ -3145,14 +3331,21 @@ impl LlamaProcess {
             detected_backend: Arc::new(TokioMutex::new(None)),
             stderr_lines: Arc::new(TokioMutex::new(VecDeque::new())),
             io_tasks: Vec::new(),
+            cuda_kv_mib: Arc::new(AtomicU64::new(0)),
             app_handle: None,
             load_progress: Arc::new(TokioMutex::new(None)),
+            exit_notifier: None,
+            launch_id: 0,
         }
     }
 
     /// Returns the GPU backend detected from the server's startup logs.
     pub fn detected_backend(&self) -> Arc<TokioMutex<Option<String>>> {
         self.detected_backend.clone()
+    }
+
+    pub(crate) fn cuda_kv_mib(&self) -> u64 {
+        self.cuda_kv_mib.load(Ordering::Relaxed)
     }
 
     /// Shared handle to the live load-progress fraction parsed from stderr.
@@ -3247,34 +3440,20 @@ impl LlamaProcess {
             .join("bin")
     }
 
-    /// Kill any stale managed llama-server processes before launching a new one.
-    ///
-    /// **Call this BEFORE acquiring the state write lock.**  The underlying Windows
-    /// process query can take 1-3 seconds; running it while holding the write lock
-    /// would block every concurrent reader (including in-flight API requests).
-    #[cfg(windows)]
-    pub fn clear_stale_managed_processes() {
-        match Self::kill_all_managed_processes() {
-            Ok(killed) if killed > 0 => {
-                tracing::warn!(
-                    killed,
-                    "Pre-launch: cleared stale managed llama-server processes"
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "Pre-launch managed process cleanup failed");
-            }
-        }
+    /// Copy of the binary-path configuration only, so launch previews (which
+    /// may spawn `llama-server --help` and `where`) can be built on a blocking
+    /// thread without holding the AppState lock.
+    pub fn launch_planner(&self) -> LlamaProcess {
+        let mut planner = LlamaProcess::new();
+        planner.llama_server_path = self.llama_server_path.clone();
+        planner.llama_diffusion_cli_path = self.llama_diffusion_cli_path.clone();
+        planner
     }
 
-    /// Launch llama-server with the given configuration.
-    ///
-    /// When `config.port` is 0, an ephemeral port is auto-assigned by the OS.
-    /// Stale-process cleanup should be done **before** calling this
-    /// via [`LlamaProcess::clear_stale_managed_processes`] so the write lock is
-    /// not held during a slow system scan.
-    pub async fn launch(&mut self, mut config: LaunchConfig) -> anyhow::Result<()> {
+    /// Blocking preparation for a launch: validates the configuration,
+    /// reserves an ephemeral port when `config.port == 0`, and builds the
+    /// argument preview. Does not touch the running child.
+    pub fn prepare_launch(&self, mut config: LaunchConfig) -> anyhow::Result<PreparedLaunch> {
         Self::validate_launch_config(&config)?;
 
         // Auto-assign a free ephemeral port when port is 0, and keep the
@@ -3298,18 +3477,61 @@ impl LlamaProcess {
                 preview.args.join(" ")
             );
         }
-        let server_path = PathBuf::from(&preview.server_path);
+        Ok(PreparedLaunch {
+            config,
+            preview,
+            port_reservation,
+        })
+    }
 
+    /// Launch llama-server with the given configuration.
+    ///
+    /// When `config.port` is 0, an ephemeral port is auto-assigned by the OS.
+    /// This convenience wrapper prepares, shuts down the old child and spawns
+    /// in one call; latency-sensitive callers holding the global AppState
+    /// lock should instead use `launch_planner` + `prepare_launch` (off-lock),
+    /// `begin_shutdown` + `PendingShutdown::complete` (off-lock), and only take
+    /// the lock for `spawn_prepared`.
+    pub async fn launch(&mut self, config: LaunchConfig) -> anyhow::Result<()> {
+        let prepared = self.prepare_launch(config)?;
         // Shutdown any existing process only after the new launch is known to be valid.
         self.shutdown().await?;
-        // NOTE: stale-process cleanup (kill_all_managed_processes) was moved
-        // to `clear_stale_managed_processes()` and must be called BEFORE the write lock.
+        self.spawn_prepared(prepared).await
+    }
+
+    /// Spawn a prepared launch. The previous child should already have been
+    /// shut down; if one is still present it is detached and stopped in the
+    /// background so this call never blocks on teardown.
+    pub async fn spawn_prepared(&mut self, prepared: PreparedLaunch) -> anyhow::Result<()> {
+        let PreparedLaunch {
+            config,
+            preview,
+            port_reservation,
+        } = prepared;
+        if let Some(pending) = self.begin_shutdown() {
+            tracing::warn!("Replacing a still-running llama-server; stopping it in the background");
+            tokio::spawn(pending.complete());
+        }
+        for handle in self.io_tasks.drain(..) {
+            handle.abort();
+        }
+        let server_path = PathBuf::from(&preview.server_path);
 
         self.current_port = config.port;
         self.set_state(ProcessState::Starting);
 
         let mut cmd = Command::new(&server_path);
         cmd.args(&preview.args);
+        // Q8 context growth (check_q8_context_vram) needs the real CUDA KV
+        // allocations, which some runtimes only log at trace verbosity.
+        // Respect explicit log overrides. The extra post-startup trace lines
+        // are demoted to debug tracing and batched for the GUI below.
+        let verbosity_forced = preview.cache_type_k.as_deref() == Some("q8_0")
+            && preview.cache_type_v.as_deref() == Some("q8_0")
+            && std::env::var_os("LLAMA_ARG_LOG_VERBOSITY").is_none();
+        if verbosity_forced {
+            cmd.env("LLAMA_ARG_LOG_VERBOSITY", "4");
+        }
 
         if let Some(mmproj_path) = &preview.mmproj_path {
             tracing::info!(
@@ -3348,6 +3570,9 @@ impl LlamaProcess {
 
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // Belt and braces with the job object: never leave a child behind if
+        // the handle is dropped without an explicit shutdown.
+        cmd.kill_on_drop(true);
 
         tracing::info!(
             server = %server_path.display(),
@@ -3383,25 +3608,74 @@ impl LlamaProcess {
                 return Err(error.into());
             }
         };
+        // Kill llama-server with the app even if InferenceBridge crashes.
+        super::job_object::assign_child(&child);
         let child_pid = child.id();
+        self.launch_id = self.launch_id.wrapping_add(1);
+        let launch_id = self.launch_id;
 
-        // Abort any leftover I/O tasks from a previous launch
-        for handle in self.io_tasks.drain(..) {
-            handle.abort();
+        // Each child has its own allocation counter, independent of the
+        // stderr ring and any readers that belonged to the previous child.
+        self.cuda_kv_mib = Arc::new(AtomicU64::new(0));
+        // Live log lines are pushed to the GUI in batches (one
+        // `llama-server-log` event per LOG_BATCH_INTERVAL carrying the
+        // newline-joined lines) instead of one IPC event per line.
+        let log_batch = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        if let Some(app_handle) = self.app_handle.clone() {
+            let log_batch = log_batch.clone();
+            let handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(LOG_BATCH_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    let lines = log_batch
+                        .lock()
+                        .map(|mut lines| std::mem::take(&mut *lines))
+                        .unwrap_or_default();
+                    if !lines.is_empty() {
+                        use tauri::Emitter;
+                        let _ = app_handle.emit("llama-server-log", lines.join("\n"));
+                    }
+                }
+            });
+            self.io_tasks.push(handle);
         }
-
-        // Spawn background tasks to stream stdout/stderr to tracing
+        let push_log_line = {
+            let log_batch = log_batch.clone();
+            let enabled = self.app_handle.is_some();
+            move |line: &str| {
+                if !enabled {
+                    return;
+                }
+                if let Ok(mut lines) = log_batch.lock() {
+                    if lines.len() >= LOG_BATCH_MAX_LINES {
+                        lines.remove(0);
+                    }
+                    lines.push(line.to_string());
+                }
+            }
+        };
+        // After startup, lines that only exist because we forced trace
+        // verbosity are logged at debug level so they do not flood the logs.
+        let startup_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Spawn background tasks to stream stdout/stderr to tracing.
         if let Some(stdout) = child.stdout.take() {
-            let app_handle = self.app_handle.clone();
+            let cuda_kv_mib = self.cuda_kv_mib.clone();
+            let push_log_line = push_log_line.clone();
+            let startup_done = startup_done.clone();
             let handle = tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    if let Some(h) = &app_handle {
-                        use tauri::Emitter;
-                        let _ = h.emit("llama-server-log", &line);
+                    if let Some(mib) = cuda_kv_buffer_mib(&line) {
+                        cuda_kv_mib.fetch_add(mib, Ordering::Relaxed);
                     }
-                    tracing::info!(target: "llama_server", "{}", line);
+                    push_log_line(&line);
+                    if verbosity_forced && startup_done.load(Ordering::Relaxed) {
+                        tracing::debug!(target: "llama_server", "{}", line);
+                    } else {
+                        tracing::info!(target: "llama_server", "{}", line);
+                    }
                 }
             });
             self.io_tasks.push(handle);
@@ -3409,8 +3683,10 @@ impl LlamaProcess {
         if let Some(stderr) = child.stderr.take() {
             let backend_handle = self.detected_backend.clone();
             let stderr_buf = self.stderr_lines.clone();
-            let app_handle = self.app_handle.clone();
             let load_progress = self.load_progress.clone();
+            let cuda_kv_mib = self.cuda_kv_mib.clone();
+            let exit_notifier = self.exit_notifier.clone();
+            let startup_done = startup_done.clone();
             // Clear previous stderr
             stderr_buf.lock().await.clear();
             // Fresh load — reset parsed progress to unknown.
@@ -3419,9 +3695,18 @@ impl LlamaProcess {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(mib) = cuda_kv_buffer_mib(&line) {
+                        cuda_kv_mib.fetch_add(mib, Ordering::Relaxed);
+                    }
                     // Detect GPU backend from startup logs
                     // CUDA takes priority — once detected, don't overwrite with Vulkan
                     let lower = line.to_lowercase();
+                    if !startup_done.load(Ordering::Relaxed)
+                        && (lower.contains("server is listening")
+                            || lower.contains("all slots are idle"))
+                    {
+                        startup_done.store(true, Ordering::Relaxed);
+                    }
                     {
                         let mut guard = backend_handle.lock().await;
                         let is_cuda = guard.as_deref() == Some("CUDA");
@@ -3452,14 +3737,21 @@ impl LlamaProcess {
                             *guard = Some(p);
                         }
                     }
-                    // Push the line to the GUI live so the console is 1-1 with
+                    // Push the line to the GUI (batched) so the console tracks
                     // llama-server instead of waiting for the log poll.
-                    if let Some(h) = &app_handle {
-                        use tauri::Emitter;
-                        let _ = h.emit("llama-server-log", &line);
-                    }
+                    push_log_line(&line);
                     // llama-server logs almost everything to stderr
-                    tracing::info!(target: "llama_server", "{}", line);
+                    if verbosity_forced && startup_done.load(Ordering::Relaxed) {
+                        tracing::debug!(target: "llama_server", "{}", line);
+                    } else {
+                        tracing::info!(target: "llama_server", "{}", line);
+                    }
+                }
+                // EOF: the child closed stderr, normally because it exited.
+                // Wake the crash watchdog; deliberate shutdowns abort this
+                // task before it can get here.
+                if let Some(notifier) = exit_notifier {
+                    let _ = notifier.send(launch_id);
                 }
             });
             self.io_tasks.push(handle);
@@ -3477,9 +3769,27 @@ impl LlamaProcess {
         Ok(())
     }
 
+    /// Identifier of the most recent spawn; carried by exit notifications so
+    /// the watchdog ignores stale signals from replaced children.
+    pub fn launch_id(&self) -> u64 {
+        self.launch_id
+    }
+
+    /// Receive a launch id whenever a child's stderr reaches EOF (normally
+    /// because it exited). Set once at startup by the crash watchdog.
+    pub fn set_exit_notifier(&mut self, notifier: tokio::sync::mpsc::UnboundedSender<u64>) {
+        self.exit_notifier = Some(notifier);
+    }
+
     /// Wait for the server to become healthy (responds to /health).
     pub async fn wait_for_healthy(&mut self, timeout: Duration) -> anyhow::Result<()> {
-        let client = reqwest::Client::new();
+        // Per-request timeouts keep a hung /health from overrunning the
+        // overall deadline (callers may hold an async mutex meanwhile).
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
         let url = format!("http://127.0.0.1:{}/health", self.current_port);
         let start = std::time::Instant::now();
 
@@ -3495,9 +3805,18 @@ impl LlamaProcess {
                     timeout
                 ));
             }
-            match client.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
-                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let attempt = tokio::time::timeout(
+                remaining.min(Duration::from_secs(5)),
+                client.get(&url).send(),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
+                _ => {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    tokio::time::sleep(remaining.min(Duration::from_millis(500))).await
+                }
             }
         }
     }
@@ -3580,14 +3899,12 @@ impl LlamaProcess {
             }
 
             // Give graceful shutdown a short head start, then force-kill to keep swaps snappy.
+            // The tree kill happens inside while the child is still unreaped,
+            // never afterwards (PID reuse).
             if terminate_child_after_grace(&mut child, Duration::from_secs(2)).await {
                 tracing::info!("llama-server exited gracefully");
             } else {
                 tracing::warn!("llama-server did not exit gracefully and was force-killed");
-            }
-
-            if let Some(pid) = self.current_pid {
-                let _ = Self::force_kill_process_tree(pid);
             }
 
             let released_port = self.current_port;
@@ -3648,13 +3965,13 @@ impl LlamaProcess {
         }
     }
 
-    /// Crash check with a stderr-flush wait.  Prefer `poll_exited` when inside a lock.
+    /// Crash check that logs the captured stderr tail. Never sleeps, so it is
+    /// safe under the AppState lock; the stderr tail may miss the last few
+    /// lines if the reader has not drained them yet.
     pub async fn check_crashed(&mut self) -> bool {
         if !self.poll_exited() {
             return false;
         }
-        // Give the background stderr-reader task a moment to drain its buffer.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let last_lines = {
             let lines = self.stderr_lines.lock().await;
             lines
@@ -3720,28 +4037,47 @@ impl LlamaProcess {
         Ok(())
     }
 
+    /// Kill llama-server processes left behind by an InferenceBridge process
+    /// that no longer exists.
+    ///
+    /// A process is only killed when all of these hold:
+    /// - its executable is IB's managed `llama-server.exe` or one of
+    ///   `extra_server_paths` (e.g. a configured custom `llama_server_path`);
+    /// - its parent process is gone, or the parent PID now belongs to a process
+    ///   created after the llama-server (PID reuse), i.e. it is orphaned.
+    ///
+    /// Runtimes owned by a live IB instance (another GUI or a headless `serve`)
+    /// still have a live parent and are never touched.
     #[cfg(windows)]
-    pub fn kill_all_managed_processes() -> anyhow::Result<u32> {
+    pub fn kill_orphaned_managed_processes(extra_server_paths: &[PathBuf]) -> anyhow::Result<u32> {
         #[derive(serde::Deserialize)]
         struct CimProcess {
             #[serde(rename = "ProcessId")]
             process_id: Option<u32>,
             #[serde(rename = "ExecutablePath")]
             executable_path: Option<String>,
+            #[serde(rename = "Orphaned")]
+            orphaned: Option<bool>,
         }
 
-        let managed_exe = Self::normalize_windows_path(
+        let mut server_exes = vec![Self::normalize_windows_path(
             &Self::managed_binary_dir()
                 .join("llama-server.exe")
                 .to_string_lossy(),
-        );
+        )];
+        for path in extra_server_paths {
+            let normalized = Self::normalize_windows_path(&path.to_string_lossy());
+            if !normalized.is_empty() && !server_exes.contains(&normalized) {
+                server_exes.push(normalized);
+            }
+        }
+
+        // One CIM snapshot of all processes so the parent lookup and the
+        // creation-time comparison (PID reuse guard) are consistent.
+        const SCRIPT: &str = "$all = Get-CimInstance Win32_Process;             $byId = @{}; foreach ($p in $all) { $byId[[uint32]$p.ProcessId] = $p };             @($all | Where-Object { $_.Name -eq 'llama-server.exe' } | ForEach-Object {                 $parent = $byId[[uint32]$_.ParentProcessId];                 $orphan = ($null -eq $parent) -or ($parent.CreationDate -gt $_.CreationDate);                 [pscustomobject]@{ ProcessId = $_.ProcessId; ExecutablePath = $_.ExecutablePath; Orphaned = $orphan }             }) | ConvertTo-Json -Compress";
 
         let output = system_command("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name = 'llama-server.exe'\" | Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress",
-            ])
+            .args(["-NoProfile", "-Command", SCRIPT])
             .output()?;
 
         if !output.status.success() {
@@ -3769,19 +4105,22 @@ impl LlamaProcess {
             let Some(pid) = row.process_id else {
                 continue;
             };
+            if row.orphaned != Some(true) {
+                continue;
+            }
             let executable_path =
                 Self::normalize_windows_path(row.executable_path.as_deref().unwrap_or_default());
-
-            if executable_path.is_empty() {
+            if executable_path.is_empty() || !server_exes.contains(&executable_path) {
                 continue;
             }
 
-            if executable_path == managed_exe {
-                match Self::force_kill_process_tree(pid) {
-                    Ok(_) => killed += 1,
-                    Err(error) => {
-                        tracing::warn!(pid, error = %error, "Failed to kill managed llama-server process");
-                    }
+            match Self::force_kill_process_tree(pid) {
+                Ok(_) => {
+                    tracing::warn!(pid, exe = %executable_path, "Killed orphaned llama-server process");
+                    killed += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(pid, error = %error, "Failed to kill orphaned llama-server process");
                 }
             }
         }
@@ -3790,7 +4129,7 @@ impl LlamaProcess {
     }
 
     #[cfg(not(windows))]
-    pub fn kill_all_managed_processes() -> anyhow::Result<u32> {
+    pub fn kill_orphaned_managed_processes(_extra_server_paths: &[PathBuf]) -> anyhow::Result<u32> {
         Ok(0)
     }
 }

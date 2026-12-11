@@ -11,8 +11,11 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "node --test tests/chatNames.test.mjs tests/chatPresentation.test.mjs tests/chatQueue.test.mjs tests/conversationUi.test.mjs tests/desktopToolPolicy.test.mjs tests/generatedImagePresentation.test.mjs tests/modelHubLayout.test.mjs tests/liveStreams.test.mjs tests/modelLoadProfiles.test.mjs tests/kvCache.test.mjs tests/benchmarkData.test.mjs tests/benchmarkMatrix.test.mjs tests/benchmarkLayout.test.mjs tests/scrollLayout.test.mjs tests/markdownSecurity.test.mjs tests/downloads.test.mjs && node tests/inferencebridge.test.cjs",
-    "test:api": "node tests/inferencebridge.test.cjs"
+    "test": "node --test tests/chatNames.test.mjs tests/chatPresentation.test.mjs tests/chatQueue.test.mjs tests/conversationUi.test.mjs tests/desktopToolPolicy.test.mjs tests/generatedImagePresentation.test.mjs tests/modelHubLayout.test.mjs tests/liveStreams.test.mjs tests/modelLoadProfiles.test.mjs tests/kvCache.test.mjs tests/benchmarkData.test.mjs tests/benchmarkMatrix.test.mjs tests/benchmarkRun.test.mjs tests/benchmarkTuning.test.mjs tests/tokenMetrics.test.mjs tests/reasoning.test.mjs tests/benchmarkLayout.test.mjs tests/scrollLayout.test.mjs tests/markdownSecurity.test.mjs tests/downloads.test.mjs tests/uiResponsiveness.test.mjs && node tests/inferencebridge.test.cjs",
+    "test:api": "node tests/inferencebridge.test.cjs",
+    "test:tuning": "node --test tests/benchmarkMatrix.test.mjs tests/benchmarkRun.test.mjs tests/benchmarkTuning.test.mjs tests/tokenMetrics.test.mjs tests/reasoning.test.mjs",
+    "test:context-layout": "node --test tests/contextScroll.browser.test.mjs",
+    "test:browser": "node --test tests/contextScroll.browser.test.mjs tests/workspaceLifecycle.browser.test.mjs tests/benchmarkResume.browser.test.mjs tests/workflowRecovery.browser.test.mjs tests/workflowSafety.browser.test.mjs"
   },
   "devDependencies": {
     "@tauri-apps/api": "2.12.3",

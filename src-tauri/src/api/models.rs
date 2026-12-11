@@ -148,6 +148,8 @@ pub struct LoadModelRequest {
     pub use_jinja: Option<bool>,
     #[serde(default, alias = "reasoning", alias = "reasoning_mode")]
     pub reasoning_mode: Option<String>,
+    #[serde(default, alias = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
     #[serde(default, alias = "reasoningPreserve", alias = "reasoning_preserve")]
     pub reasoning_preserve: Option<bool>,
     #[serde(default, alias = "templateMode", alias = "template_mode")]
@@ -297,6 +299,7 @@ pub async fn load_model(
             ctxcp: req.ctxcp,
             use_jinja: req.use_jinja,
             reasoning_mode: req.reasoning_mode.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
             reasoning_preserve: req.reasoning_preserve,
             template_mode: req.template_mode.clone(),
             template_name: req.template_name.clone(),

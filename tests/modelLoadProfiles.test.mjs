@@ -46,6 +46,14 @@ test("3090 unrestricted profile is offered only for the validated RVN Q4 file", 
   assert.equal(isRvnQwen38UnrestrictedQ4({ filename: "RVN-Q4_K_M-multilingual-mtp.gguf", hf_repo: "another/repo" }), false);
 });
 
+test("RVN uses its measured MTP x3 default while other conversions retain x2", () => {
+  const rvn = { filename: "RVN-Q4_K_M-multilingual-mtp.gguf", hf_repo: null };
+  assert.equal(defaultMtpSettings(true, rvn).specDraftNMax, 3);
+  assert.equal(defaultMtpSettings(false, rvn).specDraftNMax, 0);
+  assert.equal(defaultMtpSettings(true, { ...rvn, filename: "RVN-Q5_K_M-multilingual-mtp.gguf" }).specDraftNMax, 2);
+  assert.equal(defaultMtpSettings(true, { ...rvn, filename: "Qwen3.8-27B-UD-Q4_K_M.gguf" }).specDraftNMax, 2);
+});
+
 test("Tess and qwen35 metadata activate the mode-aware profile", () => {
   assert.equal(isTessQwenModel(tess({ gguf_architecture: null })), true);
   assert.equal(isTessQwenModel(tess({ filename: "renamed.gguf" })), true);

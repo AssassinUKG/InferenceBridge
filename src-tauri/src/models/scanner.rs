@@ -205,6 +205,19 @@ fn infer_hf_metadata_from_model_path(path: &Path) -> Option<HfModelMetadata> {
 /// Filters out multimodal projection files, tokenizers, etc.
 fn is_auxiliary_file(filename: &str) -> bool {
     let lower = filename.to_lowercase();
+    // llama.cpp opens the first shard and resolves its siblings from the same directory.
+    let split_indices = lower
+        .strip_suffix(".gguf")
+        .and_then(|stem| stem.rsplit_once("-of-"))
+        .and_then(|(name, total)| name.rsplit_once('-').map(|(_, index)| (index, total)));
+    if split_indices.is_some_and(|(index, total)| {
+        index != "00001"
+            && [index, total]
+                .iter()
+                .all(|part| part.len() == 5 && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }) {
+        return true;
+    }
     // Multimodal projection files (vision adapters)
     if lower.starts_with("mmproj")
         || lower.contains("-mmproj")
@@ -374,6 +387,13 @@ mod tests {
         assert!(is_auxiliary_file(
             "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved.mmproj-f16.gguf"
         ));
+    }
+
+    #[test]
+    fn only_first_split_gguf_shard_is_a_model_choice() {
+        assert!(!is_auxiliary_file("Qwen4-35B-00001-of-00002.gguf"));
+        assert!(is_auxiliary_file("Qwen4-35B-00002-of-00002.gguf"));
+        assert!(!is_auxiliary_file("Sample-2-of-3.gguf"));
     }
 
     #[test]

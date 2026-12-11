@@ -419,14 +419,8 @@ async fn run_anthropic_chat(
         s.effective_profile_for_model(&model_name)
     };
 
-    let (
-        server_defaults,
-        launch_defaults,
-        scheduler,
-        llama_port,
-        context_limit,
-        tool_argument_repair_enabled,
-    ) = {
+    let permit = crate::api::completions::acquire_api_slot(&state, &model_name).await?;
+    let (server_defaults, launch_defaults, llama_port, context_limit, tool_argument_repair_enabled) = {
         let s = state.read().await;
         (
             (
@@ -436,7 +430,6 @@ async fn run_anthropic_chat(
                 s.config.server.default_max_tokens,
             ),
             s.active_sampling_defaults(),
-            s.request_scheduler.clone(),
             s.process.port(),
             s.model_stats
                 .as_ref()
@@ -451,8 +444,6 @@ async fn run_anthropic_chat(
         )
     };
     let client = LlamaClient::new(llama_port);
-    let permit = scheduler.acquire().await;
-
     let use_native_chat = uses_native_chat_api(&profile);
     let has_images = api_messages_have_images(&req.messages);
     let mut native_chat_body = use_native_chat.then(|| {
@@ -514,11 +505,12 @@ async fn run_anthropic_chat(
     )
     .await?;
     {
-        let mut s = state.write().await;
-        s.last_prompt = Some(match native_chat_body.as_ref() {
+        // Serialize before taking the global write lock.
+        let last_prompt = match native_chat_body.as_ref() {
             Some(body) => serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string()),
             None => request.prompt.clone(),
-        });
+        };
+        state.write().await.last_prompt = Some(last_prompt);
     }
 
     let generation_started_at = chrono::Utc::now().to_rfc3339();
@@ -608,7 +600,7 @@ async fn run_anthropic_chat(
     let elapsed_ms = generation_started.elapsed().as_millis() as u64;
     {
         let mut s = state.write().await;
-        s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+        s.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
             source: "api".to_string(),
             model: model_name.clone(),
             request_id: request_id.clone(),
@@ -634,6 +626,7 @@ async fn run_anthropic_chat(
                 response.tokens_predicted,
                 elapsed_ms,
             ),
+            timings: response.timings.clone(),
         });
     }
     finish_api_generation_for_request(&state, &request_id, "completed").await;
@@ -903,6 +896,7 @@ async fn stream_anthropic_message(
                     prompt_tokens_per_second,
                     stopped_limit,
                     stop_type,
+                    timings,
                 } => {
                     let response = CompletionResponse {
                         content: full_text.clone(),
@@ -914,6 +908,7 @@ async fn stream_anthropic_message(
                         timings: Some(Timings {
                             predicted_per_second: Some(decode_tokens_per_second),
                             prompt_per_second: prompt_tokens_per_second,
+                            ..timings.clone().unwrap_or_default()
                         }),
                     };
                     let anthropic = anthropic_response_from_completion(
@@ -928,7 +923,7 @@ async fn stream_anthropic_message(
                     let elapsed_ms = generation_started.elapsed().as_millis() as u64;
                     {
                         let mut s = state_for_stream.write().await;
-                        s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+                        s.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
                             source: "api".to_string(),
                             model: model_name.clone(),
                             request_id: request_id.clone(),
@@ -945,6 +940,7 @@ async fn stream_anthropic_message(
                                 Some(tokens_predicted),
                                 elapsed_ms,
                             ),
+                            timings: timings.clone(),
                         });
                     }
 

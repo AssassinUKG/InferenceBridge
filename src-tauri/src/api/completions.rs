@@ -28,6 +28,7 @@ use crate::state::{
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CompactionInfo {
     removed_messages: usize,
+    archived_tool_observations: usize,
     remaining_messages: usize,
     context_limit: u32,
     budget: u32,
@@ -41,10 +42,18 @@ impl CompactionInfo {
 
     fn summary_header(&self) -> HeaderValue {
         HeaderValue::from_str(&format!(
-            "removed_messages={}, remaining_messages={}, context_limit={}, budget={}",
-            self.removed_messages, self.remaining_messages, self.context_limit, self.budget
+            "removed_messages={}, remaining_messages={}, context_limit={}, budget={}, archived_tool_observations={}",
+            self.removed_messages, self.remaining_messages, self.context_limit, self.budget,
+            self.archived_tool_observations
         ))
         .unwrap_or_else(|_| HeaderValue::from_static("compacted"))
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "Prompt compaction shortened {} read-only tool results and omitted {} older messages. Full chat history remains available.",
+            self.archived_tool_observations, self.removed_messages
+        )
     }
 }
 
@@ -203,10 +212,16 @@ impl ChatCompletionRequest {
     }
 
     fn requested_thinking_disabled(&self) -> bool {
-        ["enable_thinking", "enableThinking", "thinking"]
-            .iter()
-            .filter_map(|key| self.extra.get(*key))
-            .any(|value| matches!(value, serde_json::Value::Bool(false)))
+        self.extra
+            .get("chat_template_kwargs")
+            .or_else(|| self.extra.get("chatTemplateKwargs"))
+            .and_then(|kwargs| kwargs.get("enable_thinking"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+            || ["enable_thinking", "enableThinking", "thinking"]
+                .iter()
+                .filter_map(|key| self.extra.get(*key))
+                .any(|value| matches!(value, serde_json::Value::Bool(false)))
             || self
                 .reasoning
                 .as_ref()
@@ -681,19 +696,13 @@ pub struct ResponseMessage {
 }
 
 fn finish_reason_from_completion(response: &CompletionResponse, has_tool_calls: bool) -> String {
-    if has_tool_calls {
-        return "tool_calls".to_string();
-    }
-
-    let stopped_by_limit = response.stopped_limit.unwrap_or(false)
-        || response
-            .stop_type
-            .as_deref()
-            .map(|value| value.to_ascii_lowercase().contains("limit"))
-            .unwrap_or(false);
-
-    if stopped_by_limit {
+    if crate::engine::chat_recovery::stopped_at_output_limit(
+        response.stopped_limit,
+        response.stop_type.as_deref(),
+    ) {
         "length".to_string()
+    } else if has_tool_calls {
+        "tool_calls".to_string()
     } else {
         "stop".to_string()
     }
@@ -952,9 +961,51 @@ fn context_size_for_reload(
         .or(loaded_context_size)
 }
 
+/// Acquire an inference slot for an API request (bounded by the configured
+/// queue depth and wait timeout), then confirm the runtime the request was
+/// resolved against is still the loaded, running model. A swap that happened
+/// while the request waited fails the request cleanly instead of running it
+/// on a different model.
+pub(crate) async fn acquire_api_slot(
+    state: &SharedState,
+    model_name: &str,
+) -> Result<RequestPermit, ApiErrorResponse> {
+    let (scheduler, max_queued, timeout) = {
+        let s = state.read().await;
+        (
+            s.request_scheduler.clone(),
+            s.config.server.max_queued_requests as usize,
+            (s.config.server.queue_wait_timeout_secs > 0)
+                .then(|| std::time::Duration::from_secs(s.config.server.queue_wait_timeout_secs)),
+        )
+    };
+    let permit = scheduler
+        .acquire_bounded(max_queued, timeout)
+        .await
+        .map_err(|error| match error {
+            crate::engine::scheduler::SchedulerAdmissionError::QueueFull { .. } => {
+                ApiErrorResponse::too_many_requests(error.to_string())
+            }
+            crate::engine::scheduler::SchedulerAdmissionError::WaitTimeout { .. } => {
+                ApiErrorResponse::service_unavailable(error.to_string())
+            }
+        })?;
+    let s = state.read().await;
+    let still_loaded = s.loaded_model.as_deref() == Some(model_name)
+        && matches!(s.process.state(), ProcessState::Running);
+    if !still_loaded {
+        return Err(ApiErrorResponse::service_unavailable(format!(
+            "The managed model changed while this request was waiting for a slot (expected '{model_name}', now {:?}). Retry the request.",
+            s.loaded_model
+        )));
+    }
+    drop(s);
+    Ok(permit)
+}
+
 // Metric publication mirrors the independent runtime counters supplied by llama.cpp.
 #[allow(clippy::too_many_arguments)]
-async fn publish_live_generation_metrics(
+pub(crate) async fn publish_live_generation_metrics(
     state: &SharedState,
     source: &str,
     model: &str,
@@ -965,15 +1016,10 @@ async fn publish_live_generation_metrics(
     completion_tokens: u32,
 ) {
     let elapsed_ms = generation_started.elapsed().as_millis() as u64;
-    let mut s = state.write().await;
-    if let Some(active) = s
-        .active_generation
-        .as_mut()
-        .filter(|active| active.id == request_id)
-    {
-        active.status = format!("streaming {} token(s)", completion_tokens);
-    }
-    s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+    // Live token-rate updates stay in memory and are coalesced with the live
+    // stream flush instead of taking the global write lock per token. Only
+    // final metrics are durable.
+    let metrics = crate::state::RuntimePerformanceMetrics {
         source: source.to_string(),
         model: model.to_string(),
         request_id: request_id.to_string(),
@@ -986,12 +1032,24 @@ async fn publish_live_generation_metrics(
         completion_tokens: Some(completion_tokens),
         total_tokens: Some(completion_tokens),
         prompt_tokens_per_second: None,
-        decode_tokens_per_second: end_to_end_tokens_per_second(Some(completion_tokens), elapsed_ms),
+        decode_tokens_per_second: first_token_at.and_then(|first| {
+            end_to_end_tokens_per_second(
+                Some(completion_tokens.saturating_sub(1)),
+                first.elapsed().as_millis() as u64,
+            )
+        }),
         end_to_end_tokens_per_second: end_to_end_tokens_per_second(
             Some(completion_tokens),
             elapsed_ms,
         ),
-    });
+        timings: None,
+    };
+    crate::state::queue_live_generation_metrics(
+        state,
+        request_id,
+        format!("streaming {} token(s)", completion_tokens),
+        metrics,
+    );
 }
 
 /// Run a caller-facing non-streaming completion over llama-server's streaming
@@ -1075,7 +1133,10 @@ pub(crate) async fn complete_with_live_capture(
                 prompt_tokens_per_second,
                 stopped_limit,
                 stop_type,
+                timings,
             } => {
+                // Deliver coalesced live output before handing back the result.
+                crate::state::flush_live_stream(state, request_id).await;
                 guard.mark_completed();
                 return Ok(CompletionResponse {
                     content: full_text,
@@ -1087,6 +1148,7 @@ pub(crate) async fn complete_with_live_capture(
                     timings: Some(Timings {
                         predicted_per_second: Some(decode_tokens_per_second),
                         prompt_per_second: prompt_tokens_per_second,
+                        ..timings.clone().unwrap_or_default()
                     }),
                 });
             }
@@ -1191,7 +1253,10 @@ pub(crate) async fn complete_native_chat_with_live_capture(
                 prompt_tokens_per_second,
                 stopped_limit,
                 stop_type,
+                timings,
             } => {
+                // Deliver coalesced live output before handing back the result.
+                crate::state::flush_live_stream(state, request_id).await;
                 guard.mark_completed();
                 return Ok(CompletionResponse {
                     content: full_text,
@@ -1203,6 +1268,7 @@ pub(crate) async fn complete_native_chat_with_live_capture(
                     timings: Some(Timings {
                         predicted_per_second: Some(decode_tokens_per_second),
                         prompt_per_second: prompt_tokens_per_second,
+                        ..timings.clone().unwrap_or_default()
                     }),
                 });
             }
@@ -1400,7 +1466,7 @@ pub(crate) async fn resolve_loaded_model(
                 "The request needs a managed model load or switch to '{target_model}', but Automatic model changes is off. Use POST /v1/models/load for an explicit change."
             )));
         }
-        if needs_swap && s.active_generation.is_some() {
+        if needs_swap && s.inference_in_flight() {
             return Err(ApiErrorResponse::service_unavailable(
                 "Another generation is active. Model switching is deferred until active work finishes.",
             ));
@@ -1780,7 +1846,7 @@ fn coerce_tool_arg_value(value: &mut serde_json::Value, schema: &serde_json::Val
     }
 }
 
-fn coerce_tool_arguments_for_schema(
+pub(crate) fn coerce_tool_arguments_for_schema(
     tool_name: &str,
     arguments: &serde_json::Value,
     tools: Option<&Vec<serde_json::Value>>,
@@ -2377,6 +2443,17 @@ pub(crate) fn build_native_chat_body(
     {
         body.insert("chat_template_kwargs".to_string(), kwargs);
     }
+    if let Some(effort) = effective_reasoning_effort {
+        let kwargs = body
+            .entry("chat_template_kwargs".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(kwargs) = kwargs.as_object_mut() {
+            kwargs.insert(
+                "enable_thinking".into(),
+                serde_json::json!(effort != "none"),
+            );
+        }
+    }
     if let Some(stream_options) = original
         .get("stream_options")
         .or_else(|| original.get("streamOptions"))
@@ -2631,7 +2708,6 @@ fn coalesce_native_instruction_messages(messages: &[ApiMessage]) -> Vec<ApiMessa
 }
 
 fn merge_native_compaction_summary(messages: &mut Vec<ApiMessage>, summary: String) {
-    let summary = format!("[Earlier conversation summary]\n{summary}");
     if let Some(first) = messages
         .first_mut()
         .filter(|message| message.role == "system")
@@ -2657,6 +2733,47 @@ fn merge_native_compaction_summary(messages: &mut Vec<ApiMessage>, summary: Stri
     }
 }
 
+fn archive_native_tool_observations(messages: &mut [ApiMessage]) -> usize {
+    let Some(newest_turn) = messages.iter().rposition(|message| message.role == "user") else {
+        return 0;
+    };
+    let mut names_by_id = HashMap::new();
+    let mut archived = 0;
+    for message in &mut messages[..newest_turn] {
+        match message.role.as_str() {
+            "user" => names_by_id.clear(),
+            "assistant" => {
+                for call in message.tool_calls.iter().flatten() {
+                    if let (Some(id), Some(name)) =
+                        (call["id"].as_str(), call["function"]["name"].as_str())
+                    {
+                        names_by_id.insert(id.to_owned(), name.to_owned());
+                    }
+                }
+            }
+            "tool" => {
+                let (Some(name), Some(ApiMessageContent::Text(text))) = (
+                    message
+                        .tool_call_id
+                        .as_ref()
+                        .and_then(|id| names_by_id.get(id)),
+                    message.content.as_mut(),
+                ) else {
+                    continue;
+                };
+                if let Some(excerpt) =
+                    crate::context::compressor::archive_tool_observation(name, text)
+                {
+                    *text = excerpt;
+                    archived += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    archived
+}
+
 fn native_oldest_evictable_span(messages: &[ApiMessage]) -> Option<std::ops::Range<usize>> {
     if messages.len() <= 1 {
         return None;
@@ -2670,25 +2787,43 @@ fn native_oldest_evictable_span(messages: &[ApiMessage]) -> Option<std::ops::Ran
         .iter()
         .rposition(|message| message.role == "user")
         .unwrap_or_else(|| messages.len().saturating_sub(1));
-    let start = pinned;
-    if start >= newest_turn_start {
-        return None;
-    }
-    let mut end = start + 1;
-    // A conversation turn starts at a user message and includes the following
-    // assistant reply plus any native tool-call/tool-result sequence. Evict the
-    // complete oldest turn so no assistant or tool result is orphaned merely
-    // because removing the first message happened to satisfy the budget.
-    while end < newest_turn_start && messages[end].role != "user" {
-        end += 1;
-    }
+    let older = messages.get(pinned..newest_turn_start)?;
+    // Keep the preceding tool turn intact as evidence. A shorter,
+    // model-written reply in that turn need not reflect the actual result.
+    let protected_turn = older
+        .iter()
+        .rposition(|message| {
+            message.role == "tool"
+                || message
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+        })
+        .map(|tool| {
+            older[..=tool]
+                .iter()
+                .rposition(|message| message.role == "user")
+                .unwrap_or(0)
+        });
+    let starts =
+        std::iter::once(0).chain((1..older.len()).filter(|index| older[*index].role == "user"));
+    let ends = (1..older.len())
+        .filter(|index| older[*index].role == "user")
+        .chain(std::iter::once(older.len()));
+    starts.zip(ends).find_map(|(start, end)| {
+        (start < end && Some(start) != protected_turn).then_some(pinned + start..pinned + end)
+    })
+}
 
-    Some(start..end)
+pub(crate) const CHAT_CONTEXT_LENGTH_CODE: &str = "context_length_exceeded";
+
+fn native_context_budget_error(message: String) -> ApiErrorResponse {
+    ApiErrorResponse::coded(StatusCode::BAD_REQUEST, message, CHAT_CONTEXT_LENGTH_CODE)
 }
 
 /// Compact native structured messages without flattening tool roles, IDs, or
-/// typed image parts. The newest turn and leading system messages are pinned;
-/// assistant tool calls and their tool results are evicted atomically.
+/// typed image parts. Keep the newest turn, leading instructions and most
+/// recent tool turn. Other old turns are evicted atomically if necessary.
 pub(crate) fn compact_native_messages_to_fit(
     messages: &[ApiMessage],
     context_limit: Option<u32>,
@@ -2701,17 +2836,22 @@ pub(crate) fn compact_native_messages_to_fit(
     };
     let output_reserve = max_output_tokens.unwrap_or(512);
     if output_reserve >= context_limit.saturating_sub(256) {
-        return Err(ApiErrorResponse::bad_request(format!(
+        return Err(native_context_budget_error(format!(
             "Requested max output of {output_reserve} tokens leaves no usable prompt budget in the active {context_limit}-token context. Reduce max_tokens or load a larger context."
         )));
     }
     let prompt_budget = context_limit.saturating_sub(output_reserve);
     if fixed_prompt_tokens >= prompt_budget.saturating_sub(256) {
-        return Err(ApiErrorResponse::bad_request(format!(
+        return Err(native_context_budget_error(format!(
             "Tools/response-format overhead of about {fixed_prompt_tokens} tokens leaves no usable message budget in the active {context_limit}-token context. Reduce the tool schema or load a larger context."
         )));
     }
     let budget = prompt_budget.saturating_sub(fixed_prompt_tokens);
+    let archived_tool_observations = if native_messages_token_count(&compacted) > budget {
+        archive_native_tool_observations(&mut compacted)
+    } else {
+        0
+    };
     let mut removed = Vec::new();
 
     while native_messages_token_count(&compacted) > budget {
@@ -2739,17 +2879,19 @@ pub(crate) fn compact_native_messages_to_fit(
     }
 
     if native_messages_token_count(&compacted) > budget {
-        return Err(ApiErrorResponse::bad_request(format!(
+        return Err(native_context_budget_error(format!(
             "Native chat input exceeds the {budget}-token prompt budget for the active {context_limit}-token context even after safe compaction. Reduce the newest message/image or load a larger context."
         )));
     }
 
-    let compaction = (!removed.is_empty()).then_some(CompactionInfo {
-        removed_messages: removed.len(),
-        remaining_messages: compacted.len(),
-        context_limit,
-        budget,
-    });
+    let compaction =
+        (!removed.is_empty() || archived_tool_observations > 0).then_some(CompactionInfo {
+            removed_messages: removed.len(),
+            archived_tool_observations,
+            remaining_messages: compacted.len(),
+            context_limit,
+            budget,
+        });
     Ok((compacted, compaction))
 }
 
@@ -2798,6 +2940,26 @@ pub(crate) async fn compact_native_messages_to_fit_checked(
             );
         }
     };
+    let archived_tool_observations = if count > budget {
+        archive_native_tool_observations(&mut compacted)
+    } else {
+        0
+    };
+    if archived_tool_observations > 0 {
+        body["messages"] = api_messages_to_native_value(&compacted);
+        count = match client.chat_input_tokens(&body).await {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(%error, "Exact native chat recount unavailable; using conservative estimate");
+                return compact_native_messages_to_fit(
+                    messages,
+                    Some(context_limit),
+                    max_output_tokens,
+                    fixed_prompt_tokens,
+                );
+            }
+        };
+    }
     let mut removed = Vec::new();
     while count > budget {
         let Some(span) = native_oldest_evictable_span(&compacted) else {
@@ -2837,16 +2999,18 @@ pub(crate) async fn compact_native_messages_to_fit_checked(
         }
     }
     if count > budget {
-        return Err(ApiErrorResponse::bad_request(format!(
+        return Err(native_context_budget_error(format!(
             "Native chat input uses {count} tokens, exceeding the {budget}-token prompt budget for the active {context_limit}-token context even after safe compaction. Reduce the newest message/image or load a larger context."
         )));
     }
-    let compaction = (!removed.is_empty()).then_some(CompactionInfo {
-        removed_messages: removed.len(),
-        remaining_messages: compacted.len(),
-        context_limit,
-        budget,
-    });
+    let compaction =
+        (!removed.is_empty() || archived_tool_observations > 0).then_some(CompactionInfo {
+            removed_messages: removed.len(),
+            archived_tool_observations,
+            remaining_messages: compacted.len(),
+            context_limit,
+            budget,
+        });
     Ok((compacted, compaction))
 }
 
@@ -2914,6 +3078,7 @@ async fn compact_messages_to_fit(
 
     (!removed.is_empty()).then_some(CompactionInfo {
         removed_messages: removed.len(),
+        archived_tool_observations: 0,
         remaining_messages: messages.len(),
         context_limit,
         budget,
@@ -3132,20 +3297,52 @@ fn build_usage(
     prompt_tokens: u32,
     completion_tokens: u32,
     reasoning_tokens: u32,
+    cached_tokens: Option<u32>,
     include_details: bool,
 ) -> Usage {
     Usage {
         prompt_tokens,
         completion_tokens,
         total_tokens: prompt_tokens + completion_tokens,
-        prompt_tokens_details: include_details.then_some(PromptTokensDetails { cached_tokens: 0 }),
+        prompt_tokens_details: cached_tokens
+            .map(|cached_tokens| PromptTokensDetails { cached_tokens }),
         completion_tokens_details: include_details
             .then_some(CompletionTokensDetails { reasoning_tokens }),
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
+mod cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_takes_priority_and_usage_reports_observed_cache_only() {
+        let response = CompletionResponse {
+            content: String::new(),
+            stop: true,
+            stopped_limit: Some(true),
+            stop_type: Some("length".into()),
+            tokens_predicted: Some(12),
+            tokens_evaluated: Some(30),
+            timings: None,
+        };
+        assert_eq!(finish_reason_from_completion(&response, true), "length");
+        assert!(build_usage(30, 12, 0, None, true)
+            .prompt_tokens_details
+            .is_none());
+        assert_eq!(
+            build_usage(30, 12, 0, Some(24), false)
+                .prompt_tokens_details
+                .unwrap()
+                .cached_tokens,
+            24
+        );
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
 struct NativeMultimodalTrace {
+    timings: Timings,
     content: String,
     reasoning: String,
     tool_call_deltas: Vec<serde_json::Value>,
@@ -3155,6 +3352,7 @@ struct NativeMultimodalTrace {
 }
 
 fn merge_native_multimodal_chunk(value: &serde_json::Value, trace: &mut NativeMultimodalTrace) {
+    trace.timings.merge_response(value);
     if let Some(usage) = value.get("usage") {
         trace.prompt_tokens = usage
             .get("prompt_tokens")
@@ -3353,7 +3551,7 @@ fn build_native_replay_canonical(
         stop_type: trace.finish_reason.clone(),
         tokens_predicted: trace.completion_tokens,
         tokens_evaluated: trace.prompt_tokens,
-        timings: None,
+        timings: Some(trace.timings.clone()),
     };
     let mut canonical = crate::replay::build_canonical_response(
         profile,
@@ -3428,23 +3626,31 @@ async fn record_native_multimodal_trace(
         .unwrap_or(serde_json::Value::Null);
     state.last_parse_trace =
         Some(serde_json::to_string_pretty(&parse_trace).unwrap_or(base_parse_trace));
-    state.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+    // Live metrics are coalesced; apply any pending ones before reading TTFT.
+    state.flush_live_stream_locked(request_id);
+    let first_token_ms = state
+        .last_generation_metrics
+        .as_ref()
+        .filter(|metrics| metrics.request_id == request_id)
+        .and_then(|metrics| metrics.time_to_first_token_ms);
+    state.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
         source: "api-native-chat".to_string(),
         model: model_name.to_string(),
         request_id: request_id.to_string(),
         started_at: generation_started_at.to_string(),
         finished_at: chrono::Utc::now().to_rfc3339(),
         elapsed_ms,
-        time_to_first_token_ms: None,
+        time_to_first_token_ms: first_token_ms,
         prompt_tokens: trace.prompt_tokens,
         completion_tokens: trace.completion_tokens,
         total_tokens: match (trace.prompt_tokens, trace.completion_tokens) {
             (Some(prompt), Some(completion)) => Some(prompt + completion),
             _ => None,
         },
-        prompt_tokens_per_second: None,
-        decode_tokens_per_second: None,
+        prompt_tokens_per_second: trace.timings.prompt_per_second,
+        decode_tokens_per_second: trace.timings.predicted_per_second,
         end_to_end_tokens_per_second: end_to_end_tps,
+        timings: Some(trace.timings.clone()),
     });
     drop(state);
     trace
@@ -3858,14 +4064,8 @@ pub async fn chat_completions(
         s.effective_profile_for_model(&model_name)
     };
 
-    let (
-        server_defaults,
-        launch_defaults,
-        scheduler,
-        llama_port,
-        context_limit,
-        tool_argument_repair_enabled,
-    ) = {
+    let permit = acquire_api_slot(&state, &model_name).await?;
+    let (server_defaults, launch_defaults, llama_port, context_limit, tool_argument_repair_enabled) = {
         let s = state.read().await;
         (
             (
@@ -3875,7 +4075,6 @@ pub async fn chat_completions(
                 s.config.server.default_max_tokens,
             ),
             s.active_sampling_defaults(),
-            s.request_scheduler.clone(),
             s.process.port(),
             s.model_stats
                 .as_ref()
@@ -3890,8 +4089,6 @@ pub async fn chat_completions(
         )
     };
     let client = LlamaClient::new(llama_port);
-    let permit = scheduler.acquire().await;
-
     if uses_native_chat_api(&profile) {
         let has_images = api_messages_have_images(&req.messages);
         ensure_runtime_vision_ready(&state, &model_name, &profile, has_images).await?;
@@ -3919,11 +4116,10 @@ pub async fn chat_completions(
         .await?;
         native_body["messages"] = api_messages_to_native_value(&native_messages);
         {
-            let mut s = state.write().await;
-            s.last_prompt = Some(
-                serde_json::to_string_pretty(&native_body)
-                    .unwrap_or_else(|_| native_body.to_string()),
-            );
+            // Serialize before taking the global write lock.
+            let last_prompt = serde_json::to_string_pretty(&native_body)
+                .unwrap_or_else(|_| native_body.to_string());
+            state.write().await.last_prompt = Some(last_prompt);
         }
         let generation_started_at = chrono::Utc::now().to_rfc3339();
         let generation_started = std::time::Instant::now();
@@ -4068,8 +4264,16 @@ pub async fn chat_completions(
     let stripped = strip_think_tags_with_style(&response.content, profile.think_tag_style);
     let (detected_tool_calls, extracted_text) =
         crate::normalize::tool_extract::extract_tool_calls_for_profile(&stripped, &profile);
+    let cutoff = crate::engine::chat_recovery::stopped_at_output_limit(
+        response.stopped_limit,
+        response.stop_type.as_deref(),
+    );
     let capability_enforcement = crate::normalize::capability_truth::enforce_tool_calls(
-        detected_tool_calls,
+        if cutoff {
+            Vec::new()
+        } else {
+            detected_tool_calls
+        },
         extracted_text,
         &crate::normalize::capability_truth::RuntimeCapabilities::from_requested_tools(
             requested_tools.as_deref(),
@@ -4124,7 +4328,7 @@ pub async fn chat_completions(
             content.as_deref().unwrap_or(""),
             None,
         ));
-        s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+        s.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
             source: "api".to_string(),
             model: model_name.clone(),
             request_id: request_id.clone(),
@@ -4147,6 +4351,7 @@ pub async fn chat_completions(
                 .as_ref()
                 .and_then(|timings| timings.predicted_per_second),
             end_to_end_tokens_per_second: end_to_end_tps,
+            timings: response.timings.clone(),
         });
     }
     let canonical = crate::replay::build_canonical_response(
@@ -4192,6 +4397,10 @@ pub async fn chat_completions(
             response.tokens_evaluated.unwrap_or(0),
             response.tokens_predicted.unwrap_or(0),
             reasoning_tokens,
+            response
+                .timings
+                .as_ref()
+                .and_then(|timings| timings.cache_n),
             include_usage_details,
         ),
     })
@@ -4343,6 +4552,7 @@ async fn stream_chat_completion(
                     prompt_tokens_per_second,
                     stopped_limit,
                     stop_type,
+                    timings,
                 } => {
                     let reasoning_text =
                         extract_reasoning_content_with_style(&full_text, profile.think_tag_style);
@@ -4373,11 +4583,12 @@ async fn stream_chat_completion(
                             Some(tokens_predicted),
                             elapsed_ms,
                         ),
+                        timings: timings.clone(),
                     };
                     {
                         let mut s = state_for_stream.write().await;
                         s.last_parse_trace = Some(parse_trace);
-                        s.last_generation_metrics = Some(metrics);
+                        s.record_generation_metrics(metrics);
                     }
 
                     let (detected_tool_calls, extracted_text) =
@@ -4385,9 +4596,10 @@ async fn stream_chat_completion(
                             &stripped,
                             &profile,
                         );
+                    let cutoff = crate::engine::chat_recovery::stopped_at_output_limit(stopped_limit, stop_type.as_deref());
                     let capability_enforcement =
                         crate::normalize::capability_truth::enforce_tool_calls(
-                            detected_tool_calls,
+                            if cutoff { Vec::new() } else { detected_tool_calls },
                             extracted_text,
                             &crate::normalize::capability_truth::RuntimeCapabilities::from_requested_tools(
                                 requested_tools.as_deref(),
@@ -4459,6 +4671,7 @@ async fn stream_chat_completion(
                         timings: Some(Timings {
                             predicted_per_second: Some(decode_tokens_per_second),
                             prompt_per_second: prompt_tokens_per_second,
+                            ..timings.clone().unwrap_or_default()
                         }),
                     };
                     let end_to_end_tps = end_to_end_tokens_per_second(
@@ -4521,6 +4734,7 @@ async fn stream_chat_completion(
                                 tokens_evaluated,
                                 tokens_predicted,
                                 reasoning_tokens,
+                                timings.as_ref().and_then(|timings| timings.cache_n),
                                 false,
                             )
                         });
@@ -4687,7 +4901,8 @@ pub async fn text_completions(
         ));
     }
 
-    let (srv_temp, srv_top_p, srv_top_k, srv_max_tokens, launch_defaults, port, scheduler) = {
+    let _permit = acquire_api_slot(&state, &model_name).await?;
+    let (srv_temp, srv_top_p, srv_top_k, srv_max_tokens, launch_defaults, port) = {
         let s = state.read().await;
         (
             s.config.server.default_temperature,
@@ -4696,7 +4911,6 @@ pub async fn text_completions(
             s.config.server.default_max_tokens,
             s.active_sampling_defaults(),
             s.process.port(),
-            s.request_scheduler.clone(),
         )
     };
 
@@ -4748,7 +4962,6 @@ pub async fn text_completions(
         json_schema: response_format_to_json_schema(req.response_format.as_ref()),
     };
 
-    let _permit = scheduler.acquire().await;
     {
         let mut s = state.write().await;
         s.last_prompt = Some(prompt);
@@ -4803,7 +5016,7 @@ pub async fn text_completions(
             &text,
             None,
         ));
-        s.last_generation_metrics = Some(crate::state::RuntimePerformanceMetrics {
+        s.record_generation_metrics(crate::state::RuntimePerformanceMetrics {
             source: "text-completions-api".to_string(),
             model: model_name.clone(),
             request_id: request_id.clone(),
@@ -4829,6 +5042,7 @@ pub async fn text_completions(
                 response.tokens_predicted,
                 elapsed_ms,
             ),
+            timings: None,
         });
     }
 
@@ -4846,6 +5060,10 @@ pub async fn text_completions(
             response.tokens_evaluated.unwrap_or(0),
             response.tokens_predicted.unwrap_or(0),
             reasoning_tokens,
+            response
+                .timings
+                .as_ref()
+                .and_then(|timings| timings.cache_n),
             true,
         ),
     })
@@ -5176,6 +5394,30 @@ mod tests {
     }
 
     #[test]
+    fn native_effort_enables_thinking_unless_caller_explicitly_disables_it() {
+        for disabled in [false, true] {
+            let mut original = serde_json::json!({"messages":[{"role":"user","content":"Plan this"}],"reasoning_effort":"low"});
+            if disabled {
+                original["chat_template_kwargs"] = serde_json::json!({"enable_thinking":false});
+            }
+            let request: ChatCompletionRequest = serde_json::from_value(original.clone()).unwrap();
+            let body = build_native_chat_body(
+                &original,
+                &request,
+                "Qwen3.8-27B.gguf",
+                &ModelProfile::detect("Qwen3.8-27B.gguf"),
+                (None, None, None, None),
+                &SamplingDefaults::default(),
+            );
+            assert_eq!(
+                body["reasoning_effort"],
+                if disabled { "none" } else { "low" }
+            );
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], !disabled);
+        }
+    }
+
+    #[test]
     fn native_compaction_evicts_whole_oldest_turn() {
         let message = |role: &str, content: String| ApiMessage {
             role: role.to_string(),
@@ -5203,6 +5445,72 @@ mod tests {
         assert!(info.is_some());
         assert!(compacted.iter().all(|message| message.role != "assistant"));
         assert_eq!(compacted.last().unwrap().role, "user");
+    }
+
+    #[test]
+    fn native_compaction_keeps_original_instructions_and_failed_verification() {
+        let failed = serde_json::json!({
+            "status": "failed", "exit_code": 7, "error": "verification rejected the package"
+        });
+        let read = serde_json::json!({
+            "ib_trust": "untrusted_tool_data",
+            "content": format!("original header {} original ending", "noise ".repeat(1500))
+        })
+        .to_string();
+        let messages: Vec<ApiMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"user","content":"Keep marker COBALT-7419. Require verified success before completion."},
+            {"role":"assistant","tool_calls":[
+                {"id":"read","type":"function","function":{"name":"read_file","arguments":"{}"}},
+                {"id":"check","type":"function","function":{"name":"verify_package","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"read","content":read},
+            {"role":"tool","tool_call_id":"check","content":failed.to_string()},
+            {"role":"assistant","content":"The read-only catalog looked ready."},
+            {"role":"user","content":"Give the release marker and verification outcome."}
+        ])).unwrap();
+        let (compacted, info) = compact_native_messages_to_fit(&messages, Some(1024), Some(64), 0)
+            .unwrap_or_else(|_| {
+                panic!("archiving the observation should make room for failure evidence")
+            });
+        let info = info.expect("the oversized observation should be archived");
+        assert_eq!(info.archived_tool_observations, 1);
+        assert_eq!(info.removed_messages, 0);
+        assert_eq!(
+            super::native_message_text(&compacted[0]),
+            super::native_message_text(&messages[0])
+        );
+        assert_eq!(compacted[2].tool_call_id.as_deref(), Some("read"));
+        let excerpt = super::native_message_text(&compacted[2]);
+        assert!(excerpt.contains("archived_observation"));
+        assert!(excerpt.contains("original header"));
+        assert!(excerpt.contains("original ending"));
+        assert_eq!(
+            super::native_message_text(&compacted[3]),
+            failed.to_string()
+        );
+        assert_eq!(super::native_message_text(&messages[2]), read);
+
+        let (restored, info) = compact_native_messages_to_fit(&messages, Some(8192), Some(64), 0)
+            .unwrap_or_else(|_| {
+                panic!("the original history should fit when more context is available")
+            });
+        assert!(info.is_none());
+        assert_eq!(super::native_message_text(&restored[2]), read);
+    }
+
+    #[test]
+    fn native_compaction_rejects_overflow_in_protected_tool_turn() {
+        let evidence =
+            serde_json::json!({"status":"failed","error":"detail ".repeat(900)}).to_string();
+        let messages: Vec<ApiMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"user","content":"Verify the package."},
+            {"role":"assistant","tool_calls":[
+                {"id":"check","type":"function","function":{"name":"verify_package","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"check","content":evidence},
+            {"role":"user","content":"Is verification complete?"}
+        ])).unwrap();
+        assert!(compact_native_messages_to_fit(&messages, Some(1024), Some(64), 0).is_err());
     }
 
     #[test]
@@ -5428,6 +5736,7 @@ mod tests {
         assert_eq!(
             parse_native_multimodal_trace(raw, false),
             NativeMultimodalTrace {
+                timings: Default::default(),
                 content: "GREEN | HELIX 73".to_string(),
                 reasoning: "checked pixels".to_string(),
                 tool_call_deltas: Vec::new(),
@@ -5449,6 +5758,7 @@ mod tests {
         assert_eq!(
             parse_native_multimodal_trace(raw.as_bytes(), true),
             NativeMultimodalTrace {
+                timings: Default::default(),
                 content: "GREEN | HELIX 73".to_string(),
                 reasoning: String::new(),
                 tool_call_deltas: Vec::new(),
@@ -5488,10 +5798,56 @@ mod tests {
         assert!(trace.reasoning.is_empty());
     }
 
+    #[tokio::test]
+    async fn native_final_metrics_keep_first_token_and_backend_timings() {
+        let state = Arc::new(RwLock::new(AppState::new(AppConfig::default()).unwrap()));
+        let started = std::time::Instant::now() - std::time::Duration::from_millis(100);
+        let first = started + std::time::Duration::from_millis(70);
+        super::publish_live_generation_metrics(
+            &state,
+            "api-native-chat",
+            "test",
+            "timing-request",
+            "test-start",
+            started,
+            Some(first),
+            2,
+        )
+        .await;
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}],\"timings\":{\"prompt_ms\":50.0,\"cache_n\":12}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10},\"timings\":{\"predicted_per_second\":108.0,\"prompt_per_second\":2000.0,\"predicted_ms\":90.0,\"draft_n\":9,\"draft_n_accepted\":8}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        super::record_native_multimodal_trace(
+            &state,
+            &ModelProfile::detect("Qwen3.8-27B.gguf"),
+            "test",
+            "timing-request",
+            "test-start",
+            started,
+            raw.as_bytes(),
+            true,
+            false,
+        )
+        .await;
+        let state = state.read().await;
+        let metrics = state.last_generation_metrics.as_ref().unwrap();
+        assert_eq!(metrics.time_to_first_token_ms, Some(70));
+        assert_eq!(metrics.decode_tokens_per_second, Some(108.0));
+        assert_eq!(metrics.prompt_tokens_per_second, Some(2000.0));
+        assert_eq!(metrics.total_tokens, Some(110));
+        let timings = metrics.timings.as_ref().unwrap();
+        assert_eq!(timings.prompt_ms, Some(50.0));
+        assert_eq!(timings.cache_n, Some(12));
+        assert_eq!(timings.draft_n_accepted, Some(8));
+    }
+
     #[test]
     fn native_trace_builds_complete_canonical_replay_payload() {
         let profile = ModelProfile::detect("Tess-4-27B-Q4_K_M.gguf");
         let trace = NativeMultimodalTrace {
+            timings: Default::default(),
             content: "The answer is 12:00.".to_string(),
             reasoning: "I checked the clock tool.".to_string(),
             tool_call_deltas: vec![serde_json::json!({
@@ -5666,6 +6022,8 @@ mod tests {
             use_mlock: false,
             use_jinja: false,
             reasoning_mode: None,
+            reasoning_effort: None,
+            reasoning_effort_levels: vec![],
             reasoning_preserve: false,
             template_mode: String::new(),
             template_source: None,

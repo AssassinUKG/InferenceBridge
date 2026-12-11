@@ -59,7 +59,7 @@ export interface ModelLaunchPreferences {
   saved_configs: unknown[];
 }
 
-export type KvCacheType = "f16" | "bf16" | "q8_0" | "q4_0";
+export type KvCacheType = "f16" | "bf16" | "f8_e4m3" | "q8_0" | "q4_0";
 
 export type KvCachePrecision =
   | "auto"
@@ -87,6 +87,8 @@ export interface LaunchPreview {
   use_mlock?: boolean;
   use_jinja: boolean;
   reasoning_mode: string | null;
+  reasoning_effort?: import("./reasoning").ReasoningEffort | null;
+  reasoning_effort_levels?: string[];
   reasoning_preserve: boolean;
   template_mode: string;
   template_source: string | null;
@@ -122,6 +124,18 @@ export interface GenerationRequest {
   status: string;
 }
 
+export interface TokenTimings {
+  predicted_per_second?: number | null;
+  prompt_per_second?: number | null;
+  prompt_ms?: number | null;
+  predicted_ms?: number | null;
+  prompt_n?: number | null;
+  predicted_n?: number | null;
+  cache_n?: number | null;
+  draft_n?: number | null;
+  draft_n_accepted?: number | null;
+}
+
 export interface RuntimePerformanceMetrics {
   source: string;
   model: string;
@@ -129,6 +143,8 @@ export interface RuntimePerformanceMetrics {
   started_at: string;
   finished_at: string;
   elapsed_ms: number;
+  time_to_first_token_ms?: number | null;
+  timings?: TokenTimings | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   total_tokens: number | null;
@@ -460,6 +476,7 @@ export interface SavedPromptInfo {
 }
 
 export interface MessageInfo {
+  output_incomplete?: boolean;
   id: number;
   role: string;
   request_id?: string | null;
@@ -467,6 +484,7 @@ export interface MessageInfo {
   display_content?: string | null;
   reasoning_content?: string | null;
   image_base64?: string | null;
+  additional_images?: string[];
   image_path?: string | null;
   image_metadata?: string | null;
   token_count: number | null;
@@ -474,6 +492,16 @@ export interface MessageInfo {
   tokens_predicted?: number | null;
   created_at: string;
   tool_calls?: ToolCallInfo[];
+  turn_usage?: ChatTurnUsage;
+}
+
+export interface ChatTurnUsage {
+  prompt_tokens: number | null;
+  cached_prompt_tokens: number | null;
+  completion_tokens: number | null;
+  tool_calls: number;
+  tool_time_ms: number | null;
+  partial: boolean;
 }
 
 export interface KnowledgeDocumentInfo {
@@ -610,6 +638,7 @@ export interface AppSettings {
   ctxcp: number | null;
   use_jinja: boolean;
   reasoning_mode: string;
+  reasoning_effort?: import("./reasoning").ReasoningEffort | null;
   reasoning_preserve: boolean;
   template_mode: string;
   template_name: string | null;
@@ -723,6 +752,7 @@ export interface LlamaFlagSupport {
   missing_critical_flags: string[];
   supports_mmap_mlock_mode: boolean;
   supports_bf16_cache: boolean;
+  supports_fp8_cache: boolean;
   error: string | null;
 }
 

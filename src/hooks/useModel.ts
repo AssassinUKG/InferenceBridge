@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { ApiServerAction, LastUsedModelInfo, ModelInfo, ProcessStatusInfo, LoadProgress } from "../lib/types";
 import * as api from "../lib/tauri";
+import { startVisiblePolling } from "../lib/polling";
 import type { LoadModelOptions } from "../lib/tauri";
 
 const STATUS_POLL_MS = 5000;
@@ -90,7 +91,9 @@ function sameProcessStatus(
     a.last_launch_preview?.context_size === b.last_launch_preview?.context_size &&
     a.last_launch_preview?.model_path === b.last_launch_preview?.model_path &&
     a.last_launch_preview?.mmproj_path === b.last_launch_preview?.mmproj_path &&
-    a.last_launch_preview?.reasoning_mode === b.last_launch_preview?.reasoning_mode
+    a.last_launch_preview?.reasoning_mode === b.last_launch_preview?.reasoning_mode &&
+    a.last_launch_preview?.reasoning_effort === b.last_launch_preview?.reasoning_effort &&
+    JSON.stringify(a.last_launch_preview?.reasoning_effort_levels) === JSON.stringify(b.last_launch_preview?.reasoning_effort_levels)
   );
 }
 
@@ -133,6 +136,7 @@ export function useModel() {
 
   // Listen for model load progress events from Rust
   useEffect(() => {
+    let doneTimer: ReturnType<typeof setTimeout> | undefined;
     const unlisten = listen<LoadProgress>("model-load-progress", (event) => {
       const p = event.payload;
       setState((s) => ({
@@ -142,7 +146,9 @@ export function useModel() {
       }));
       // When loading is done, refresh model list and status
         if (p.done && !p.error) {
-          setTimeout(() => {
+          if (doneTimer !== undefined) clearTimeout(doneTimer);
+          doneTimer = setTimeout(() => {
+            doneTimer = undefined;
             refresh();
             setState((s) => ({ ...s, isLoading: false, loadProgress: null }));
           }, 100);
@@ -152,6 +158,7 @@ export function useModel() {
       }
     });
     return () => {
+      if (doneTimer !== undefined) clearTimeout(doneTimer);
       unlisten.then((fn) => fn());
     };
   }, [refresh]);
@@ -159,8 +166,10 @@ export function useModel() {
   // Slow background poll so API-driven loads still appear if an event is missed.
   // Load/API events trigger immediate refreshes; keep this cadence gentle because
   // get_process_status may probe the backend and inspect port owners.
+  // Self-scheduling (a slow get_process_status never overlaps the next poll)
+  // and paused while the window is hidden; refreshes immediately on return.
   useEffect(() => {
-    const interval = setInterval(async () => {
+    return startVisiblePolling(async () => {
       try {
         const status = await api.getProcessStatus();
         setState((s) =>
@@ -177,9 +186,8 @@ export function useModel() {
       } catch {
         // ignore polling errors
       }
-      }, STATUS_POLL_MS);
-      return () => clearInterval(interval);
-    }, []);
+    }, STATUS_POLL_MS, { immediate: false });
+  }, []);
 
   // Listen for instant API server state notifications (no poll delay).
   useEffect(() => {

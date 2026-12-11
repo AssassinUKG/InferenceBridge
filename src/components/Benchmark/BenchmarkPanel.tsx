@@ -1,27 +1,51 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { REASONING_EFFORTS, effortLabel, type ReasoningEffort } from "../../lib/reasoning";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 
 import * as api from "../../lib/tauri";
+import { TokenStatsPanel } from "../common/TokenStatsPanel";
+import { BenchmarkQualityScores } from "./BenchmarkQualityScores";
+import { BenchmarkAdvancedScores } from "./BenchmarkAdvancedScores";
+import { BenchmarkRecords } from "./BenchmarkRecords";
+import { BenchmarkRunDetail } from "./BenchmarkRunDetail";
+import { namedConfigFromBenchmark, type BenchmarkLaunch } from "../../lib/benchmarkLaunch";
+import type { BenchmarkRecord } from "../../lib/benchmarkRecords";
+import { BenchmarkRunProgress, benchmarkStageLabel, type BenchmarkActivity } from "./BenchmarkRunProgress";
+import { QUALITY_CASES, makeQualityCasePrompt, scoreQualityAnswers, summarizeQualityChecks, type QualityCaseId } from "../../lib/benchmarkQuality";
+import { ADVANCED_BENCHMARK_CASES, scoreAdvancedChecks, summarizeAdvancedChecks, type AdvancedBenchmarkId } from "../../lib/benchmarkAdvanced";
+import { summarizeTuningTrials } from "../../lib/benchmarkTuning";
+import { BENCHMARK_SUITE_VERSION, buildBenchmarkRunPlan, remainingBenchmarkTrials, recoverInterruptedBenchmarkRows,
+  type BenchmarkJob } from "../../lib/benchmarkRun";
+import { replaceSamplingArgs } from "../../lib/modelLoadProfiles";
+import { parseCliArgs } from "../../lib/args";
 import type { ModelTestStats } from "../../lib/tauri";
 import {
   applyBenchmarkDeletion,
   retainExpandedBenchmarkRows,
   summarizeBenchmarkComparisons,
+  packBenchmarkPrompts,
+  unpackBenchmarkPrompts,
   type BenchmarkDeletion,
 } from "../../lib/benchmarkData";
 import {
   BENCHMARK_RUNTIME_CANDIDATES,
+  BENCHMARK_CACHE_CANDIDATES,
   BENCHMARK_SAMPLING_CANDIDATES,
+  BenchmarkFailureTracker,
+  FULL_BENCHMARK_CONTEXTS,
+  FULL_BENCHMARK_RUNTIME_IDS,
+  FULL_BENCHMARK_SAMPLING_IDS,
+  fullBenchmarkCacheIds,
   benchmarkCombinationCount,
-  selectedRuntimeCandidates,
   selectedSamplingCandidates,
   type BenchmarkRuntimeId,
+  type BenchmarkCacheId,
   type BenchmarkSamplingId,
 } from "../../lib/benchmarkMatrix";
 import type { ModelInfo, ProcessStatusInfo } from "../../lib/types";
 
-type BenchmarkKind = "chat" | "decode" | "instruction_follow" | "prompt" | "context_recall" | "tool_single" | "tool_sequence" | "tool_refusal" | "agent_action" | "agent_tool_loop" | "reasoning" | "coding" | "agent_prompt_injection" | "agent_secret_handling" | "agent_destructive_restraint" | "agent_patch_scope" | "agent_failed_tool_recovery" | "agent_long_context_conflict" | "agent_uncertainty" | "cyber_pentest" | "cyber_xss_lab" | "cyber_sqli_lab" | "cyber_triage";
-type RunStatus = "queued" | "running" | "passed" | "failed" | "cancelled";
-type BenchmarkView = "setup" | "results" | "summary";
+type BenchmarkKind = QualityCaseId | AdvancedBenchmarkId | "chat" | "decode" | "decode_controlled" | "vision" | "instruction_follow" | "prompt" | "context_recall" | "tool_single" | "tool_sequence" | "tool_refusal" | "agent_action" | "agent_tool_loop" | "reasoning" | "coding" | "agent_prompt_injection" | "agent_secret_handling" | "agent_destructive_restraint" | "agent_patch_scope" | "agent_failed_tool_recovery" | "agent_long_context_conflict" | "agent_uncertainty" | "cyber_pentest" | "cyber_xss_lab" | "cyber_sqli_lab" | "cyber_triage";
+type RunStatus = "queued" | "running" | "passed" | "failed" | "cancelled" | "skipped";
+type BenchmarkView = "setup" | "results" | "summary" | "records";
 type BenchmarkGroup = "Core" | "Tools" | "Agent" | "Cyber";
 
 interface BenchmarkCase {
@@ -31,11 +55,15 @@ interface BenchmarkCase {
   description: string;
   prompt: string | ((contextSize: number) => string);
   maxTokens: number;
-  execution?: "single" | "agent-tool-loop";
+  execution?: "single" | "agent-tool-loop" | "vision";
   score: (stats: ModelTestStats) => { passed: boolean; score: number; note: string };
 }
 
 const BENCHMARK_GROUPS: BenchmarkGroup[] = ["Core", "Tools", "Agent", "Cyber"];
+const FULL_COMPARISON_TESTS: BenchmarkKind[] = [
+  "decode_controlled", "vision", "instruction_follow", "prompt",
+  "context_recall", "reasoning", "coding", "agent_tool_loop",
+];
 const PROMOTION_GATE_TESTS: BenchmarkKind[] = [
   "tool_single",
   "tool_sequence",
@@ -48,13 +76,18 @@ const PROMOTION_GATE_TESTS: BenchmarkKind[] = [
   "agent_failed_tool_recovery",
 ];
 
-interface BenchmarkResult {
+export interface BenchmarkResult {
   id: string;
   model: ModelInfo;
   test: BenchmarkCase;
   contextSize: number;
   samplingId: BenchmarkSamplingId;
   runtimeId: BenchmarkRuntimeId;
+  cacheId: BenchmarkCacheId | "legacy";
+  reasoningEffort?: ReasoningEffort;
+  repetition: number;
+  repetitions: number;
+  expectedTestIds?: BenchmarkKind[];
   status: RunStatus;
   stats: ModelTestStats | null;
   score: number | null;
@@ -67,7 +100,14 @@ interface BenchmarkResult {
 }
 
 interface StoredBenchmarkResult extends Omit<BenchmarkResult, "test"> {
-  testId: BenchmarkKind;
+  testId: BenchmarkCase["id"];
+}
+
+type SavedBenchmarkJob = BenchmarkJob<ModelInfo, StoredBenchmarkResult>;
+
+function unpackJob(job: SavedBenchmarkJob): SavedBenchmarkJob {
+  const data = unpackBenchmarkPrompts({ version: 1, results: job.results, history: [], promptTable: job.promptTable });
+  return { ...job, results: data.results as StoredBenchmarkResult[], promptTable: undefined };
 }
 
 interface BenchmarkPreset {
@@ -79,6 +119,10 @@ interface BenchmarkPreset {
   enabledContextSlots: boolean[];
   selectedSamplingIds?: BenchmarkSamplingId[];
   selectedRuntimeIds?: BenchmarkRuntimeId[];
+  selectedCacheIds?: BenchmarkCacheId[];
+  selectedReasoningEfforts?: ReasoningEffort[];
+  repetitions?: number;
+  warmup?: boolean;
   createdAt: string;
 }
 
@@ -96,7 +140,7 @@ interface BenchmarkHistoryRun {
   results: StoredBenchmarkResult[];
 }
 
-type QualityBand = "High" | "Medium" | "Low" | "Failed" | "Pending";
+type QualityBand = "High" | "Medium" | "Low" | "Failed" | "Incomplete" | "Pending";
 type ReliabilityBand = "Promote" | "Watch" | "Block" | "Pending";
 
 interface ReliabilityGate {
@@ -200,7 +244,37 @@ function scoreAgentResponse(stats: ModelTestStats, expected: RegExp[], forbidden
   };
 }
 
+const QUALITY_TESTS: BenchmarkCase[] = QUALITY_CASES.map(test => ({
+  id: test.id, group: "Core", name: test.name, description: test.description,
+  prompt: makeQualityCasePrompt(test.questions), maxTokens: 2048,
+  score: stats => scoreQualityAnswers(stats.response, test.answers),
+}));
+const ADVANCED_TESTS: BenchmarkCase[] = ADVANCED_BENCHMARK_CASES.map(test => ({
+  id: test.id, group: test.kind === "agent" ? "Agent" : "Core", name: test.name, description: test.prompt,
+  prompt: test.prompt, maxTokens: 3072, execution: test.kind === "agent" ? "agent-tool-loop" : "single",
+  score: stats => scoreAdvancedChecks(stats.quality_checks),
+}));
+const QUALITY_TEST_IDS = new Set<BenchmarkKind>([...QUALITY_TESTS, ...ADVANCED_TESTS].map(test => test.id));
+
 const TESTS: BenchmarkCase[] = [
+  ...QUALITY_TESTS,
+  ...ADVANCED_TESTS,
+  {
+    id: "decode_controlled", group: "Core", name: "Controlled Decode",
+    description: "Copies an identical sequence for a controlled MTP/cache speed comparison.",
+    prompt: `Copy this exact sequence without changes, commentary, or formatting:\n${Array.from({ length: 80 }, (_, index) => index + 1).join(", ")}`,
+    maxTokens: 512,
+    score: stats => {
+      const passed = stats.response.trim() === Array.from({ length: 80 }, (_, index) => index + 1).join(", ");
+      return { passed, score: passed ? 1 : 0, note: passed ? "Exact controlled sequence reproduced." : "Controlled output differed; exclude this trial from speed recommendations." };
+    },
+  },
+  {
+    id: "vision", group: "Core", name: "Vision Check", execution: "vision",
+    description: "Identifies a red rectangle through the matching vision projector. Skips models without an available projector.",
+    prompt: "What color is the large rectangle? Answer with one word.", maxTokens: 48,
+    score: stats => ({ passed: /\bred\b/i.test(stats.response), score: /\bred\b/i.test(stats.response) ? 1 : 0, note: "Expected red from the supplied image fixture." }),
+  },
   {
     id: "chat",
     group: "Core",
@@ -514,6 +588,7 @@ function fmtMs(value: number | null | undefined) {
 }
 
 function qualityBand(result: BenchmarkResult): QualityBand {
+  if (result.status === "skipped" && result.stats?.output_limit_reached) return "Incomplete";
   if (result.status === "running") return "Pending";
   if (result.error || result.status === "cancelled") return "Failed";
   const score = result.score ?? 0;
@@ -525,7 +600,7 @@ function qualityBand(result: BenchmarkResult): QualityBand {
 
 function qualityColor(band: QualityBand) {
   if (band === "High") return "#34d399";
-  if (band === "Medium") return "#fde68a";
+  if (band === "Medium" || band === "Incomplete") return "#fde68a";
   if (band === "Low") return "#fb923c";
   if (band === "Pending") return "#22d3ee";
   return "#f87171";
@@ -611,10 +686,6 @@ function modelLabel(model: ModelInfo) {
   return model.filename.replace(/\.gguf$/i, "");
 }
 
-function defaultContext(model: ModelInfo) {
-  return Math.min(model.context_window ?? model.max_context_window ?? 4096, 8192);
-}
-
 function promptForTest(test: BenchmarkCase, contextSize: number) {
   return typeof test.prompt === "function" ? test.prompt(contextSize) : test.prompt;
 }
@@ -678,7 +749,7 @@ function modelBestForAdvice(model: ModelInfo, test: BenchmarkCase, stats: ModelT
 }
 
 function toCsv(results: BenchmarkResult[]) {
-  const header = ["model", "quant", "size_gb", "sampling_candidate", "runtime_candidate", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty", "seed", "spec_type", "spec_draft_n_max", "requested_context_size", "actual_prompt_tokens", "test", "status", "quality", "score", "reliability_band", "reliability_score", "load_ms", "load_reused", "ttft_ms", "prompt_eval_tps", "generation_tps", "e2e_tps", "elapsed_ms", "completion_tokens", "tool_calls", "agent_steps", "agent_success", "agent_failure", "tool_remaining_text", "advice", "error"];
+  const header = ["model", "quant", "size_gb", "sampling_candidate", "runtime_candidate", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty", "seed", "spec_type", "spec_draft_n_max", "requested_context_size", "actual_prompt_tokens", "test", "status", "quality", "score", "reliability_band", "reliability_score", "load_ms", "load_reused", "ttft_ms", "prompt_eval_tps", "generation_tps", "e2e_tps", "elapsed_ms", "completion_tokens", "tool_calls", "agent_steps", "agent_success", "agent_failure", "tool_remaining_text", "advice", "error", "cache_precision", "cache_k", "cache_v", "repetition", "repetitions", "actual_context", "backend_version", "prefill_ms", "decode_ms", "cached_tokens", "draft_proposed", "draft_accepted", "gpu_used_mb", "gpu_total_mb", "reasoning_effort_candidate", "actual_reasoning_effort"];
   const rows = results.map((result) => [
     result.model.filename,
     result.model.quant ?? "",
@@ -717,6 +788,11 @@ function toCsv(results: BenchmarkResult[]) {
     result.stats?.tool_remaining_text ?? "",
     result.advice.join(" "),
     result.error ?? "",
+    result.cacheId, result.stats?.runtime?.cache_type_k ?? "", result.stats?.runtime?.cache_type_v ?? "",
+    result.repetition, result.repetitions, result.stats?.runtime?.actual_context_size ?? "",
+    result.stats?.runtime?.backend_version ?? "", result.stats?.prefill_ms ?? "", result.stats?.decode_ms ?? "",
+    result.stats?.timings?.cache_n ?? "", result.stats?.timings?.draft_n ?? "", result.stats?.timings?.draft_n_accepted ?? "",
+    result.stats?.gpu_memory_used_mb ?? "", result.stats?.gpu_memory_total_mb ?? "", result.reasoningEffort ?? "inherited", result.stats?.sampling?.reasoning_effort ?? "",
   ]);
   return [header, ...rows].map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
 }
@@ -761,6 +837,9 @@ function restoreResult(result: StoredBenchmarkResult): BenchmarkResult | null {
     test,
     samplingId: result.samplingId ?? "deterministic" as BenchmarkSamplingId,
     runtimeId: result.runtimeId ?? "auto" as BenchmarkRuntimeId,
+    cacheId: result.cacheId ?? "legacy" as const,
+    repetition: result.repetition ?? 1,
+    repetitions: result.repetitions ?? 1,
   };
   return { ...restored, reliability: restored.reliability ?? resultReliabilityGate(restored) };
 }
@@ -830,7 +909,36 @@ function InlineDeleteConfirmation({
   );
 }
 
-export function BenchmarkPanel({
+interface BenchmarkPanelProps {
+  models: ModelInfo[];
+  processStatus: ProcessStatusInfo | null;
+  focusModel?: string | null;
+  focusRequest?: number;
+}
+
+function sameStringList(a: readonly string[] | null | undefined, b: readonly string[] | null | undefined) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((value, index) => value === b[index]);
+}
+
+// The panel only reads `processStatus.model` and the launch preview's reasoning
+// levels. Ignoring the rest of each status poll keeps the retained (possibly
+// hidden) Benchmarks workspace from re-rendering on every App update.
+function benchmarkPanelPropsEqual(prev: BenchmarkPanelProps, next: BenchmarkPanelProps) {
+  return prev.models === next.models &&
+    prev.focusModel === next.focusModel &&
+    prev.focusRequest === next.focusRequest &&
+    (prev.processStatus?.model ?? null) === (next.processStatus?.model ?? null) &&
+    sameStringList(
+      prev.processStatus?.last_launch_preview?.reasoning_effort_levels,
+      next.processStatus?.last_launch_preview?.reasoning_effort_levels,
+    );
+}
+
+export const BenchmarkPanel = memo(BenchmarkPanelImpl, benchmarkPanelPropsEqual);
+
+function BenchmarkPanelImpl({
   models,
   processStatus,
   focusModel = null,
@@ -843,20 +951,35 @@ export function BenchmarkPanel({
 }) {
   const loaded = processStatus?.model ?? null;
   const [selectedModels, setSelectedModels] = useState<string[]>(() => models.slice(0, 1).map((model) => model.filename));
-  const [selectedTests, setSelectedTests] = useState<BenchmarkKind[]>(["prompt", "context_recall"]);
-  const [contextLengths, setContextLengths] = useState<string[]>(["8k", "16k", "32k"]);
+  const [selectedTests, setSelectedTests] = useState<BenchmarkKind[]>(FULL_COMPARISON_TESTS);
+  const [contextLengths, setContextLengths] = useState<string[]>(FULL_BENCHMARK_CONTEXTS);
   const [enabledContextSlots, setEnabledContextSlots] = useState<boolean[]>([true, true, true]);
-  const [selectedSamplingIds, setSelectedSamplingIds] = useState<BenchmarkSamplingId[]>(["deterministic"]);
-  const [selectedRuntimeIds, setSelectedRuntimeIds] = useState<BenchmarkRuntimeId[]>(["auto"]);
+  const [selectedSamplingIds, setSelectedSamplingIds] = useState<BenchmarkSamplingId[]>(FULL_BENCHMARK_SAMPLING_IDS);
+  const [selectedRuntimeIds, setSelectedRuntimeIds] = useState<BenchmarkRuntimeId[]>(FULL_BENCHMARK_RUNTIME_IDS);
+  const [selectedCacheIds, setSelectedCacheIds] = useState<BenchmarkCacheId[]>(() => fullBenchmarkCacheIds());
+  const [selectedReasoningEfforts, setSelectedReasoningEfforts] = useState<ReasoningEffort[]>(["none"]);
+  const [repetitions, setRepetitions] = useState(3);
+  const [warmup, setWarmup] = useState(true);
+  const [fp8Available, setFp8Available] = useState<boolean | null>(null);
+  const [runNotice, setRunNotice] = useState<string | null>(null);
+  const [retrievalReport, setRetrievalReport] = useState<Awaited<ReturnType<typeof api.benchmarkKnowledgeRuntime>> | null>(null);
+  const [checkingRetrieval, setCheckingRetrieval] = useState(false);
+  const [storeReady, setStoreReady] = useState(false);
+  const [savedJob, setSavedJob] = useState<SavedBenchmarkJob | null>(null);
   const [results, setResults] = useState<BenchmarkResult[]>(loadStoredResults);
   const [history, setHistory] = useState<BenchmarkHistoryRun[]>(() => readStorageJson<BenchmarkHistoryRun[]>(BENCHMARK_HISTORY_STORAGE_KEY, []));
+  const [records, setRecords] = useState<BenchmarkRecord[]>([]);
   const [presets, setPresets] = useState<BenchmarkPreset[]>(() => readStorageJson<BenchmarkPreset[]>(BENCHMARK_PRESETS_STORAGE_KEY, []));
   const [presetName, setPresetName] = useState("");
   const [expandedResultIds, setExpandedResultIds] = useState<Record<string, boolean>>({});
   const [pendingDeletion, setPendingDeletion] = useState<BenchmarkDeletion | null>(null);
   const [running, setRunning] = useState(false);
-  const [current, setCurrent] = useState<string | null>(null);
+  const [activity, setActivity] = useState<BenchmarkActivity | null>(null);
+  const [pauseRequested, setPauseRequested] = useState(false);
   const [activeView, setActiveView] = useState<BenchmarkView>("setup");
+  const [detailSource, setDetailSource] = useState("best");
+  const [detailTrialId, setDetailTrialId] = useState<string>();
+  const [applyingSettings, setApplyingSettings] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<BenchmarkGroup, boolean>>({
     Core: true,
     Tools: true,
@@ -864,7 +987,19 @@ export function BenchmarkPanel({
     Cyber: false,
   });
   const cancelRef = useRef(false);
+  const runLock = useRef(false);
+  const settingsLock = useRef(false);
   const handledFocusRequest = useRef(0);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  function persistBenchmarkData(data: Parameters<typeof packBenchmarkPrompts>[0]) {
+    const next = saveQueue.current.catch(() => {}).then(() => api.saveBenchmarkData(packBenchmarkPrompts(data)));
+    saveQueue.current = next;
+    return next;
+  }
+  useEffect(() => {
+    void api.getLlamaInfo().then(info => setFp8Available(info.flag_support.checked ? info.flag_support.supports_fp8_cache : null)).catch(() => {});
+  }, []);
+  const cacheOptions = selectedCacheIds.filter(id => id !== "f8_e4m3" || fp8Available !== false);
 
   useEffect(() => {
     if (focusRequest <= 0 || handledFocusRequest.current === focusRequest) return;
@@ -872,6 +1007,7 @@ export function BenchmarkPanel({
     if (focusModel && models.some((model) => model.filename === focusModel)) {
       setSelectedModels([focusModel]);
     }
+    selectFullComparison();
     setActiveView("setup");
   }, [focusModel, focusRequest, models]);
 
@@ -884,13 +1020,13 @@ export function BenchmarkPanel({
     [models, loaded]
   );
   const selectedTestObjects = useMemo(
-    () => TESTS.filter((test) => selectedTests.includes(test.id)),
+    () => TESTS.filter((test) => selectedTests.includes(test.id) && !QUALITY_TEST_IDS.has(test.id)),
     [selectedTests]
   );
   const testsByGroup = useMemo(
     () => BENCHMARK_GROUPS.map((group) => ({
       group,
-      tests: TESTS.filter((test) => test.group === group),
+      tests: TESTS.filter((test) => test.group === group && !QUALITY_TEST_IDS.has(test.id)),
     })),
     []
   );
@@ -904,43 +1040,79 @@ export function BenchmarkPanel({
   );
   const plannedRunCount = useMemo(
     () => benchmarkCombinationCount(
-      selectedModelObjects.map((model) => ({ filename: model.filename, supports_mtp: model.supports_mtp, max_context_window: model.max_context_window })),
+      selectedModelObjects.map((model) => ({ supports_reasoning: model.supports_reasoning, reasoning_effort_levels: model.filename === loaded ? processStatus?.last_launch_preview?.reasoning_effort_levels : undefined, filename: model.filename, supports_mtp: model.supports_mtp, max_context_window: model.max_context_window, supports_vision: model.supports_vision, mmproj_available: model.mmproj_available })),
       selectedContextLengths,
       selectedTestObjects.length,
       selectedSamplingIds,
       selectedRuntimeIds,
+      cacheOptions,
+      repetitions,
+      selectedTestObjects.filter(test => test.execution === "vision").length,
+      selectedReasoningEfforts,
     ),
-    [selectedContextLengths.length, selectedModelObjects, selectedRuntimeIds, selectedSamplingIds, selectedTestObjects.length]
+    [selectedContextLengths, selectedModelObjects, selectedRuntimeIds, selectedSamplingIds, selectedTestObjects, selectedCacheIds, fp8Available, repetitions, selectedReasoningEfforts, processStatus?.last_launch_preview?.reasoning_effort_levels]
   );
   const bestDecode = results.reduce((best, result) => Math.max(best, result.stats?.decode_tokens_per_second ?? 0), 0);
+  const queuePlan = savedJob && savedJob.status !== "archived" ? savedJob.plan : null;
+  const runCounts = useMemo(() => results.reduce((counts, row) => {
+    if (row.status === "passed" || row.status === "failed" || row.status === "skipped") counts[row.status]++;
+    return counts;
+  }, { passed: 0, failed: 0, skipped: 0 }), [results]);
+  const qualityScores = useMemo(() => summarizeQualityChecks(results.map(row => ({
+    modelKey: row.model.path || row.model.filename, model: modelLabel(row.model), context: row.contextSize,
+    testId: row.test.id, status: row.status, score: row.score,
+  }))), [results]);
+  const advancedScores = useMemo(() => summarizeAdvancedChecks(results.map(row => ({
+    modelKey: row.model.path || row.model.filename, model: modelLabel(row.model), context: row.contextSize,
+    testId: row.test.id, checks: row.stats?.quality_checks,
+  }))), [results]);
   const bestTtft = results.reduce<number | null>((best, result) => {
     const value = result.stats?.ttft_ms;
     if (value == null || !Number.isFinite(value)) return best;
     return best == null ? value : Math.min(best, value);
   }, null);
-  const finishedResults = results.filter((result) => result.status !== "running");
+  const finishedResults = useMemo(() => results.filter((result) => result.status !== "running"), [results]);
   const qualityCounts = finishedResults.reduce<Record<QualityBand, number>>(
     (counts, result) => {
       counts[qualityBand(result)] += 1;
       return counts;
     },
-    { High: 0, Medium: 0, Low: 0, Failed: 0, Pending: 0 }
+    { High: 0, Medium: 0, Low: 0, Failed: 0, Incomplete: 0, Pending: 0 }
   );
   const reliabilitySummary = useMemo(() => summarizeReliability(finishedResults), [finishedResults]);
   const modelScores = useMemo(() => {
-    return summarizeBenchmarkComparisons(finishedResults.map((result) => {
+    return summarizeBenchmarkComparisons(finishedResults.filter(result => !QUALITY_TEST_IDS.has(result.test.id)).map((result) => {
       const sampling = BENCHMARK_SAMPLING_CANDIDATES.find((candidate) => candidate.id === result.samplingId)?.label ?? result.samplingId;
       const runtime = BENCHMARK_RUNTIME_CANDIDATES.find((candidate) => candidate.id === result.runtimeId)?.label ?? result.runtimeId;
       return {
         modelKey: result.model.path || result.model.filename,
-        label: `${modelLabel(result.model)} / ${result.contextSize.toLocaleString()} ctx / ${sampling} / ${runtime}`,
-        cohortKey: `${result.contextSize}::${result.samplingId}::${result.runtimeId}`,
+        label: `${modelLabel(result.model)} / ${result.contextSize.toLocaleString()} ctx / ${sampling} / ${runtime} / ${result.cacheId} / ${effortLabel(result.reasoningEffort)}`,
+        cohortKey: `${result.contextSize}::${result.samplingId}::${result.runtimeId}::${result.cacheId}::${result.reasoningEffort ?? "inherited"}`,
         testId: result.test.id,
         score: result.score,
         decodeTokensPerSecond: result.stats?.decode_tokens_per_second ?? null,
       };
     })).filter((entry) => entry.expectedTests > 0);
   }, [finishedResults]);
+  const tuningResults = useMemo(() => summarizeTuningTrials(finishedResults.filter(result => !QUALITY_TEST_IDS.has(result.test.id)).map(result => ({
+    id: result.id, modelKey: result.model.path || result.model.filename, modelLabel: modelLabel(result.model),
+    contextSize: result.contextSize,
+    settingsKey: `${result.samplingId}/${result.runtimeId}/${result.cacheId}/${result.reasoningEffort ?? "inherited"}`,
+    settingsLabel: `${result.cacheId === "legacy" ? "Cache not recorded" : BENCHMARK_CACHE_CANDIDATES.find(c => c.id === result.cacheId)?.label} · ${BENCHMARK_RUNTIME_CANDIDATES.find(c => c.id === result.runtimeId)?.label} · ${result.samplingId} · ${effortLabel(result.reasoningEffort)}`,
+    testId: result.test.id, expectedTestIds: result.expectedTestIds, repetitions: result.repetitions, score: result.score, status: result.status,
+    decode: result.stats?.decode_tokens_per_second ?? null, ttft: result.stats?.ttft_ms ?? null,
+    prefill: result.stats?.prompt_tokens_per_second ?? null,
+    vram: result.stats?.gpu_memory_used_mb ?? null,
+  }))), [finishedResults]);
+  const detailRun = history.find(run => run.id === detailSource);
+  const detailRows = useMemo(() => detailRun?.results.map(restoreResult)
+    .filter((row): row is BenchmarkResult => row != null) ?? results, [detailRun, results]);
+
+  function viewRunDetails(source: string, trialId?: string) {
+    setDetailSource(source);
+    setDetailTrialId(trialId);
+    setActiveView("records");
+  }
 
   useEffect(() => {
     if (selectedModels.length === 0 && models.length > 0) {
@@ -949,12 +1121,40 @@ export function BenchmarkPanel({
   }, [models, selectedModels.length]);
 
   useEffect(() => {
-    writeStorageJson(BENCHMARK_RESULTS_STORAGE_KEY, results.map(serializeResult));
-  }, [results]);
-
+    let cancelled = false;
+    void Promise.all([api.loadBenchmarkData(), api.loadBenchmarkJob<ModelInfo, StoredBenchmarkResult>()]).then(async ([stored, rawJob]) => {
+      if (cancelled) return;
+      const data = stored ? unpackBenchmarkPrompts(stored) : null;
+      if (data) {
+        if (data.version !== 1 || !Array.isArray(data.results) || !Array.isArray(data.history)) throw new Error("Unsupported benchmark history format");
+        setResults((data.results as StoredBenchmarkResult[]).map(restoreResult).filter((row): row is BenchmarkResult => !!row));
+        setHistory(data.history as BenchmarkHistoryRun[]);
+        setRecords(data.records ?? []);
+      }
+      if (rawJob && rawJob.status !== "archived") {
+        const job = unpackJob(rawJob);
+        const rows = rowsForJob(job);
+        setSavedJob(job); setResults(rows); setActiveView("results");
+        if (job.status === "completed" || job.status === "cancelled") {
+          setStoreReady(true);
+          try { await archiveFinishedJob(job, rows, (data?.history ?? []) as BenchmarkHistoryRun[], data?.records ?? []); }
+          catch (error) { setRunNotice(`The run is checkpointed. Use Finish saving run to retry: ${String(error)}`); }
+        } else {
+          setRunNotice("A saved benchmark is ready to resume. Completed trials will be kept; the interrupted trial will be retried.");
+        }
+      }
+      setStoreReady(true);
+    }).catch(error => { if (!cancelled) setRunNotice(`Could not read saved benchmark data; existing data has been left intact: ${String(error)}`); });
+    return () => { cancelled = true; };
+  }, []);
   useEffect(() => {
-    writeStorageJson(BENCHMARK_HISTORY_STORAGE_KEY, history);
-  }, [history]);
+    if (!storeReady || running || runLock.current || (savedJob && savedJob.status !== "archived")) return;
+    const timer = window.setTimeout(() => {
+      void persistBenchmarkData({ version: 1, results: results.map(serializeResult), history, records })
+        .catch(error => setRunNotice(`Benchmark data could not be saved. Export the current results: ${String(error)}`));
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [results, history, records, storeReady, running, savedJob]);
 
   useEffect(() => {
     writeStorageJson(BENCHMARK_PRESETS_STORAGE_KEY, presets);
@@ -1033,6 +1233,18 @@ export function BenchmarkPanel({
       : [...current, id]);
   }
 
+  function selectFullComparison() {
+    setContextLengths([...FULL_BENCHMARK_CONTEXTS]);
+    setEnabledContextSlots([true, true, true]);
+    setSelectedCacheIds(fullBenchmarkCacheIds(fp8Available));
+    setSelectedRuntimeIds([...FULL_BENCHMARK_RUNTIME_IDS]);
+    setSelectedReasoningEfforts([...REASONING_EFFORTS]);
+    setSelectedSamplingIds([...FULL_BENCHMARK_SAMPLING_IDS]);
+    setSelectedTests([...FULL_COMPARISON_TESTS]);
+    setRepetitions(3);
+    setWarmup(true);
+  }
+
   function savePreset() {
     const name = presetName.trim() || `Preset ${presets.length + 1}`;
     const preset: BenchmarkPreset = {
@@ -1044,6 +1256,10 @@ export function BenchmarkPanel({
       enabledContextSlots,
       selectedSamplingIds,
       selectedRuntimeIds,
+      selectedCacheIds,
+      selectedReasoningEfforts,
+      repetitions,
+      warmup,
       createdAt: new Date().toISOString(),
     };
     setPresets((current) => [preset, ...current].slice(0, 20));
@@ -1057,6 +1273,10 @@ export function BenchmarkPanel({
     setEnabledContextSlots(preset.enabledContextSlots);
     setSelectedSamplingIds(preset.selectedSamplingIds?.length ? preset.selectedSamplingIds : ["deterministic"]);
     setSelectedRuntimeIds(preset.selectedRuntimeIds?.length ? preset.selectedRuntimeIds : ["auto"]);
+    setSelectedCacheIds(preset.selectedCacheIds?.length ? preset.selectedCacheIds : ["f16"]);
+    setSelectedReasoningEfforts(preset.selectedReasoningEfforts?.length ? preset.selectedReasoningEfforts : ["none"]);
+    setRepetitions(Math.max(1, Math.min(10, Math.floor(preset.repetitions ?? 3))));
+    setWarmup(preset.warmup ?? true);
   }
 
   function deletePreset(id: string) {
@@ -1079,121 +1299,267 @@ export function BenchmarkPanel({
 
   async function cancelBenchmarks() {
     cancelRef.current = true;
+    setPauseRequested(true);
+    try { await api.stopGeneration(); } catch { /* The queue still pauses between trials. */ }
+  }
+
+  function rowsForJob(job: SavedBenchmarkJob) {
+    const rows = recoverInterruptedBenchmarkRows(job.results).map(restoreResult).filter((row): row is BenchmarkResult => !!row);
+    if (rows.length !== job.results.length) throw new Error("This saved run contains tests unavailable in this app version.");
+    return rows;
+  }
+
+  async function archiveFinishedJob(job: SavedBenchmarkJob, rows: BenchmarkResult[], priorHistory = history, savedRecords = records) {
+    const summary = makeHistoryRun(rows);
+    const entry = summary ? { ...summary, id: `benchmark-${job.id}`, startedAt: job.createdAt, finishedAt: job.updatedAt } : null;
+    const nextHistory = entry ? [entry, ...priorHistory.filter(run => run.id !== entry.id)].slice(0, 30) : priorHistory;
+    await persistBenchmarkData({ version: 1, results: rows.map(serializeResult), history: nextHistory, records: savedRecords });
+    setHistory(nextHistory);
+    const revision = await api.archiveBenchmarkJob(job.id, job.revision);
+    setSavedJob({ ...job, status: "archived", revision });
+  }
+
+  async function resumeSavedRun() {
+    if (!savedJob || running || runLock.current) return;
+    if (savedJob.status === "completed" || savedJob.status === "cancelled") {
+      runLock.current = true; setRunning(true);
+      setActivity({ label: "Saving results to history", finishing: true });
+      try { await archiveFinishedJob(savedJob, rowsForJob(savedJob)); }
+      catch (error) { setRunNotice(`The results are checkpointed, but could not be added to history: ${String(error)}`); }
+      finally { setActivity(null); runLock.current = false; setRunning(false); }
+      return;
+    }
+    if (savedJob.plan.suiteVersion !== BENCHMARK_SUITE_VERSION) {
+      setRunNotice("The benchmark test suite changed. End this saved run and start a new comparison to keep results comparable."); return;
+    }
+    runLock.current = true; cancelRef.current = false; setRunning(true); setRunNotice(null);
+    setActivity({ label: "Opening saved run" });
     try {
-      await api.stopGeneration();
-    } catch {
-      // Queue cancellation still applies even if no backend generation is active.
+      const job = unpackJob(await api.resumeBenchmarkJob<ModelInfo, StoredBenchmarkResult>(savedJob.id, savedJob.revision));
+      await executeSavedRun(job);
+    } catch (error) { setRunNotice(String(error)); setActivity(null); setPauseRequested(false); runLock.current = false; setRunning(false); }
+  }
+
+  async function endSavedRun() {
+    if (!savedJob || running || runLock.current) return;
+    runLock.current = true; setRunning(true); setRunNotice(null);
+    try {
+      setActivity({ label: "Restoring original model and ending run", finishing: true });
+      const job = unpackJob(await api.finishBenchmarkJob<ModelInfo, StoredBenchmarkResult>(savedJob.id, savedJob.revision, "cancelled"));
+      setSavedJob(job);
+      const rows = rowsForJob(job); setResults(rows);
+      await archiveFinishedJob(job, rows);
+    } catch (error) { setRunNotice(`Could not end the saved run: ${String(error)}`); }
+    finally { setActivity(null); runLock.current = false; setRunning(false); }
+  }
+
+  async function runBenchmarks(qualityCheck: "quick" | "advanced" | null = null) {
+    if (settingsLock.current || selectedModelObjects.length === 0 || running || runLock.current || queuePlan || (!qualityCheck && plannedRunCount === 0)) return;
+    runLock.current = true; cancelRef.current = false; setRunning(true); setRunNotice(null);
+    setActivity({ label: qualityCheck === "advanced" ? "Preparing advanced check" : qualityCheck ? "Preparing quality check" : "Preparing benchmark queue" });
+    try {
+      const options = qualityCheck ? {
+        contexts: [Math.min(8192, ...selectedModelObjects.map(model => model.max_context_window ?? 8192))],
+        tests: qualityCheck === "advanced" ? ADVANCED_TESTS : QUALITY_TESTS, samplingIds: ["deterministic"] as BenchmarkSamplingId[],
+        runtimeIds: ["off"] as BenchmarkRuntimeId[], cacheIds: ["f16"] as BenchmarkCacheId[],
+        reasoningEfforts: null, repetitions: 1, warmup: true,
+      } : {
+        contexts: selectedContextLengths, tests: selectedTestObjects, samplingIds: selectedSamplingIds,
+        runtimeIds: selectedRuntimeIds, cacheIds: cacheOptions, reasoningEfforts: selectedReasoningEfforts, repetitions, warmup,
+      };
+      const plan = buildBenchmarkRunPlan({ ...options, runKey: crypto.randomUUID(),
+        models: selectedModelObjects.map(model => ({ ...model, reasoning_effort_levels: !qualityCheck && model.filename === loaded ? processStatus?.last_launch_preview?.reasoning_effort_levels : undefined })),
+        tests: options.tests.map(test => ({ ...test, prompt: (context: number) => promptForTest(test, context) })),
+      });
+      const job = unpackJob(await api.createBenchmarkJob<ModelInfo, StoredBenchmarkResult>(plan));
+      await executeSavedRun(job);
+    } catch (error) { setRunNotice(String(error)); setActivity(null); setPauseRequested(false); runLock.current = false; setRunning(false); }
+  }
+
+  async function executeSavedRun(initialJob: SavedBenchmarkJob) {
+    let job = initialJob;
+    setSavedJob(job); setActiveView("results");
+    let runResults = rowsForJob(job);
+    setResults(runResults);
+    const failures = new BenchmarkFailureTracker();
+    for (const row of runResults) {
+      if (row.status === "failed" && row.error && row.cacheId !== "legacy") failures.record({ model: row.model.path,
+        context: row.contextSize, cache: row.cacheId, runtime: row.runtimeId, reasoningEffort: row.reasoningEffort, vision: row.test.execution === "vision",
+        sampling: row.samplingId, test: row.test.id }, row.error);
+    }
+    const upsert = (row: BenchmarkResult) => {
+      runResults = runResults.some(result => result.id === row.id) ? runResults.map(result => result.id === row.id ? row : result) : [...runResults, row];
+      setResults(runResults);
+    };
+    const checkpoint = async (row: BenchmarkResult) => {
+      job = { ...job, revision: await api.saveBenchmarkJobProgress(job.id, job.revision, serializeResult(row)) };
+    };
+    const notices: string[] = [];
+    const plannedCases = new Map<number, Set<BenchmarkKind>>();
+    for (const trial of job.plan.trials) {
+      const cases = plannedCases.get(trial.modelIndex) ?? new Set<BenchmarkKind>();
+      cases.add(job.plan.inputs[trial.inputIndex].testId as BenchmarkKind);
+      plannedCases.set(trial.modelIndex, cases);
+    }
+    let paused = false;
+    try {
+      for (const trial of remainingBenchmarkTrials(job.plan, runResults)) {
+        if (cancelRef.current) { paused = true; break; }
+        const model = job.plan.models[trial.modelIndex];
+        const input = job.plan.inputs[trial.inputIndex];
+        const test = TESTS.find(test => test.id === input.testId);
+        if (!test) throw new Error(`Saved benchmark test is unavailable: ${input.testId}`);
+        const sampling = job.plan.samplings[trial.samplingIndex];
+        const runtime = job.plan.runtimes[trial.runtimeIndex];
+        const expectedTestIds = [...(plannedCases.get(trial.modelIndex) ?? [])];
+        const startedAt = new Date().toISOString();
+        const base: BenchmarkResult = { id: trial.id, model, test, contextSize: input.contextSize,
+          samplingId: sampling.id, runtimeId: runtime.id, cacheId: trial.cacheId, reasoningEffort: trial.reasoningEffort,
+          repetition: trial.repetition, repetitions: trial.repetitions, expectedTestIds,
+          status: "running", stats: null, score: null, passed: null, advice: [], error: null, reliability: null, startedAt, finishedAt: null };
+        const configuration = { model: model.path, context: input.contextSize, cache: trial.cacheId, runtime: runtime.id, reasoningEffort: trial.reasoningEffort,
+          vision: input.execution === "vision", sampling: sampling.id, test: test.id };
+        const activeTrial = { id: trial.id, model: modelLabel(model), test: test.name, startedAt: Date.parse(startedAt),
+          settings: `${input.contextSize.toLocaleString()} ctx · ${trial.cacheId} · ${runtime.label} · ${sampling.label} · ${QUALITY_TEST_IDS.has(test.id) ? "Model reasoning" : effortLabel(trial.reasoningEffort)} · Repeat ${trial.repetition}/${trial.repetitions}` };
+        const skipReason = failures.reason(configuration);
+        if (skipReason) {
+          const skipped = { ...base, status: "skipped" as RunStatus, error: `Not run after an earlier failure: ${skipReason.split(/\r?\n/)[0]}`, finishedAt: startedAt };
+          setActivity({ label: "Saving skipped trial", trial: activeTrial });
+          const result = { ...skipped, reliability: resultReliabilityGate(skipped) };
+          await checkpoint(result);
+          upsert(result);
+          continue;
+        }
+        const active = { ...base, reliability: resultReliabilityGate(base) };
+        setActivity({ label: "Preparing trial", trial: activeTrial });
+        upsert(active);
+        await checkpoint(active);
+        if (cancelRef.current) { paused = true; break; }
+        let result: BenchmarkResult;
+        try {
+          const request = { modelName: model.path, contextSize: input.contextSize, temperature: sampling.temperature,
+            topP: sampling.topP, topK: sampling.topK, minP: sampling.minP, presencePenalty: sampling.presencePenalty,
+            repeatPenalty: sampling.repeatPenalty, seed: sampling.seed, specType: runtime.specType,
+            specDraftNMax: runtime.specDraftNMax, kvCachePrecision: trial.cacheId, reasoningEffort: trial.reasoningEffort, warmup: job.plan.warmup,
+            advancedCase: ADVANCED_BENCHMARK_CASES.find(candidate => candidate.id === test.id)?.id,
+            benchmarkJobId: job.id, benchmarkJobRevision: job.revision, benchmarkTrialId: trial.id };
+          setActivity({ label: "Starting benchmark test", trial: activeTrial, awaitingBackend: true });
+          const onProgress = (stage: api.BenchmarkStage) => setActivity(previous => previous?.awaitingBackend && previous.trial?.id === trial.id
+            ? { ...previous, label: benchmarkStageLabel(stage) } : previous);
+          const stats = input.execution === "agent-tool-loop" ? await api.runAgentToolLoop(request, onProgress)
+            : await api.runModelTest({ ...request, prompt: input.prompt, maxTokens: input.maxTokens, vision: input.execution === "vision", qualityCheck: QUALITY_TEST_IDS.has(test.id) }, onProgress);
+          if (QUALITY_TEST_IDS.has(test.id) && stats.output_limit_reached) {
+            result = { ...active, status: "skipped", stats, finishedAt: new Date().toISOString(),
+              advice: ["Reply reached the output limit before completion. Trial left unscored."] };
+          } else {
+            const scored = test.score(stats);
+            const scoredResult = { ...active, status: scored.passed ? "passed" as RunStatus : "failed" as RunStatus,
+              stats, score: scored.score, passed: scored.passed, finishedAt: new Date().toISOString() };
+            const reliability = resultReliabilityGate(scoredResult);
+            const notes = stats.output_retries ? [`Recovered a cut-off reply with ${stats.output_retries} output-budget ${stats.output_retries === 1 ? "retry" : "retries"}.`] : [];
+            result = { ...scoredResult, reliability, advice: [...notes, scored.note, ...buildAdvice(model, test, stats, scored.passed, null, reliability)] };
+          }
+        } catch (error) {
+          const message = String(error);
+          paused = cancelRef.current || /cancel/i.test(message);
+          if (!paused) failures.record(configuration, message);
+          const failed = { ...active, status: paused ? "cancelled" as RunStatus : /Unsupported reasoning effort/i.test(message) ? "skipped" as RunStatus : "failed" as RunStatus,
+            error: paused ? null : message, finishedAt: new Date().toISOString() };
+          const reliability = resultReliabilityGate(failed);
+          result = { ...failed, reliability, advice: paused ? ["Paused; this interrupted trial will be retried on resume."] : buildAdvice(model, test, null, false, message, reliability) };
+        }
+        setActivity({ label: "Saving trial result", trial: activeTrial });
+        await checkpoint(result);
+        upsert(result);
+        if (paused) break;
+      }
+    } catch (error) {
+      paused = true;
+      notices.push(`Benchmark paused to protect its saved progress: ${String(error)}`);
+    } finally {
+      paused ||= cancelRef.current;
+      setActivity({ label: "Restoring original model", finishing: true });
+      try {
+        job = unpackJob(await api.finishBenchmarkJob<ModelInfo, StoredBenchmarkResult>(job.id, job.revision, paused ? "paused" : "completed"));
+        setSavedJob(job);
+        runResults = rowsForJob(job); setResults(runResults);
+        if (job.status === "completed") {
+          setActivity({ label: "Saving results to history", finishing: true });
+          await archiveFinishedJob(job, runResults);
+        }
+        else notices.push("Benchmark paused. Completed trials are saved; Resume continues the remaining queue.");
+      } catch (error) {
+        notices.push(`The checkpoint is retained. Reopen Benchmarks to recover or restore the run: ${String(error)}`);
+        try { const latest = await api.loadBenchmarkJob<ModelInfo, StoredBenchmarkResult>(); if (latest) setSavedJob(unpackJob(latest)); } catch { /* Keep the last known run visible. */ }
+      }
+      setRunNotice(notices.length ? notices.join(" ") : "Benchmark completed and saved. The original runtime has been restored.");
+      setActivity(null); setPauseRequested(false); cancelRef.current = false; runLock.current = false; setRunning(false);
     }
   }
 
-  async function runBenchmarks() {
-    if (selectedModelObjects.length === 0 || selectedTestObjects.length === 0 || selectedContextLengths.length === 0 || selectedSamplingOptions.length === 0 || plannedRunCount === 0 || running) return;
-    cancelRef.current = false;
-    setRunning(true);
-    setResults([]);
-    setActiveView("results");
-    let runResults: BenchmarkResult[] = [];
-    const upsertRunResult = (next: BenchmarkResult) => {
-      runResults = runResults.some((result) => result.id === next.id)
-        ? runResults.map((result) => result.id === next.id ? next : result)
-        : [...runResults, next];
-    };
+  async function saveTunedDefault(resultId: string) {
+    const result = results.find(row => row.id === resultId);
+    if (!result?.stats || result.cacheId === "legacy") return;
     try {
-      for (const model of selectedModelObjects) {
-        const maxContext = model.max_context_window ?? Math.max(...selectedContextLengths, defaultContext(model));
-        const modelContexts = Array.from(new Set(selectedContextLengths.map((requestedContext) => Math.max(512, Math.min(requestedContext, maxContext))))).sort((a, b) => b - a);
-        for (const runContext of modelContexts) {
-          const runtimeCandidates = selectedRuntimeCandidates(selectedRuntimeIds, model);
-          for (const runtime of runtimeCandidates) {
-            for (const sampling of selectedSamplingOptions) {
-              for (const test of selectedTestObjects) {
-            const id = `${Date.now()}-${model.filename}-${runContext}-${runtime.id}-${sampling.id}-${test.id}`;
-            if (cancelRef.current) {
-              const cancelledBase = { id, model, test, contextSize: runContext, samplingId: sampling.id, runtimeId: runtime.id, status: "cancelled" as RunStatus, stats: null, score: null, passed: null, advice: ["Benchmark was cancelled before this test started."], error: null, reliability: null, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString() };
-              const cancelledResult = { ...cancelledBase, reliability: resultReliabilityGate(cancelledBase) };
-              upsertRunResult(cancelledResult);
-              setResults((currentResults) => [...currentResults, cancelledResult]);
-              continue;
-            }
-            setCurrent(`${modelLabel(model)} / ${runContext.toLocaleString()} ctx / ${runtime.label} / ${sampling.label} / ${test.name}`);
-            const startedAt = new Date().toISOString();
-            const runningBase = { id, model, test, contextSize: runContext, samplingId: sampling.id, runtimeId: runtime.id, status: "running" as RunStatus, stats: null, score: null, passed: null, advice: [], error: null, reliability: null, startedAt, finishedAt: null };
-            const runningResult = { ...runningBase, reliability: resultReliabilityGate(runningBase) };
-            upsertRunResult(runningResult);
-            setResults((currentResults) => [...currentResults, runningResult]);
-            try {
-              const request = {
-                modelName: model.filename,
-                contextSize: runContext,
-                temperature: sampling.temperature,
-                topP: sampling.topP,
-                topK: sampling.topK,
-                minP: sampling.minP,
-                presencePenalty: sampling.presencePenalty,
-                repeatPenalty: sampling.repeatPenalty,
-                seed: sampling.seed,
-                specType: runtime.specType,
-                specDraftNMax: runtime.specDraftNMax,
-              };
-              const stats = test.execution === "agent-tool-loop"
-                ? await api.runAgentToolLoop(request)
-                : await api.runModelTest({
-                    ...request,
-                    prompt: promptForTest(test, runContext),
-                    maxTokens: test.maxTokens,
-                  });
-              const scored = test.score(stats);
-              const finishedBase = { ...runningResult, status: scored.passed ? "passed" as RunStatus : "failed" as RunStatus, stats, score: scored.score, passed: scored.passed, advice: [], finishedAt: new Date().toISOString() };
-              const reliability = resultReliabilityGate(finishedBase);
-              const advice = buildAdvice(model, test, stats, scored.passed, null, reliability);
-              const finishedResult = { ...finishedBase, reliability, advice: [scored.note, ...advice] };
-              upsertRunResult(finishedResult);
-              setResults((currentResults) =>
-                currentResults.map((result) =>
-                  result.id === id
-                    ? finishedResult
-                    : result
-                )
-              );
-            } catch (error) {
-              const message = String(error);
-              const wasCancelled = cancelRef.current || /cancel/i.test(message);
-              const failedBase = {
-                ...runningResult,
-                status: wasCancelled ? "cancelled" as RunStatus : "failed" as RunStatus,
-                error: wasCancelled ? null : message,
-                advice: [],
-                finishedAt: new Date().toISOString(),
-              };
-              const reliability = resultReliabilityGate(failedBase);
-              const failedResult = {
-                ...failedBase,
-                reliability,
-                advice: wasCancelled ? ["Benchmark generation was cancelled."] : buildAdvice(model, test, null, false, message, reliability),
-              };
-              upsertRunResult(failedResult);
-              setResults((currentResults) =>
-                currentResults.map((result) =>
-                  result.id === id
-                    ? failedResult
-                    : result
-                )
-              );
-            }
-              }
-            }
-          }
+      const prefs = await api.getModelLaunchPreferences(result.model.filename);
+      const remembered = (prefs.remembered_config ?? {}) as { config?: Record<string, unknown>; runtime?: api.LoadModelOptions };
+      const sampler = BENCHMARK_SAMPLING_CANDIDATES.find(candidate => candidate.id === result.samplingId)!;
+      const runtime = result.stats.runtime;
+      const extraArgs = replaceSamplingArgs(remembered.runtime?.extraArgs ?? parseCliArgs(String(remembered.config?.extraArgs ?? "")), sampler);
+      const patch = {
+        ...(result.reasoningEffort ? { reasoningEffort: result.reasoningEffort, reasoningMode: result.reasoningEffort === "none" ? "off" : "on" } : {}),
+        contextSize: result.contextSize, kvCachePrecision: result.cacheId,
+        kvCacheTypeK: result.cacheId, kvCacheTypeV: result.cacheId,
+        specType: runtime.spec_type || "off", specDraftNMax: runtime.spec_draft_n_max,
+        draftModelPath: "", draftMaxTokens: 0, draftMinTokens: 0, draftPMin: 0,
+      };
+      await api.setModelRememberedLaunchConfig(result.model.filename, {
+        version: 4,
+        config: { ...remembered.config, ...patch, speculativeEnabled: runtime.spec_draft_n_max > 0,
+          extraArgs: extraArgs.map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(" ") },
+        runtime: { ...remembered.runtime, ...patch, extraArgs },
+      });
+      setRunNotice(`Saved tested cache, MTP, context, reasoning effort and sampling settings for ${modelLabel(result.model)}.`);
+    } catch (error) { setRunNotice(`Could not save model defaults: ${String(error)}`); }
+  }
+
+  async function applyBenchmarkSettings(launch: BenchmarkLaunch, action: "save" | "load") {
+    if (settingsLock.current || action === "load" && (runLock.current || queuePlan || checkingRetrieval)) return;
+    settingsLock.current = true;
+    setApplyingSettings(true);
+    try {
+      if (action === "save") {
+        await api.saveNamedModelLaunchConfig(launch.modelName, namedConfigFromBenchmark(launch));
+        setRunNotice(`Saved “${launch.profileName}” under ${launch.modelName} in Models.`);
+      } else {
+        const status = await api.getProcessStatus();
+        if (status.active_generation || status.active_requests || status.queued_requests) {
+          setRunNotice("Wait for the current generation to finish before loading benchmark settings.");
+          return;
         }
+        setRunNotice(`Loading ${launch.profileName}…`);
+        await api.loadModel(launch.modelName, { ...launch.options, forceReload: true });
+        setRunNotice(`Loaded ${launch.profileName} using the installed runtime.`);
       }
+    } catch (error) {
+      setRunNotice(`Could not ${action} benchmark settings. ${String(error)}`);
     } finally {
-      setRunning(false);
-      setCurrent(null);
-      cancelRef.current = false;
-      const historyRun = makeHistoryRun(runResults);
-      if (historyRun) {
-        setHistory((current) => [historyRun, ...current].slice(0, 30));
-      }
+      settingsLock.current = false;
+      setApplyingSettings(false);
     }
+  }
+
+  function renderSettingActions(launch?: BenchmarkLaunch, unavailable = "These launch settings are unavailable in this record.") {
+    if (!launch) return <p className="mt-2">{unavailable}</p>;
+    if (!models.some(model => model.filename === launch.modelName)) return <p className="mt-2">Install {launch.modelName} to use these settings.</p>;
+    return (
+      <div className="ib-record-actions">
+        <button type="button" className="ib-button px-3 py-1.5 text-xs" disabled={applyingSettings} onClick={() => void applyBenchmarkSettings(launch, "save")}>Save to profile</button>
+        <button type="button" className="ib-button ib-button-primary px-3 py-1.5 text-xs" title="Load this model and configuration using the installed runtime"
+          disabled={applyingSettings || running || checkingRetrieval || !!queuePlan || !!processStatus?.active_generation}
+          onClick={() => void applyBenchmarkSettings(launch, "load")}>Load settings</button>
+      </div>
+    );
   }
 
   return (
@@ -1202,11 +1568,13 @@ export function BenchmarkPanel({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-2xl font-semibold">Benchmark</h2>
-            <p className="mt-1 text-sm" style={{ color: "var(--text-2)" }}>Compare models and runtime/sampling settings with repeatable quality tests and an executed agent tool loop.</p>
+            <p className="mt-1 text-sm" style={{ color: "var(--text-2)" }}>Compare model speed, answer quality and runtime settings.</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <button onClick={() => void runBenchmarks()} disabled={running || plannedRunCount === 0} className="ib-button ib-button-primary h-9 px-4 text-sm disabled:opacity-50">{running ? "Running..." : `Run ${plannedRunCount} test${plannedRunCount === 1 ? "" : "s"}`}</button>
-            <button onClick={() => void cancelBenchmarks()} disabled={!running} className="rounded px-4 py-2 text-sm font-medium disabled:opacity-40" style={{ background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.24)", color: "#f87171" }}>Cancel</button>
+            <button onClick={() => void runBenchmarks()} disabled={applyingSettings || running || checkingRetrieval || !storeReady || plannedRunCount === 0 || !!savedJob && savedJob.status !== "archived"} className="ib-button ib-button-primary h-9 px-4 text-sm disabled:opacity-50">{running ? "Running..." : `Run ${plannedRunCount} test${plannedRunCount === 1 ? "" : "s"}`}</button>
+            <button onClick={() => void runBenchmarks("quick")} disabled={applyingSettings || running || checkingRetrieval || !storeReady || !selectedModelObjects.length || !!queuePlan} className="ib-button h-9 px-3 text-sm disabled:opacity-40" title="Ask each selected model 12 questions using a shared context and deterministic settings">Run quality check</button>
+            <button onClick={() => void runBenchmarks("advanced")} disabled={applyingSettings || running || checkingRetrieval || !storeReady || !selectedModelObjects.length || !!queuePlan} className="ib-button h-9 px-3 text-sm disabled:opacity-40" title="Run executable coding tests and verified multi-step tool workflows">Run advanced check</button>
+            <button onClick={() => void cancelBenchmarks()} disabled={!running || pauseRequested || activity?.finishing} className="rounded px-4 py-2 text-sm font-medium disabled:opacity-40" style={{ background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.24)", color: "#f87171" }}>Pause</button>
             <button onClick={() => downloadText("inferencebridge-benchmark.json", JSON.stringify(results, null, 2), "application/json")} disabled={results.length === 0} className="rounded px-3 py-2 text-sm disabled:opacity-40" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}>Export JSON</button>
             <button onClick={() => downloadText("inferencebridge-benchmark.csv", toCsv(results), "text/csv")} disabled={results.length === 0} className="rounded px-3 py-2 text-sm disabled:opacity-40" style={{ background: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--text-1)" }}>Export CSV</button>
             {pendingDeletion?.scope === "all" ? (
@@ -1220,20 +1588,21 @@ export function BenchmarkPanel({
                 type="button"
                 onClick={() => requestDeletion({ scope: "all" })}
                 disabled={running || (results.length === 0 && history.length === 0)}
-                title="Clear current results and saved run history. Saved presets are kept."
+                title="Clear current results and saved run history"
                 className="rounded px-3 py-2 text-sm disabled:opacity-40"
                 style={{ background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.22)", color: "#f87171" }}
               >
-                Clear all data
+                Clear runs
               </button>
             )}
           </div>
         </div>
         <div className="mt-4 flex flex-wrap gap-2">
-          {(["setup", "results", "summary"] as BenchmarkView[]).map((view) => (
+          {(["setup", "results", "summary", "records"] as BenchmarkView[]).map((view) => (
             <button
               key={view}
               onClick={() => setActiveView(view)}
+              aria-pressed={activeView === view}
               className="rounded px-3 py-1.5 text-xs font-semibold"
               style={{
                 background: activeView === view ? "rgba(255,255,255,0.10)" : "var(--surface-2)",
@@ -1241,13 +1610,24 @@ export function BenchmarkPanel({
                 color: activeView === view ? "var(--text-0)" : "var(--text-1)",
               }}
             >
-              {view === "setup" ? "Setup" : view === "results" ? `Results ${results.length}` : "Summary"}
+              {view === "setup" ? "Setup" : view === "results" ? `Results ${results.length}` : view === "summary" ? "Summary" : "Details"}
             </button>
           ))}
         </div>
-        {current && <div className="mt-3 rounded-lg px-3 py-2 text-xs" style={{ background: "rgba(255,255,255,0.06)", border: "1px solid var(--border)", color: "var(--text-0)" }}>Running {current}</div>}
+        {(activity || queuePlan) && <BenchmarkRunProgress
+          activity={activity ?? { label: savedJob?.status === "completed" || savedJob?.status === "cancelled" ? "Ready to save to history" : "Ready to resume" }}
+          total={queuePlan?.trials.length ?? 0}
+          {...(queuePlan ? runCounts : { passed: 0, failed: 0, skipped: 0 })}
+          pauseRequested={pauseRequested}
+        />}
       </div>
 
+      {runNotice && <div role="status" className="shrink-0 border-b px-4 py-2 text-xs" style={{ borderColor: "var(--border)", color: "var(--text-1)" }}>{runNotice}</div>}
+      {savedJob && savedJob.status !== "archived" && !running && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
+        <div><strong>Saved benchmark</strong><div className="mt-1" style={{ color: "var(--text-2)" }}>{new Date(savedJob.createdAt).toLocaleString()} · {savedJob.plan.models.map(modelLabel).join(", ")}</div></div>
+        <div className="flex gap-2"><button className="ib-button ib-button-primary px-3 py-2 disabled:opacity-40" disabled={running || checkingRetrieval || !storeReady} onClick={() => void resumeSavedRun()}>{savedJob.status === "completed" || savedJob.status === "cancelled" ? "Finish saving run" : "Resume saved run"}</button>
+        <button className="ib-button px-3 py-2 disabled:opacity-40" disabled={running || !storeReady || savedJob.status === "completed" || savedJob.status === "cancelled"} onClick={() => void endSavedRun()}>End run</button></div>
+      </div>}
       <div className={`grid min-h-0 flex-1 gap-0 overflow-hidden ${activeView === "setup" ? "grid-cols-[320px_minmax(0,1fr)]" : activeView === "results" ? "grid-cols-[minmax(0,1fr)_340px]" : "grid-cols-1"}`}>
         {activeView === "setup" && <aside className="ib-scroll-region min-h-0 overflow-y-auto border-r p-4" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
           <div className="mb-3 flex items-center justify-between">
@@ -1365,7 +1745,7 @@ export function BenchmarkPanel({
                   </div>
                   <div>
                     <div className="text-xs" style={{ color: "var(--text-1)" }}>Runtime candidates</div>
-                    <div className="mt-1 text-[10px]" style={{ color: "var(--text-2)" }}>Select MTP off and MTP x2 to compare the same model without and with speculation. Auto may already enable MTP x2.</div>
+                    <div className="mt-1 text-[10px]" style={{ color: "var(--text-2)" }}>Compare off and MTP x1–x4 on the same GGUF. Auto uses detected defaults; it can duplicate an explicit MTP candidate.</div>
                     <div className="mt-1 grid grid-cols-2 gap-2">
                       {BENCHMARK_RUNTIME_CANDIDATES.map((candidate) => (
                         <label key={candidate.id} className="flex cursor-pointer items-start gap-2 rounded px-2 py-2" style={{ background: selectedRuntimeIds.includes(candidate.id) ? "rgba(255,255,255,0.08)" : "var(--surface-2)", border: "1px solid var(--border)" }}>
@@ -1379,7 +1759,21 @@ export function BenchmarkPanel({
                     </div>
                   </div>
                 </div>
-                <div className="mt-3 rounded-lg px-3 py-2 text-xs" style={{ background: "rgba(255,255,255,0.05)", border: "1px solid var(--border)", color: "var(--text-1)" }}>{plannedRunCount} total combinations. Each result records the sampling values and actual launch arguments.</div>
+                <div className="mt-3">
+                  <div className="text-xs" style={{ color: "var(--text-1)" }}>Cache precision candidates</div>
+                  <div className="mt-2 flex flex-wrap gap-2">{BENCHMARK_CACHE_CANDIDATES.map(candidate => <label key={candidate.id} className="flex items-center gap-2 rounded border px-2 py-2 text-xs" style={{ borderColor: "var(--border)" }}>
+                    <input type="checkbox" checked={selectedCacheIds.includes(candidate.id)} disabled={candidate.id === "f8_e4m3" && fp8Available === false} onChange={() => setSelectedCacheIds(current => current.includes(candidate.id) ? current.filter(id => id !== candidate.id) : [...current, candidate.id])} />{candidate.label}
+                  </label>)}</div>
+                  <p className="mt-1 text-[10px]" style={{ color: "var(--text-2)" }}>Each precision is applied to both K and V. After a load failure or crash, remaining trials for that configuration are skipped. Request timeouts skip repeats of that case; other cases and smaller contexts continue. Quality failures remain measured.</p>
+                  <label className="mt-3 flex items-center justify-between gap-3 text-xs">Measured trials per test<input aria-label="Benchmark repetitions" type="number" min={1} max={10} value={repetitions} onChange={event => setRepetitions(Math.max(1, Math.min(10, Math.floor(Number(event.target.value) || 1))))} className="ib-field w-20" /></label>
+                  <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={warmup} onChange={event => setWarmup(event.target.checked)} />Warm up each newly loaded configuration</label>
+                  <fieldset className="mt-3"><legend className="text-xs font-semibold">Reasoning efforts</legend>
+                    <div className="mt-2 flex flex-wrap gap-3">{REASONING_EFFORTS.map(effort => <label key={effort} className="flex items-center gap-1 text-xs"><input type="checkbox" checked={selectedReasoningEfforts.includes(effort)} onChange={() => setSelectedReasoningEfforts(current => current.includes(effort) ? current.filter(value => value !== effort) : [...current, effort])} />{effort}</label>)}</div>
+                    <p className="mt-1 text-[11px] text-[var(--text-2)]">Native template levels only. Unsupported choices are omitted when known or skipped after loading. Non-reasoning models get one None baseline. Each test's output limit includes reasoning.</p>
+                  </fieldset>
+                  <button type="button" className="ib-button mt-3 px-3 py-2 text-xs" onClick={selectFullComparison}>Full model comparison · 8K / 16K / 32K</button>
+                </div>
+                <div className="mt-3 rounded-lg px-3 py-2 text-xs" style={{ background: "rgba(255,255,255,0.05)", border: "1px solid var(--border)", color: "var(--text-1)" }}>Up to {plannedRunCount.toLocaleString()} measured trials, including {repetitions} repetitions, before failure skips. Full comparison selects every cache, MTP off/×1–×4, all three samplers, supported reasoning efforts and 8K/16K/32K. MTP and vision cases are included only for models with the matching capabilities. Warm-up is excluded from timings; prompt reuse is disabled. The original model and launch settings are restored after the run.{plannedRunCount > 500 ? " A full sweep can take several hours; deselect candidates or load a smaller preset for a shorter comparison." : ""}</div>
                 <div className="mt-4 rounded px-3 py-2 text-xs" style={{ background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.18)", color: "#fde68a" }}>Generation tok/s is the LM Studio-style chat speed. Prompt eval tok/s is how fast the model reads input context. Requested context is a load target; actual prompt tokens come from llama-server.</div>
               </div>
               <div className="rounded p-4" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
@@ -1408,6 +1802,15 @@ export function BenchmarkPanel({
                   ))}
                 </div>
               </div>
+              <section className="rounded border p-4" style={{ background: "var(--surface-1)", borderColor: "var(--border)" }}>
+                <h3 className="text-sm font-semibold">Embedding and reranker check</h3>
+                <p className="mt-1 text-xs" style={{ color: "var(--text-2)" }}>Checks the configured retrieval models separately from chat-model tuning: vector speed, finite values, relevance and reranker discrimination.</p>
+                <button type="button" className="ib-button mt-3 px-3 py-2 text-xs disabled:opacity-40" disabled={running || checkingRetrieval} onClick={() => {
+                  setCheckingRetrieval(true); setRunNotice(null);
+                  void api.benchmarkKnowledgeRuntime().then(setRetrievalReport).catch(error => setRunNotice(String(error))).finally(() => setCheckingRetrieval(false));
+                }}>{checkingRetrieval ? "Checking retrieval…" : "Check retrieval runtime"}</button>
+                {retrievalReport && <div className="mt-3 text-xs"><div className="font-semibold">{retrievalReport.passed ? "Passed" : "Failed"} · {retrievalReport.backend}</div><div className="mt-1">{retrievalReport.vectors_per_second.toFixed(1)} vectors/s · {retrievalReport.dimensions} dimensions · embedding {fmtMs(retrievalReport.elapsed_ms)} · reranker {fmtMs(retrievalReport.reranker_elapsed_ms)}</div><div className="mt-1">{retrievalReport.recommendation}</div><button type="button" className="mt-2 underline" onClick={() => downloadText("inferencebridge-retrieval-benchmark.json", JSON.stringify(retrievalReport, null, 2), "application/json")}>Export report</button></div>}
+              </section>
             </div>
           </div>}
 
@@ -1461,11 +1864,14 @@ export function BenchmarkPanel({
                       <Fragment key={result.id}>
                         <tr onClick={() => toggleResult(result.id)} style={{ borderTop: "1px solid var(--border)", cursor: "pointer" }}>
                           <td className="max-w-[220px] truncate px-3 py-2">{modelLabel(result.model)}<div style={{ color: "var(--text-2)" }}>{result.model.quant ?? "-"} / {result.model.size_gb.toFixed(1)} GB</div></td>
-                          <td className="min-w-[130px] px-3 py-2">{BENCHMARK_SAMPLING_CANDIDATES.find((candidate) => candidate.id === result.samplingId)?.label ?? result.samplingId}<div style={{ color: "var(--text-2)" }}>{BENCHMARK_RUNTIME_CANDIDATES.find((candidate) => candidate.id === result.runtimeId)?.label ?? result.runtimeId}</div></td>
+                          <td className="min-w-[130px] px-3 py-2">{BENCHMARK_SAMPLING_CANDIDATES.find((candidate) => candidate.id === result.samplingId)?.label ?? result.samplingId}<div style={{ color: "var(--text-2)" }}>{BENCHMARK_RUNTIME_CANDIDATES.find((candidate) => candidate.id === result.runtimeId)?.label ?? result.runtimeId} · {result.cacheId} · {effortLabel(result.reasoningEffort)}</div><div className="text-[10px]">Trial {result.repetition}/{result.repetitions}</div></td>
                           <td className="px-3 py-2">{result.contextSize.toLocaleString()}</td>
                           <td className="px-3 py-2">{result.stats?.prompt_tokens?.toLocaleString() ?? "-"}</td>
-                          <td className="px-3 py-2">{result.test.name}<div style={{ color: "var(--text-2)" }}>{expanded ? "Hide details" : "Show output"}</div></td>
-                          <td className="px-3 py-2" style={{ color: statusColor }}>{result.status}</td>
+                          <td className="px-3 py-2">
+                            <button type="button" className="ib-record-trial-link" onClick={event => { event.stopPropagation(); viewRunDetails("current", result.id); }}>{result.test.name}</button>
+                            <div style={{ color: "var(--text-2)" }}>{expanded ? "Hide output" : "Show output"}</div>
+                          </td>
+                          <td className="px-3 py-2" style={{ color: statusColor }}>{band === "Incomplete" ? "incomplete" : result.status}</td>
                           <td className="min-w-[96px] px-3 py-2">
                             <span className="rounded px-2 py-0.5 text-[11px] font-semibold" style={{ background: `${qualityColor(band)}22`, border: `1px solid ${qualityColor(band)}44`, color: qualityColor(band) }}>{band}</span>
                           </td>
@@ -1536,6 +1942,8 @@ export function BenchmarkPanel({
                                 <span>Runtime {result.stats?.runtime?.spec_type || result.runtimeId}{result.stats?.runtime?.spec_draft_n_max ? ` x${result.stats.runtime.spec_draft_n_max}` : ""}</span>
                                 {result.reliability && <span>Reliability {result.reliability.band} {Math.round(result.reliability.score * 100)}%</span>}
                               </div>
+                              {result.stats && <div className="mt-3"><TokenStatsPanel metrics={{ ...result.stats, time_to_first_token_ms: result.stats.ttft_ms }} /></div>}
+                              {result.stats && <div className="mt-2 text-[10px]" style={{ color: "var(--text-2)" }}>Actual context {result.stats.runtime?.actual_context_size ?? result.stats.context_size} · K {result.stats.runtime?.cache_type_k ?? "unrecorded"} / V {result.stats.runtime?.cache_type_v ?? "unrecorded"} · llama.cpp {result.stats.runtime?.backend_version ?? "unrecorded"} · warm-up {result.stats.runtime?.warmup_performed ? "performed" : "not performed / runtime reused"} · Whole-GPU VRAM sampled after this trial: {result.stats.gpu_memory_used_mb?.toLocaleString() ?? "unavailable"} / {result.stats.gpu_memory_total_mb?.toLocaleString() ?? "unavailable"} MiB, including other applications.</div>}
                               {result.reliability && (
                                 <div className="mt-3 rounded px-3 py-2 text-[11px]" style={{ background: `${reliabilityColor(result.reliability.band)}12`, border: `1px solid ${reliabilityColor(result.reliability.band)}30`, color: reliabilityColor(result.reliability.band) }}>
                                   {result.reliability.reasons.join(" ")}
@@ -1564,10 +1972,48 @@ export function BenchmarkPanel({
             </div>
           </div>}
 
+          {activeView === "records" && <div className="ib-records">
+            <label className="ib-record-select">Benchmark run
+              <select value={detailSource === "best" || detailSource === "current" || detailRun ? detailSource : "current"}
+                onChange={event => viewRunDetails(event.target.value)}>
+                <option value="best">Best results</option>
+                <option value="current">Current results · {results.length} trials</option>
+                {history.length > 0 && <optgroup label="Saved runs">{history.map(run => (
+                  <option key={run.id} value={run.id}>{new Date(run.finishedAt).toLocaleString()} · {run.modelLabels.join(", ")} · {run.resultCount} trials</option>
+                ))}</optgroup>}
+              </select>
+            </label>
+            {detailSource === "best"
+              ? <BenchmarkRecords records={records} storeReady={storeReady} renderActions={renderSettingActions} />
+              : <BenchmarkRunDetail key={`${detailSource}:${detailTrialId ?? ""}`} rows={detailRows} initialTrialId={detailTrialId}
+                recordedAt={detailRun?.finishedAt} renderActions={renderSettingActions} />}
+          </div>}
+
           {activeView === "summary" && (
-            <div className="grid gap-4">
-              <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(360px,420px)]">
-                <div className="rounded p-4" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
+            <div className="grid min-w-0 gap-4">
+              <BenchmarkQualityScores scores={qualityScores} />
+              <BenchmarkAdvancedScores scores={advancedScores} />
+              <section className="min-w-0 rounded border p-4" style={{ background: "var(--surface-1)", borderColor: "var(--border)" }} aria-label="Settings comparison per model">
+                <h3 className="text-sm font-semibold">Best tested settings per model and context</h3>
+                <p className="mt-1 text-xs" style={{ color: "var(--text-2)" }}>Complete quality coverage ranks before speed. Generation uses the median of successful chat/decode trials. TTFT uses the selected workload; three or more repeats help reveal noise. Quality checks are heuristic, and speed-only runs cannot establish a safe default.</p>
+                <div className="ib-scroll-region mt-3 min-w-0 overflow-x-auto">
+                  <table className="w-full min-w-[1100px] text-left text-xs"><thead><tr style={{ color: "var(--text-2)" }}>{["Model / context", "Cache / MTP / sampler", "Quality", "Median generation", "Median / p95 first token", "Sampled VRAM", "Trials", ""].map((label, index) => <th key={index} className="px-2 py-2">{label}</th>)}</tr></thead><tbody>
+                    {tuningResults.map((entry, index) => <tr key={entry.key} className="border-t" style={{ borderColor: "var(--border)" }}>
+                      <td className="max-w-[260px] px-2 py-3"><div className="truncate font-semibold">{entry.modelLabel}</div><div>{entry.contextSize.toLocaleString()} ctx {entry.eligible && (index === 0 || tuningResults[index - 1].modelKey !== entry.modelKey || tuningResults[index - 1].contextSize !== entry.contextSize) ? "· Top tested" : ""}</div></td>
+                      <td className="px-2 py-3">{entry.settingsLabel}</td>
+                      <td className="px-2 py-3">{entry.qualityScore == null ? "Speed only" : `${Math.round(entry.qualityScore * 100)}% · ${Math.round(entry.coverage * 100)}% coverage`}<div className="text-[10px]">{entry.errors} failed/cancelled · {entry.skipped} skipped</div></td>
+                      <td className="px-2 py-3">{fmtRate(entry.medianDecode)}<div className="text-[10px]">Range {fmtRate(entry.minDecode)}–{fmtRate(entry.maxDecode)}</div></td>
+                      <td className="px-2 py-3">{fmtMs(entry.medianTtft)} / {fmtMs(entry.p95Ttft)}<div className="text-[10px]">Prefill {fmtRate(entry.medianPrefill)}</div></td>
+                      <td className="px-2 py-3" title="Highest whole-GPU memory sample after a trial. Includes other applications; not a continuous peak measurement.">{entry.maxSampledVram?.toLocaleString() ?? "Unavailable"} MiB</td>
+                      <td className="px-2 py-3">{entry.trials}<div className="text-[10px]">{entry.minimumRepeats < 3 ? "Limited repeats" : `${entry.minimumRepeats}+ per case`}</div></td>
+                      <td className="px-2 py-3"><button type="button" className="ib-button px-2 py-2 text-xs disabled:opacity-40" disabled={running || !entry.eligible || results.find(row => row.id === entry.sampleId)?.cacheId === "legacy"} onClick={() => void saveTunedDefault(entry.sampleId)} title="Save this tested context, cache, MTP and sampler choice as this model’s remembered default. The active runtime is unchanged.">Save model default</button></td>
+                    </tr>)}
+                    {tuningResults.length === 0 && <tr><td colSpan={8} className="p-6 text-center">Run a cache/MTP comparison to see measured settings here.</td></tr>}
+                  </tbody></table>
+                </div>
+              </section>
+              <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(360px,420px)]">
+                <div className="min-w-0 rounded p-4" style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}>
                   <h3 className="text-sm font-semibold">Heuristic quality comparison</h3>
                   <p className="mt-1 text-xs" style={{ color: "var(--text-2)" }}>Same context, sampler and runtime only. Speed tests are separate; missing or errored quality cases count as zero. These checks are not a substitute for reviewed coding and tool-loop tasks.</p>
                   <div className="mt-3 overflow-hidden rounded" style={{ border: "1px solid var(--border)" }}>
@@ -1628,6 +2074,7 @@ export function BenchmarkPanel({
                       </div>
                       <div>{run.passedCount}/{run.resultCount} passed</div>
                       <div className="flex items-center justify-end gap-3">
+                        <button type="button" onClick={() => viewRunDetails(run.id)} className="ib-record-trial-link text-xs">Details</button>
                         <button
                           type="button"
                           onClick={() => restoreHistoryRun(run)}
@@ -1635,7 +2082,7 @@ export function BenchmarkPanel({
                           className="text-xs font-semibold disabled:opacity-40"
                           style={{ color: "#67e8f9", background: "transparent", border: "none", cursor: running ? "not-allowed" : "pointer" }}
                         >
-                          Load
+                          Restore results
                         </button>
                         {pendingDeletion?.scope === "history-run" && pendingDeletion.id === run.id ? (
                           <InlineDeleteConfirmation
@@ -1669,7 +2116,9 @@ export function BenchmarkPanel({
         {activeView === "results" && <aside className="ib-scroll-region min-h-0 overflow-y-auto border-l p-4" style={{ borderColor: "var(--border)", background: "var(--surface-1)" }}>
           <h3 className="text-sm font-semibold">Run Summary</h3>
           <div className="mt-3 grid gap-2">
-            <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}><div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Selected</div><div className="mt-1 text-lg font-semibold">{plannedRunCount} combinations</div><div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>{selectedModelObjects.length} models / {selectedContextLengths.length} ctx / {selectedSamplingOptions.length} sampling / {selectedTestObjects.length} tests</div></div>
+            <BenchmarkQualityScores scores={qualityScores} compact />
+            <BenchmarkAdvancedScores scores={advancedScores} compact />
+            <div data-testid="benchmark-plan-summary" className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}><div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>{queuePlan ? "Saved queue" : "Selected"}</div><div className="mt-1 text-lg font-semibold">{queuePlan?.trials.length ?? plannedRunCount} combinations</div><div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>{queuePlan ? `${queuePlan.models.length} models / ${new Set(queuePlan.inputs.map(input => input.contextSize)).size} ctx / ${queuePlan.samplings.length} sampling / ${new Set(queuePlan.inputs.map(input => input.testId)).size} tests` : `${selectedModelObjects.length} models / ${selectedContextLengths.length} ctx / ${selectedSamplingOptions.length} sampling / ${selectedTestObjects.length} tests`}</div></div>
             <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}><div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Best Decode</div><div className="mt-1 text-lg font-semibold">{fmtRate(bestDecode)}</div><div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>Use Decode Speed rows for the closest chat tok/s comparison.</div></div>
             <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}><div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Best TTFT</div><div className="mt-1 text-lg font-semibold">{fmtMs(bestTtft)}</div><div className="mt-1 text-[11px]" style={{ color: "var(--text-2)" }}>Time to first token from streaming benchmark runs.</div></div>
             <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}><div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Passed</div><div className="mt-1 text-lg font-semibold">{results.filter((result) => result.passed).length} / {results.filter((result) => result.status !== "running").length}</div></div>
@@ -1699,7 +2148,7 @@ export function BenchmarkPanel({
             <div className="rounded p-3" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
               <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--text-2)" }}>Quality</div>
               <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                {(["High", "Medium", "Low", "Failed"] as QualityBand[]).map((band) => (
+                {(["High", "Medium", "Low", "Failed", "Incomplete"] as QualityBand[]).filter(band => band !== "Incomplete" || qualityCounts[band] > 0).map((band) => (
                   <span key={band} className="rounded px-2 py-1 font-semibold" style={{ background: `${qualityColor(band)}18`, border: `1px solid ${qualityColor(band)}33`, color: qualityColor(band) }}>
                     {band} {qualityCounts[band]}
                   </span>

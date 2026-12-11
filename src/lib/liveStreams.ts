@@ -30,8 +30,19 @@ export function isLiveStreamRunningStatus(status: string) {
 }
 
 export function liveStreamHasDelta(stream: LiveStreamSnapshot, delta: LiveStreamDelta) {
-  const key = eventKey(delta);
-  return stream.events.some((event) => eventKey(event) === key);
+  // Events are kept in timestamp order (deltas append in arrival order and
+  // reconciliation sorts), so scan backwards and stop at the first strictly
+  // older event. A new delta is normally checked against one event: O(1)
+  // per delta instead of building up to LIVE_STREAM_EVENT_LIMIT key strings.
+  const { events } = stream;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.timestamp < delta.timestamp) return false;
+    if (event.timestamp === delta.timestamp && event.kind === delta.kind && event.text === delta.text) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function appendLiveStreamDelta(
@@ -47,9 +58,9 @@ export function appendLiveStreamDelta(
         ? stream.raw_output + delta.text
         : stream.raw_output,
     visible_output:
-      delta.kind === "content"
-        ? stream.visible_output + delta.text
-        : stream.visible_output,
+      delta.kind === "content_replace"
+        ? delta.text
+        : delta.kind === "content" ? stream.visible_output + delta.text : stream.visible_output,
     reasoning_output:
       delta.kind === "reasoning"
         ? stream.reasoning_output + delta.text

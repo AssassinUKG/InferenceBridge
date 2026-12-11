@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Brain, ChevronRight } from "lucide-react";
 import { MarkdownContent } from "./MarkdownContent";
 
-export function ReasoningPanel({
+export const ReasoningPanel = memo(function ReasoningPanel({
   reasoning,
   live = false,
   storageKey,
@@ -55,9 +55,15 @@ export function ReasoningPanel({
       </button>
       {open && (
         <div className="max-h-[420px] overflow-y-auto border-t border-white/[0.06] px-3 py-2 text-sm text-[var(--text-1)]">
-          <MarkdownContent content={reasoning} />
+          {live ? (
+            // Live reasoning grows every token; render it as plain text while
+            // streaming and switch to markdown once the reasoning is complete.
+            <div className="whitespace-pre-wrap break-words text-[15px] leading-7 text-[var(--text-0)]">{reasoning}</div>
+          ) : (
+            <MarkdownContent content={reasoning} />
+          )}
         </div>
       )}
     </section>
   );
-}
+});

@@ -1,4 +1,5 @@
-import { Children, isValidElement, useEffect, useMemo, useState } from "react";
+import { Children, createContext, isValidElement, memo, useContext, useEffect, useMemo, useState } from "react";
+import type { Components, Options as ReactMarkdownOptions } from "react-markdown";
 import DOMPurify from "dompurify";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -198,46 +199,66 @@ interface Props {
   onOpenHtml?: (html: string) => void;
 }
 
-export function MarkdownContent({ content, onOpenHtml }: Props) {
+const OpenHtmlContext = createContext<((html: string) => void) | undefined>(undefined);
+
+function ContextCodeBlock({ children }: { children?: React.ReactNode }) {
+  const onOpenHtml = useContext(OpenHtmlContext);
+  return <CodeBlock onOpenHtml={onOpenHtml}>{children}</CodeBlock>;
+}
+
+// Hoisted to module scope so ReactMarkdown sees stable component identities and
+// does not remount CodeBlock/MermaidDiagram/SourceLink on every parent render.
+const REMARK_PLUGINS: ReactMarkdownOptions["remarkPlugins"] = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS: ReactMarkdownOptions["rehypePlugins"] = [[rehypeHighlight, { detect: false, subset: ["bash", "css", "javascript", "json", "markdown", "python", "rust", "typescript", "xml"] }], rehypeKatex];
+const URL_TRANSFORM: ReactMarkdownOptions["urlTransform"] = (url, key) => safeMarkdownUrl(url, key === "src") ?? "";
+const MARKDOWN_COMPONENTS: Components = {
+  pre: ({ children }) => <ContextCodeBlock>{children}</ContextCodeBlock>,
+  code: ({ className, children }) => <code className={className ?? "rounded border border-white/7 bg-white/8 px-1 py-0.5 font-mono text-[12px] text-[#eeeeee]"}>{children}</code>,
+  h1: ({ children }) => <h1 className="mb-2 mt-5 break-words text-xl font-semibold text-[#f4f4f4]">{children}</h1>,
+  h2: ({ children }) => <h2 className="mb-2 mt-5 break-words text-lg font-semibold text-[#f4f4f4]">{children}</h2>,
+  h3: ({ children }) => <h3 className="mb-1 mt-4 break-words text-base font-semibold text-[#eeeeee]">{children}</h3>,
+  h4: ({ children }) => <h4 className="mb-0.5 mt-2 break-words text-sm font-medium text-slate-300">{children}</h4>,
+  p: ({ children }) => <p className="my-2 break-words leading-7">{children}</p>,
+  ul: ({ children }) => <ul className="my-1.5 list-disc space-y-0.5 pl-5">{children}</ul>,
+  ol: ({ children }) => <ol className="my-1.5 list-decimal space-y-0.5 pl-5">{children}</ol>,
+  li: ({ children }) => <li className="leading-7 text-[#e6e6e6]">{children}</li>,
+  blockquote: ({ children }) => <blockquote className="my-2 rounded-r border-l-[3px] border-white/25 bg-white/[0.02] py-0.5 pl-3 text-[#b4b4b4]">{children}</blockquote>,
+  hr: () => <hr className="my-3 border-0 border-t border-white/10" />,
+  table: ({ children }) => <div className="my-2 overflow-x-auto rounded-lg border border-white/10"><table className="w-full border-collapse text-xs">{children}</table></div>,
+  thead: ({ children }) => <thead className="bg-white/5">{children}</thead>,
+  th: ({ children }) => <th className="border-b border-white/10 px-3 py-2 text-left font-semibold text-slate-200">{children}</th>,
+  td: ({ children }) => <td className="border-b border-white/[0.06] px-3 py-1.5 text-gray-300">{children}</td>,
+  a: ({ href, children }) => <SourceLink href={href}>{children}</SourceLink>,
+  img: ({ src, alt }) => {
+    const safe = safeMarkdownUrl(typeof src === "string" ? src : undefined, true);
+    return safe ? <img src={safe} alt={alt ?? "Generated content"} loading="lazy" className="my-3 max-h-[520px] max-w-full rounded-xl border border-white/8 object-contain" /> : <span className="text-xs text-amber-300">[Blocked unsafe image]</span>;
+  },
+  strong: ({ children }) => <strong className="font-semibold text-slate-100">{children}</strong>,
+  em: ({ children }) => <em className="italic text-slate-300">{children}</em>,
+};
+
+function MarkdownContentImpl({ content, onOpenHtml }: Props) {
   const boundedContent = content.length > 1_000_000
-    ? `${content.slice(0, 1_000_000)}\n\n_[Output truncated in the renderer]_`
+    ? `${content.slice(0, 1_000_000)}
+
+_[Output truncated in the renderer]_`
     : content;
   return (
     <div className="markdown-body min-w-0 max-w-full overflow-visible break-words text-[15px] leading-7 text-[var(--text-0)]">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeHighlight, { detect: false, subset: ["bash", "css", "javascript", "json", "markdown", "python", "rust", "typescript", "xml"] }], rehypeKatex]}
-        urlTransform={(url, key) => safeMarkdownUrl(url, key === "src") ?? ""}
-        components={{
-          pre: ({ children }) => <CodeBlock onOpenHtml={onOpenHtml}>{children}</CodeBlock>,
-          code: ({ className, children }) => <code className={className ?? "rounded border border-white/7 bg-white/8 px-1 py-0.5 font-mono text-[12px] text-[#eeeeee]"}>{children}</code>,
-          h1: ({ children }) => <h1 className="mb-2 mt-5 break-words text-xl font-semibold text-[#f4f4f4]">{children}</h1>,
-          h2: ({ children }) => <h2 className="mb-2 mt-5 break-words text-lg font-semibold text-[#f4f4f4]">{children}</h2>,
-          h3: ({ children }) => <h3 className="mb-1 mt-4 break-words text-base font-semibold text-[#eeeeee]">{children}</h3>,
-          h4: ({ children }) => <h4 className="mb-0.5 mt-2 break-words text-sm font-medium text-slate-300">{children}</h4>,
-          p: ({ children }) => <p className="my-2 break-words leading-7">{children}</p>,
-          ul: ({ children }) => <ul className="my-1.5 list-disc space-y-0.5 pl-5">{children}</ul>,
-          ol: ({ children }) => <ol className="my-1.5 list-decimal space-y-0.5 pl-5">{children}</ol>,
-          li: ({ children }) => <li className="leading-7 text-[#e6e6e6]">{children}</li>,
-          blockquote: ({ children }) => <blockquote className="my-2 rounded-r border-l-[3px] border-white/25 bg-white/[0.02] py-0.5 pl-3 text-[#b4b4b4]">{children}</blockquote>,
-          hr: () => <hr className="my-3 border-0 border-t border-white/10" />,
-          table: ({ children }) => <div className="my-2 overflow-x-auto rounded-lg border border-white/10"><table className="w-full border-collapse text-xs">{children}</table></div>,
-          thead: ({ children }) => <thead className="bg-white/5">{children}</thead>,
-          th: ({ children }) => <th className="border-b border-white/10 px-3 py-2 text-left font-semibold text-slate-200">{children}</th>,
-          td: ({ children }) => <td className="border-b border-white/[0.06] px-3 py-1.5 text-gray-300">{children}</td>,
-          a: ({ href, children }) => <SourceLink href={href}>{children}</SourceLink>,
-          img: ({ src, alt }) => {
-            const safe = safeMarkdownUrl(typeof src === "string" ? src : undefined, true);
-            return safe ? <img src={safe} alt={alt ?? "Generated content"} loading="lazy" className="my-3 max-h-[520px] max-w-full rounded-xl border border-white/8 object-contain" /> : <span className="text-xs text-amber-300">[Blocked unsafe image]</span>;
-          },
-          strong: ({ children }) => <strong className="font-semibold text-slate-100">{children}</strong>,
-          em: ({ children }) => <em className="italic text-slate-300">{children}</em>,
-        }}
-      >
-        {boundedContent}
-      </ReactMarkdown>
+      <OpenHtmlContext.Provider value={onOpenHtml}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          urlTransform={URL_TRANSFORM}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {boundedContent}
+        </ReactMarkdown>
+      </OpenHtmlContext.Provider>
     </div>
   );
 }
+
+export const MarkdownContent = memo(MarkdownContentImpl);
 
 export { CopyButton };

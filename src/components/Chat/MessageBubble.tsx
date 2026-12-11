@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   Clock3,
   Download,
@@ -14,7 +14,7 @@ import {
   Check,
   X,
 } from "lucide-react";
-import type { MessageInfo, ToolCallInfo } from "../../lib/types";
+import type { ChatTurnUsage, MessageInfo, ToolCallInfo } from "../../lib/types";
 import { readGeneratedImageDataUrl, showInFolder } from "../../lib/tauri";
 import {
   formatImageDuration,
@@ -30,14 +30,17 @@ import { CopyButton, MarkdownContent } from "./MarkdownContent";
 import { ReasoningPanel } from "./ReasoningPanel";
 import { ToolActivityCard } from "./ToolActivityCard";
 import { stripToolEnvelopesForDisplay } from "../../lib/conversationUi";
+import { chatMessageImages } from "../../lib/chatPresentation";
 
 interface Props {
   message: MessageInfo;
   onOpenHtml?: (html: string) => void;
   actionsDisabled?: boolean;
-  onRetry?: () => void;
-  onEditAndResend?: (content: string) => void;
-  onDelete?: () => void;
+  // Handlers receive the message id so parents can pass stable callbacks and
+  // memoized bubbles skip re-rendering while the composer or stream updates.
+  onRetry?: (messageId: number) => void;
+  onEditAndResend?: (messageId: number, content: string) => void;
+  onDelete?: (messageId: number) => void;
   onReuseImage?: (metadata: GeneratedImageMetadata, variation: boolean) => void;
 }
 
@@ -94,7 +97,7 @@ function extractLegacyToolCards(content: string) {
   return { visible: visible.trim(), calls };
 }
 
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
   onOpenHtml,
   actionsDisabled = false,
@@ -108,9 +111,11 @@ export function MessageBubble({
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
   const rawContent = message.content ?? "";
-  const imageSrc = message.image_base64 ?? (rawContent.startsWith("data:image/") ? rawContent : null);
-  const hasImageAttachment = !!imageSrc || !!message.image_path;
-  const contentWithoutImage = imageSrc === rawContent ? "" : rawContent;
+  const legacyImage = rawContent.startsWith("data:image/") ? rawContent : null;
+  const storedImages = chatMessageImages(message);
+  const imageSources = storedImages.length ? storedImages : legacyImage ? [legacyImage] : [];
+  const hasImageAttachment = imageSources.length > 0 || !!message.image_path;
+  const contentWithoutImage = imageSources.includes(rawContent) ? "" : rawContent;
   const legacyParts = !isUser && !message.display_content &&
     (contentWithoutImage.includes("<think>") || contentWithoutImage.includes("</think>") || contentWithoutImage.includes("<|think|>") || contentWithoutImage.includes("<|/think|>"))
     ? splitLegacyReasoning(contentWithoutImage)
@@ -140,7 +145,13 @@ export function MessageBubble({
       <article className="group flex justify-end py-3" data-context-copy={copyText || undefined} data-context-label="prompt">
         <div className="max-w-[82%] sm:max-w-[72%]">
           <div className="overflow-hidden rounded-[20px] bg-[var(--surface-3)] px-4 py-2.5 text-[15px] leading-6 text-[var(--text-0)]">
-            {imageSrc && <img src={imageSrc} alt="User attachment" className={`max-h-[360px] w-auto max-w-full rounded-xl object-contain ${textContent ? "mb-2" : ""}`} />}
+            {imageSources.length > 0 && (
+              <div className={`flex flex-wrap items-start gap-2 ${textContent ? "mb-2" : ""}`}>
+                {imageSources.map((source, index) => (
+                  <img key={index} src={source} alt={`User attachment ${index + 1}`} className={`max-h-[360px] w-auto rounded-xl object-contain ${imageSources.length > 1 ? "max-w-[48%]" : "max-w-full"}`} />
+                ))}
+              </div>
+            )}
             {editing ? (
               <textarea
                 autoFocus
@@ -151,7 +162,7 @@ export function MessageBubble({
                 aria-label="Edit message"
               />
             ) : textContent ? <p className="whitespace-pre-wrap break-words">{textContent}</p> : null}
-            {!imageSrc && !textContent && <span className="italic text-[var(--text-2)]">Empty message</span>}
+            {!imageSources.length && !textContent && <span className="italic text-[var(--text-2)]">Empty message</span>}
           </div>
           <div className={`mt-1 flex h-7 items-center justify-end gap-1 transition-opacity ${editing ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"}`}>
             {message.request_id && <button type="button" onClick={() => void navigator.clipboard.writeText(message.request_id!)} title={`Copy request ID ${message.request_id}`} className="max-w-28 truncate rounded px-1.5 py-1 font-mono text-[9px] text-[var(--text-3)] hover:bg-white/5">trace {message.request_id.slice(0, 8)}</button>}
@@ -160,13 +171,13 @@ export function MessageBubble({
             {editing ? (
               <>
                 <MessageAction label="Cancel edit" icon={<X size={13} />} onClick={() => { setDraft(message.content ?? ""); setEditing(false); }} />
-                <MessageAction label="Save and resend" icon={<Check size={13} />} disabled={!draft.trim()} onClick={() => { onEditAndResend?.(draft); setEditing(false); }} />
+                <MessageAction label="Save and resend" icon={<Check size={13} />} disabled={!draft.trim()} onClick={() => { onEditAndResend?.(message.id, draft); setEditing(false); }} />
               </>
             ) : (
               <>
                 {onEditAndResend && <MessageAction label="Edit and resend" icon={<Pencil size={13} />} disabled={actionsDisabled} onClick={() => setEditing(true)} />}
-                {onRetry && <MessageAction label="Retry from here" icon={<RefreshCw size={13} />} disabled={actionsDisabled} onClick={onRetry} />}
-                {onDelete && <MessageAction label="Delete message" icon={<Trash2 size={13} />} disabled={actionsDisabled} onClick={onDelete} danger />}
+                {onRetry && <MessageAction label="Retry from here" icon={<RefreshCw size={13} />} disabled={actionsDisabled} onClick={() => onRetry(message.id)} />}
+                {onDelete && <MessageAction label="Delete message" icon={<Trash2 size={13} />} disabled={actionsDisabled} onClick={() => onDelete(message.id)} danger />}
               </>
             )}
           </div>
@@ -181,10 +192,13 @@ export function MessageBubble({
       <div className="min-w-0 flex-1">
         <div className="mb-1 flex items-center gap-2 text-[13px] font-semibold text-[var(--text-0)]">
           <span>InferenceBridge</span>
+          {message.output_incomplete && <span className="text-xs font-normal text-amber-300" role="status">Reply incomplete</span>}
           {message.request_id && <button type="button" onClick={() => void navigator.clipboard.writeText(message.request_id!)} title={`Copy request ID ${message.request_id}`} className="max-w-36 truncate rounded bg-white/[0.04] px-1.5 py-0.5 font-mono text-[9px] font-normal text-[var(--text-3)] hover:bg-white/[0.07]">trace {message.request_id.slice(0, 8)}</button>}
         </div>
-        {imageSrc && <img src={imageSrc} alt="Assistant attachment" className="mb-3 max-h-[520px] max-w-full rounded-xl object-contain" />}
-        {!imageSrc && message.image_path && (
+        {imageSources.map((source, index) => (
+          <img key={index} src={source} alt="Assistant attachment" className="mb-3 max-h-[520px] max-w-full rounded-xl object-contain" />
+        ))}
+        {!imageSources.length && message.image_path && (
           <GeneratedImageAttachment
             path={message.image_path}
             messageId={message.id}
@@ -203,14 +217,46 @@ export function MessageBubble({
           </div>
         )}
         {!hasImageAttachment && !textContent && toolCalls.length === 0 && <p className="text-sm italic text-[var(--text-2)]">Empty message</p>}
+        {message.turn_usage && <TurnUsage usage={message.turn_usage} />}
         <div className="mt-1 flex h-8 items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
           {copyText && <CopyButton text={copyText} small />}
-          {message.token_count != null && message.token_count > 0 && <span className="text-[10px] text-[var(--text-3)]">{message.token_count} tokens</span>}
-          {onRetry && <MessageAction label="Regenerate response" icon={<RotateCcw size={13} />} disabled={actionsDisabled} onClick={onRetry} />}
-          {onDelete && <MessageAction label="Delete response" icon={<Trash2 size={13} />} disabled={actionsDisabled} onClick={onDelete} danger />}
+          {!message.turn_usage && message.token_count != null && message.token_count > 0 && <span className="text-[10px] text-[var(--text-3)]">{message.token_count} tokens</span>}
+          {onRetry && <MessageAction label="Regenerate response" icon={<RotateCcw size={13} />} disabled={actionsDisabled} onClick={() => onRetry(message.id)} />}
+          {onDelete && <MessageAction label="Delete response" icon={<Trash2 size={13} />} disabled={actionsDisabled} onClick={() => onDelete(message.id)} danger />}
         </div>
       </div>
     </article>
+  );
+});
+
+function TurnUsage({ usage }: { usage: ChatTurnUsage }) {
+  const { prompt_tokens, cached_prompt_tokens, completion_tokens, tool_calls, tool_time_ms, partial } = usage;
+  const total = prompt_tokens != null && completion_tokens != null ? prompt_tokens + completion_tokens : null;
+  const duration = tool_time_ms == null ? "time unavailable" : tool_time_ms < 1000
+    ? `${tool_time_ms.toLocaleString()} ms`
+    : `${(tool_time_ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 1, minimumFractionDigits: 1 })} s`;
+
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums text-[var(--text-2)]" aria-label="Turn usage">
+      <span className="font-medium">Turn usage{total != null && ` · ${total.toLocaleString()} tokens`}</span>
+      {prompt_tokens != null && (
+        <span title="Input across all recorded model passes, including cached tokens">
+          {prompt_tokens.toLocaleString()} input tokens
+          {cached_prompt_tokens != null && cached_prompt_tokens > 0 && ` (${cached_prompt_tokens.toLocaleString()} cached)`}
+        </span>
+      )}
+      {completion_tokens != null && (
+        <span title="Includes reasoning, tool requests, and replies from all recorded passes">
+          {completion_tokens.toLocaleString()} generated tokens
+        </span>
+      )}
+      {tool_calls > 0 && (
+        <span title="Elapsed time handling tool calls, including any approval waits">
+          {tool_calls} {tool_calls === 1 ? "tool call" : "tool calls"} · {duration}
+        </span>
+      )}
+      {partial && <span className="text-amber-300">Partial usage</span>}
+    </div>
   );
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from "react";
 import { Activity, BarChart3, ChevronLeft, ChevronRight, GripVertical, LayoutDashboard, RotateCcw, Rows3, Square } from "lucide-react";
+import { TokenStatsPanel } from "../common/TokenStatsPanel";
 import type {
   ContextStatus,
   GenerationRequest,
@@ -115,6 +116,7 @@ function shortModelName(value: string | null | undefined) {
 
 function formatKvCacheType(value: string | null | undefined) {
   if (!value) return null;
+  if (value.toLowerCase() === "f8_e4m3") return "FP8 E4M3";
   return value.toLowerCase() === "f16" ? "FP16" : value.toUpperCase();
 }
 
@@ -194,7 +196,7 @@ function LiveActivityPanel({
     !!activeGeneration?.id && !!last?.request_id && activeGeneration.id === last.request_id;
   const liveTokens = activeMatchesLast ? last?.completion_tokens ?? 0 : 0;
   const liveRate = activeMatchesLast ? last?.decode_tokens_per_second : null;
-  const liveElapsed = activeMatchesLast ? last?.elapsed_ms : activeAgeMs;
+  const liveElapsed = isActive ? (activeMatchesLast ? last?.elapsed_ms : activeAgeMs) : last?.elapsed_ms;
   const pulseColor = isActive ? "#34d399" : "#64748b";
 
   return (
@@ -1000,12 +1002,16 @@ export function ContextPanel({
   const [contextView, setContextView] = useState<ContextView>(initialContextView);
   const [telemetryHistory, setTelemetryHistory] = useState<TelemetrySample[]>([]);
 
+  const activeGeneration = processStatus?.active_generation ?? null;
+
+  // The clock only feeds the active-generation elapsed time; stay idle otherwise.
+  const activeStartedAt = activeGeneration?.started_at ?? null;
   useEffect(() => {
+    if (!activeStartedAt) return undefined;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(id);
-  }, []);
-
-  const activeGeneration = processStatus?.active_generation ?? null;
+  }, [activeStartedAt]);
   const last = processStatus?.last_generation_metrics ?? null;
   const kvCachePrecision = formatKvCachePrecision(processStatus);
   const launchPreview = processStatus?.last_launch_preview ?? null;
@@ -1115,7 +1121,7 @@ export function ContextPanel({
   }
 
   return (
-    <div className="flex h-full w-full max-w-none min-h-0 flex-col gap-2 overflow-y-auto p-3 pb-5 ib-scroll-region" data-testid="context-scroll-region">
+    <div className="h-full w-full max-w-none min-h-0 space-y-2 overflow-y-auto overscroll-contain p-3 pb-5 ib-scroll-region" data-testid="context-scroll-region" role="region" aria-label="Context and runtime details" tabIndex={0}>
       <section
         className="rounded px-3 py-3"
         style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
@@ -1271,7 +1277,7 @@ export function ContextPanel({
           <StatCard
             label="KV cache"
             value={kvCachePrecision ?? "Unknown"}
-            detail={launchPreview?.kv_cache_precision === "q8_0" || launchPreview?.kv_cache_precision === "q4_0" ? "Quantised for lower VRAM" : "Full-quality cache"}
+            detail={["f8_e4m3", "q8_0", "q4_0"].some((type) => type === launchPreview?.cache_type_k || type === launchPreview?.cache_type_v) ? "Quantised for lower VRAM" : "Full-quality cache"}
             tone={launchPreview?.kv_cache_precision === "q4_0" ? "warn" : "good"}
           />
           <StatCard
@@ -1500,6 +1506,7 @@ export function ContextPanel({
             "No compaction action recorded yet. Runtime pressure events will appear here when usage crosses strategy thresholds."}
         </p>
       </section>
+      <TokenStatsPanel metrics={last} activeRequestId={activeGeneration?.id} />
     </div>
   );
 }

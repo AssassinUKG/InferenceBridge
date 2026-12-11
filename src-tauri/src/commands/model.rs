@@ -172,9 +172,23 @@ fn qwen38_default_kv_type(normalized_model_name: &str, context_size: Option<u32>
     }
 }
 
-fn qwen38_default_speculation(supports_mtp: bool) -> (&'static str, u32) {
+pub(crate) fn qwen38_default_speculation(
+    model_name: &str,
+    supports_mtp: bool,
+) -> (&'static str, u32) {
     if supports_mtp {
-        ("draft-mtp", 2)
+        let filename = std::path::Path::new(model_name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(model_name);
+        let depth = if crate::models::identity::normalized_model_identity(filename)
+            == "rvnq4kmmultilingualmtpgguf"
+        {
+            3
+        } else {
+            2
+        };
+        ("draft-mtp", depth)
     } else {
         ("disabled", 0)
     }
@@ -507,6 +521,7 @@ fn preview_matches_effective_launch(
     ctxcp: Option<u32>,
     use_jinja: bool,
     reasoning_mode: Option<&str>,
+    reasoning_effort: Option<&str>,
     reasoning_preserve: bool,
     kv_cache_precision: &str,
     cache_type_k: &str,
@@ -523,6 +538,10 @@ fn preview_matches_effective_launch(
     diffusion_extra_args: &[String],
     extra_args: &[String],
 ) -> bool {
+    let reasoning_mode = reasoning_effort
+        .filter(|effort| !effort.is_empty())
+        .map(|effort| if effort == "none" { "off" } else { "on" })
+        .or(reasoning_mode);
     let kv_cache_matches = crate::engine::process::resolve_kv_cache_types(
         kv_cache_precision,
         cache_type_k,
@@ -589,6 +608,11 @@ fn preview_matches_effective_launch(
         && preview.ctxcp == ctxcp
         && preview.use_jinja == use_jinja
         && preview.reasoning_mode.as_deref() == reasoning_mode
+        && preview
+            .reasoning_effort
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            == reasoning_effort.filter(|s| !s.is_empty())
         && preview.reasoning_preserve == reasoning_preserve
         && kv_cache_matches
         && preview.draft_model_path == draft_model_path
@@ -694,6 +718,35 @@ mod tests {
         with_agent_stability_sampling, HealthReadiness, ModelRestoreSnapshot, RuntimeLoadOverrides,
     };
 
+    #[tokio::test]
+    async fn status_poll_preserves_the_gpu_claim_while_the_loader_owns_the_transition() {
+        use crate::gpu_ownership::GpuWorkload::{Idle, Llm};
+        use crate::state::{AppState, ModelLoadState};
+
+        let mut state = AppState::new(crate::config::AppConfig::default()).unwrap();
+        let model_load_mutex = state.model_load_mutex.clone();
+        let transition = model_load_mutex.lock().await;
+        state
+            .gpu_ownership
+            .claim(Llm, &[Idle], None)
+            .unwrap()
+            .commit();
+        state.model_load_state = ModelLoadState::Swapping;
+        state.loaded_model = Some("previous.gguf".to_string());
+        // A temporarily detached runtime is non-idle and has no child.
+        state.process.set_state_running();
+        super::reconcile_runtime_from_status(&mut state).await;
+        assert_eq!(state.gpu_ownership.current(), Llm);
+        assert!(matches!(state.model_load_state, ModelLoadState::Swapping));
+        assert_eq!(state.loaded_model.as_deref(), Some("previous.gguf"));
+
+        drop(transition);
+        super::reconcile_runtime_from_status(&mut state).await;
+        assert_eq!(state.gpu_ownership.current(), Idle);
+        assert!(matches!(state.model_load_state, ModelLoadState::Idle));
+        assert!(state.loaded_model.is_none());
+    }
+
     #[test]
     fn passes_through_requested_context() {
         assert_eq!(
@@ -765,6 +818,7 @@ mod tests {
         let mut expected = snapshot.clone();
         expected.overrides.reasoning_mode = Some("on".to_string());
         expected.overrides.force_reload = true;
+        expected.overrides.reasoning_effort = Some(String::new());
 
         assert_eq!(
             snapshot_with_reasoning_mode(snapshot, " ON ").expect("valid reasoning mode"),
@@ -838,9 +892,23 @@ mod tests {
     }
 
     #[test]
-    fn qwen38_enables_two_token_self_mtp_only_for_verified_prediction_heads() {
-        assert_eq!(qwen38_default_speculation(true), ("draft-mtp", 2));
-        assert_eq!(qwen38_default_speculation(false), ("disabled", 0));
+    fn qwen38_uses_validated_rvn_depth_only_with_verified_prediction_heads() {
+        assert_eq!(
+            qwen38_default_speculation("RVN-Q4_K_M-multilingual-mtp.gguf", true),
+            ("draft-mtp", 3)
+        );
+        assert_eq!(
+            qwen38_default_speculation("Qwen3.8-27B-UD-Q4_K_M.gguf", true),
+            ("draft-mtp", 2)
+        );
+        assert_eq!(
+            qwen38_default_speculation("RVN-Q5_K_M-multilingual-mtp.gguf", true),
+            ("draft-mtp", 2)
+        );
+        assert_eq!(
+            qwen38_default_speculation("RVN-Q4_K_M-multilingual-mtp.gguf", false),
+            ("disabled", 0)
+        );
     }
 
     #[test]
@@ -1122,6 +1190,18 @@ fn empty_context_status(total_tokens: u32) -> crate::context::tracker::ContextSt
     }
 }
 
+/// Stop the runtime after a timed-out or cancelled load without holding the
+/// state lock during the slow shutdown.
+async fn stop_runtime_after_failed_load(state: &SharedState, msg: &str) {
+    let pending = state.write().await.process.begin_shutdown();
+    if let Some(pending) = pending {
+        pending.complete().await;
+    }
+    let mut s = state.write().await;
+    s.process.mark_idle_if_no_child();
+    clear_runtime_after_backend_exit(&mut s, Some(msg.to_string()));
+}
+
 fn clear_runtime_after_backend_exit(
     state: &mut crate::state::AppState,
     error_message: Option<String>,
@@ -1219,6 +1299,8 @@ pub struct RuntimeLoadOverrides {
     pub ctxcp: Option<u32>,
     pub use_jinja: Option<bool>,
     pub reasoning_mode: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     pub reasoning_preserve: Option<bool>,
     pub template_mode: Option<String>,
     pub template_name: Option<String>,
@@ -1276,6 +1358,7 @@ impl ModelRestoreSnapshot {
                 ctxcp: config.ctxcp,
                 use_jinja: Some(config.use_jinja),
                 reasoning_mode: config.reasoning_mode.clone(),
+                reasoning_effort: config.reasoning_effort.clone(),
                 reasoning_preserve: Some(config.reasoning_preserve),
                 template_mode: Some(config.template_mode.clone()),
                 template_name: config.template_name.clone(),
@@ -1299,7 +1382,8 @@ impl ModelRestoreSnapshot {
 }
 
 fn read_last_used_snapshot() -> Result<Option<ModelRestoreSnapshot>, String> {
-    crate::models::overrides::last_used_launch()
+    super::benchmark_jobs::interrupted_last_used()?
+        .unwrap_or_else(crate::models::overrides::last_used_launch)
         .map(|value| {
             serde_json::from_value(value)
                 .map_err(|error| format!("Saved last-used model settings are invalid: {error}"))
@@ -1327,6 +1411,7 @@ fn snapshot_with_reasoning_mode(
         return Err("Chat reasoning mode must be 'on' or 'off'.".to_string());
     }
     snapshot.overrides.reasoning_mode = Some(reasoning_mode);
+    snapshot.overrides.reasoning_effort = Some(String::new());
     snapshot.overrides.force_reload = true;
     Ok(snapshot)
 }
@@ -1399,6 +1484,8 @@ pub struct RuntimeLoadRequest {
     #[serde(default)]
     pub reasoning_mode: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub reasoning_preserve: Option<bool>,
     #[serde(default)]
     pub template_mode: Option<String>,
@@ -1461,6 +1548,7 @@ impl RuntimeLoadRequest {
             ctxcp: self.ctxcp,
             use_jinja: self.use_jinja,
             reasoning_mode: self.reasoning_mode,
+            reasoning_effort: self.reasoning_effort,
             reasoning_preserve: self.reasoning_preserve,
             template_mode: self.template_mode,
             template_name: self.template_name,
@@ -1515,6 +1603,7 @@ impl RuntimeLoadOverrides {
             ctxcp,
             use_jinja,
             reasoning_mode,
+            reasoning_effort,
             reasoning_preserve,
             template_mode,
             template_name,
@@ -1550,6 +1639,7 @@ pub async fn backend_load_model_with_overrides(
         overrides,
         false,
         false,
+        None,
     )
     .await
 }
@@ -1565,8 +1655,173 @@ pub async fn backend_restore_model_snapshot(
         snapshot.overrides,
         true,
         true,
+        None,
     )
     .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatContextStep {
+    pub from: u32,
+    pub to: u32,
+}
+
+impl ChatContextStep {
+    pub(crate) fn for_runtime(
+        context: u32,
+        cache_k: Option<&str>,
+        cache_v: Option<&str>,
+    ) -> Option<Self> {
+        let to = match context {
+            8_192 => 32_768,
+            32_768 if cache_k == Some("q8_0") && cache_v == Some("q8_0") => 65_536,
+            _ => return None,
+        };
+        Some(Self { from: context, to })
+    }
+
+    fn needs_vram_check(self) -> bool {
+        self.to == 65_536
+    }
+}
+
+struct ChatContextRecovery<'a> {
+    request_id: &'a str,
+    port: u16,
+    step: ChatContextStep,
+    prompt_tokens: Option<u64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ChatVramBudget {
+    current_kv_mib: u64,
+    required_free_mib: u64,
+    free_mib: u64,
+}
+
+fn q8_context_vram_budget(current_kv_mib: u64, free_mib: u64) -> Result<ChatVramBudget, String> {
+    const HEADROOM_MIB: u64 = 1024;
+    if current_kv_mib == 0 {
+        return Err("llama-server did not report its CUDA KV allocation".into());
+    }
+    // 64K is twice the current 32K token capacity. Existing model weights and
+    // cache allocations are already reflected in the live free-memory reading.
+    let required_free_mib = current_kv_mib.saturating_add(HEADROOM_MIB);
+    if free_mib < required_free_mib {
+        return Err(format!("64K Q8 needs at least {required_free_mib} MiB free VRAM (including {HEADROOM_MIB} MiB headroom). Only {free_mib} MiB is free."));
+    }
+    Ok(ChatVramBudget {
+        current_kv_mib,
+        required_free_mib,
+        free_mib,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn only_q8_at_32k_can_grow_to_64k_with_measured_headroom() {
+    assert_eq!(
+        ChatContextStep::for_runtime(8_192, Some("f16"), Some("f16"))
+            .unwrap()
+            .to,
+        32_768
+    );
+    for (key, value) in [
+        (Some("f16"), Some("f16")),
+        (Some("q8_0"), Some("f16")),
+        (None, None),
+    ] {
+        assert!(ChatContextStep::for_runtime(32_768, key, value).is_none());
+    }
+    assert!(
+        ChatContextStep::for_runtime(32_768, Some("q8_0"), Some("q8_0"))
+            .unwrap()
+            .needs_vram_check()
+    );
+    assert!(ChatContextStep::for_runtime(65_536, Some("q8_0"), Some("q8_0")).is_none());
+    assert!(q8_context_vram_budget(612, 1_635).is_err());
+    assert_eq!(
+        q8_context_vram_budget(612, 1_636)
+            .unwrap()
+            .required_free_mib,
+        1_636
+    );
+    assert!(q8_context_vram_budget(0, 24_576).is_err());
+}
+
+async fn check_q8_context_vram(state: &SharedState) -> Result<ChatVramBudget, String> {
+    // A reported CUDA allocation identifies the backend without relying on
+    // vendor-specific startup banners that may be suppressed.
+    let current_kv_mib = state.read().await.process.cuda_kv_mib();
+    let gpus = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(query_gpu_memory),
+    )
+    .await
+    .map_err(|_| "Timed out reading GPU memory".to_string())?
+    .map_err(|error| format!("Could not read GPU memory: {error}"))??;
+    let [gpu] = gpus.as_slice() else {
+        return Err("Could not match the loaded CUDA cache to one GPU's free memory".into());
+    };
+    q8_context_vram_budget(current_kv_mib, gpu.free_mb)
+}
+
+pub(crate) async fn reload_chat_context(
+    state: &SharedState,
+    request_id: &str,
+    port: u16,
+    step: ChatContextStep,
+    prompt_tokens: Option<u64>,
+) -> Result<(), String> {
+    let (snapshot, launch_size) = {
+        let s = state.read().await;
+        let snapshot = s
+            .last_model_restore
+            .clone()
+            .ok_or("No saved launch settings for the active model")?;
+        let preview = s
+            .last_launch_preview
+            .as_ref()
+            .ok_or("No active model launch settings")?;
+        let original_launch_size = preview
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--ctx-size")
+            .and_then(|pair| pair[1].parse::<u32>().ok())
+            .unwrap_or(step.from);
+        // A non-unified KV configuration may split the launched window across slots.
+        let launch_size = step
+            .to
+            .saturating_mul((original_launch_size / step.from).max(1));
+        (snapshot, launch_size)
+    };
+    backend_load_model_with_overrides_internal(
+        state.clone(),
+        snapshot.model_path,
+        Some(launch_size),
+        snapshot.overrides,
+        false,
+        true,
+        Some(ChatContextRecovery {
+            request_id,
+            port,
+            step,
+            prompt_tokens,
+        }),
+    )
+    .await?;
+    let s = state.read().await;
+    if s.model_stats
+        .as_ref()
+        .is_some_and(|stats| stats.context_size == step.to)
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "The reloaded runtime did not provide a {}K chat context",
+            step.to / 1024
+        ))
+    }
 }
 
 async fn backend_load_model_with_overrides_internal(
@@ -1576,12 +1831,22 @@ async fn backend_load_model_with_overrides_internal(
     mut overrides: RuntimeLoadOverrides,
     image_restore: bool,
     exact_snapshot: bool,
+    chat_recovery: Option<ChatContextRecovery<'_>>,
 ) -> Result<String, String> {
     let load_mutex = {
         let s = state.read().await;
         s.model_load_mutex.clone()
     };
     let _load_guard = load_mutex.lock().await;
+    // Refuse before touching the old runtime when the larger cache will not fit.
+    let vram = if chat_recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.step.needs_vram_check())
+    {
+        Some(check_q8_context_vram(&state).await?)
+    } else {
+        None
+    };
     let gpu_ownership = {
         let s = state.read().await;
         s.gpu_ownership.clone()
@@ -1602,10 +1867,55 @@ async fn backend_load_model_with_overrides_internal(
         .claim(crate::gpu_ownership::GpuWorkload::Llm, allowed_owners, None)
         .map_err(|error| error.to_string())?;
 
-    // Cancel any active inference before starting a new load.
-    {
+    // Keep the original request and scheduler alive during a context-only
+    // reload. Other loads still cancel the requests tied to their old runtime.
+    let _reserved_slots = {
         let mut s = state.write().await;
-        if s.active_generation.is_some() {
+        let slots = if let Some(recovery) = &chat_recovery {
+            let parent = s
+                .generation_cancels
+                .get(recovery.request_id)
+                .filter(|cancel| !cancel.is_cancelled())
+                .cloned();
+            if s.process.port() != recovery.port
+                || !matches!(
+                    s.process.state(),
+                    crate::engine::process::ProcessState::Running
+                )
+                || !s
+                    .model_stats
+                    .as_ref()
+                    .is_some_and(|stats| stats.context_size == recovery.step.from)
+                || !s.last_launch_preview.as_ref().is_some_and(|preview| {
+                    ChatContextStep::for_runtime(
+                        recovery.step.from,
+                        preview.cache_type_k.as_deref(),
+                        preview.cache_type_v.as_deref(),
+                    ) == Some(recovery.step)
+                })
+                || !s
+                    .last_model_restore
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.model_path == model_name)
+                || s.generation_cancels.len() != 1
+                || s.request_scheduler.snapshot().active != 1
+            {
+                return Err("The active runtime changed or another request is running".into());
+            }
+            let slots = s
+                .request_scheduler
+                .try_reserve_other_slots()
+                .ok_or("Another inference has acquired a slot")?;
+            s.model_load_cancel = parent
+                .ok_or("Chat was cancelled before context recovery")?
+                .child_token();
+            Some(slots)
+        } else {
+            // Fresh cancellation token for a normal load.
+            s.model_load_cancel = tokio_util::sync::CancellationToken::new();
+            None
+        };
+        if chat_recovery.is_none() && !s.generation_cancels.is_empty() {
             let count = s.generation_cancels.len().max(1);
             for cancel in s.generation_cancels.values() {
                 cancel.cancel();
@@ -1615,9 +1925,8 @@ async fn backend_load_model_with_overrides_internal(
             tracing::info!("Cancelled active inference for new model load");
         }
         s.cumulative_metrics.total_model_loads += 1;
-        // Fresh cancellation token for this load.
-        s.model_load_cancel = tokio_util::sync::CancellationToken::new();
-    }
+        slots
+    };
 
     let transition = {
         let s = state.read().await;
@@ -1629,6 +1938,28 @@ async fn backend_load_model_with_overrides_internal(
         let s = state.read().await;
         s.app_handle.clone()
     };
+
+    if let Some(recovery) = &chat_recovery {
+        let s = state.read().await;
+        if let Ok(db) = s.session_db.lock() {
+            let event = serde_json::json!({"from":recovery.step.from,"to":recovery.step.to,
+                "prompt_tokens":recovery.prompt_tokens,"vram":vram});
+            if let Err(error) = db.timeline_event(recovery.request_id, "context_reloading", event) {
+                tracing::warn!(%error, "Could not record chat context reload");
+            }
+        }
+        if let Some(app) = &app_handle {
+            use tauri::Emitter;
+            let _ = app.emit(
+                "stream-retrying",
+                format!(
+                    "{}K context limit reached. Reloading at {}K…",
+                    recovery.step.from / 1024,
+                    recovery.step.to / 1024
+                ),
+            );
+        }
+    }
 
     publish_model_load_progress(
         &state,
@@ -1712,9 +2043,19 @@ async fn backend_load_model_with_overrides_internal(
             }
         }
 
-        let mut s = state.write().await;
+        // Snapshot configuration under a brief read lock. Template resolution
+        // (may fetch from the network) and the launch preview (may spawn
+        // `llama-server --help` / `where`) run without holding any state lock.
+        let (hf_api_key, default_ctx_size, base_process_config, launch_planner) = {
+            let s = state.read().await;
+            (
+                s.config.hub.hf_api_key.clone(),
+                s.config.server.default_ctx_size,
+                s.config.process.clone(),
+                s.process.launch_planner(),
+            )
+        };
         let hf_metadata = model.hf_metadata.clone();
-        let hf_api_key = s.config.hub.hf_api_key.clone();
         let architecture = model
             .gguf_meta
             .as_ref()
@@ -1726,9 +2067,9 @@ async fn backend_load_model_with_overrides_internal(
         let ctx = resolve_launch_context_size(
             context_size,
             effective_profile.default_context_window,
-            s.config.server.default_ctx_size,
+            default_ctx_size,
         );
-        let mut process_config = s.config.process.clone();
+        let mut process_config = base_process_config.clone();
         let normalized_model_name = model.filename.to_ascii_lowercase().replace('_', "-");
         let uses_agentic_qwen_defaults = crate::models::identity::is_qwen38(&model.filename);
         if uses_agentic_qwen_defaults {
@@ -1765,7 +2106,8 @@ async fn backend_load_model_with_overrides_internal(
                 && overrides.spec_draft_n_max.is_none()
             {
                 process_config.draft_model_path.clear();
-                let (spec_type, draft_n) = qwen38_default_speculation(model.supports_mtp);
+                let (spec_type, draft_n) =
+                    qwen38_default_speculation(&normalized_model_name, model.supports_mtp);
                 process_config.spec_type = spec_type.to_string();
                 process_config.spec_draft_n_max = draft_n;
             }
@@ -1848,6 +2190,13 @@ async fn backend_load_model_with_overrides_internal(
         }
         if let Some(reasoning_mode) = overrides.reasoning_mode.as_ref() {
             process_config.reasoning_mode = reasoning_mode.clone();
+        }
+        if let Some(effort) = overrides.reasoning_effort.as_ref() {
+            if !effort.is_empty() {
+                crate::engine::reasoning::validate(effort)?;
+            }
+            process_config.reasoning_effort =
+                Some(effort.clone()).filter(|value| !value.is_empty());
         }
         if let Some(reasoning_preserve) = overrides.reasoning_preserve {
             process_config.reasoning_preserve = reasoning_preserve;
@@ -1941,8 +2290,11 @@ async fn backend_load_model_with_overrides_internal(
                         done: true,
                         error: Some(error.clone()),
                     };
-                    s.model_load_state = crate::state::ModelLoadState::Error(error.clone());
-                    s.model_load_progress = Some(payload.clone());
+                    {
+                        let mut s = state.write().await;
+                        s.model_load_state = crate::state::ModelLoadState::Error(error.clone());
+                        s.model_load_progress = Some(payload.clone());
+                    }
                     emit_load_progress_payload(&app_handle, &payload);
                     return Err(error);
                 }
@@ -1965,7 +2317,7 @@ async fn backend_load_model_with_overrides_internal(
             threads: process_config.threads,
             threads_batch: process_config.threads_batch,
             port: 0, // auto-assign ephemeral port at launch
-            backend_preference: s.config.process.backend_preference.clone(),
+            backend_preference: base_process_config.backend_preference.clone(),
             batch_size: process_config.batch_size,
             ubatch_size: process_config.ubatch_size,
             flash_attn: process_config.flash_attn,
@@ -1987,6 +2339,7 @@ async fn backend_load_model_with_overrides_internal(
             use_jinja,
             reasoning_mode: Some(process_config.reasoning_mode.clone())
                 .filter(|value| !value.trim().is_empty()),
+            reasoning_effort: process_config.reasoning_effort.clone(),
             reasoning_preserve: process_config.reasoning_preserve,
             template_mode: template_mode.clone(),
             template_source: template_source.clone(),
@@ -2030,7 +2383,14 @@ async fn backend_load_model_with_overrides_internal(
             msg
         })?;
 
-        let preview = s.process.build_args_preview(&config).map_err(|e| {
+        let preview = {
+            let preview_config = config.clone();
+            tokio::task::spawn_blocking(move || launch_planner.build_args_preview(&preview_config))
+                .await
+                .map_err(|e| anyhow::anyhow!("launch preview task failed: {e}"))
+                .and_then(|result| result)
+        }
+        .map_err(|e| {
             let msg = format!("Could not build launch preview: {e}");
             let payload = crate::state::LoadProgress {
                 stage: "error".to_string(),
@@ -2059,6 +2419,7 @@ async fn backend_load_model_with_overrides_internal(
             return Err(msg);
         }
 
+        let mut s = state.write().await;
         let reuse_existing = if !overrides.force_reload {
             if let (Some(loaded), Some(last_preview)) =
                 (s.loaded_model.clone(), s.last_launch_preview.as_ref())
@@ -2083,6 +2444,7 @@ async fn backend_load_model_with_overrides_internal(
                     config.ctxcp,
                     config.use_jinja,
                     config.reasoning_mode.as_deref(),
+                    config.reasoning_effort.as_deref(),
                     config.reasoning_preserve,
                     &config.kv_cache_precision,
                     &config.cache_type_k,
@@ -2218,9 +2580,43 @@ async fn backend_load_model_with_overrides_internal(
     )
     .await;
     let retry_launch_config = config.clone();
+    // Validate, reserve a port and build the final preview off-lock.
+    let launch_planner = state.read().await.process.launch_planner();
+    let prepared = match tokio::task::spawn_blocking(move || launch_planner.prepare_launch(config))
+        .await
+        .map_err(|e| anyhow::anyhow!("launch preparation task failed: {e}"))
+        .and_then(|result| result)
+    {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let msg = format!("Failed to launch llama-server: {e}");
+            emit_load_progress(&app_handle, "error", &msg, 0.0, true, Some(msg.clone()));
+            let mut s = state.write().await;
+            if !matches!(
+                s.process.state(),
+                crate::engine::process::ProcessState::Running
+            ) {
+                clear_runtime_after_backend_exit(&mut s, Some(msg.clone()));
+            }
+            return Err(msg);
+        }
+    };
+    // Stop the previous runtime with only a brief lock to detach it; the slow
+    // part (HTTP /shutdown, grace period, kill, port release) runs unlocked.
+    let pending_shutdown = {
+        let mut s = state.write().await;
+        if s.process.crash_count() > 0 {
+            // Relaunching after an unexpected backend exit.
+            s.cumulative_metrics.backend_restart_count += 1;
+        }
+        s.process.begin_shutdown()
+    };
+    if let Some(pending) = pending_shutdown {
+        pending.complete().await;
+    }
     {
         let mut s = state.write().await;
-        s.process.launch(config).await.map_err(|e| {
+        s.process.spawn_prepared(prepared).await.map_err(|e| {
             let msg = format!("Failed to launch llama-server: {e}");
             emit_load_progress(&app_handle, "error", &msg, 0.0, true, Some(msg.clone()));
             if !matches!(
@@ -2290,18 +2686,14 @@ async fn backend_load_model_with_overrides_internal(
             let msg = format!("llama-server did not become healthy within {:?}", timeout);
             tracing::error!("{msg}");
             emit_load_progress(&app_handle, "error", &msg, 0.0, true, Some(msg.clone()));
-            let mut s = state.write().await;
-            let _ = s.process.shutdown().await;
-            clear_runtime_after_backend_exit(&mut s, Some(msg.clone()));
+            stop_runtime_after_failed_load(&state, &msg).await;
             return Err(msg);
         }
 
         if load_cancel.is_cancelled() {
             let msg = "Model load cancelled by new request".to_string();
             tracing::info!("{msg}");
-            let mut s = state.write().await;
-            let _ = s.process.shutdown().await;
-            clear_runtime_after_backend_exit(&mut s, Some(msg.clone()));
+            stop_runtime_after_failed_load(&state, &msg).await;
             return Err(msg);
         }
 
@@ -2327,7 +2719,21 @@ async fn backend_load_model_with_overrides_internal(
                     retry = port_collision_retries,
                     "llama-server port was claimed before bind; retrying once on a fresh port"
                 );
-                match s.process.launch(retry_launch_config.clone()).await {
+                // Prepare the retry (preview, port reservation) off-lock.
+                drop(s);
+                let planner = state.read().await.process.launch_planner();
+                let retry_config = retry_launch_config.clone();
+                let prepared =
+                    tokio::task::spawn_blocking(move || planner.prepare_launch(retry_config))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("launch preparation task failed: {e}"))
+                        .and_then(|result| result);
+                s = state.write().await;
+                let relaunch = match prepared {
+                    Ok(prepared) => s.process.spawn_prepared(prepared).await,
+                    Err(error) => Err(error),
+                };
+                match relaunch {
                     Ok(()) => {
                         backend_port = s.process.port();
                         health_url = format!("http://127.0.0.1:{backend_port}/health");
@@ -2489,9 +2895,12 @@ async fn backend_load_model_with_overrides_internal(
         }
         s.loaded_model_ref = Some(runtime_ref);
         s.process.set_state_running();
-        s.request_scheduler = std::sync::Arc::new(crate::engine::scheduler::RequestScheduler::new(
-            launch_preview.parallel_slots,
-        ));
+        if chat_recovery.is_none() {
+            // Resize in place: requests still holding permits from the old
+            // runtime keep counting until they finish, so the new runtime
+            // never sees more concurrent requests than it has slots.
+            s.request_scheduler.set_limit(launch_preview.parallel_slots);
+        }
         s.last_known_good_config = Some(launch_preview);
         s.last_model_restore = Some(restore_snapshot);
         s.image_queue_blocked_reason = None;
@@ -2499,6 +2908,12 @@ async fn backend_load_model_with_overrides_internal(
     }
 
     crate::context::tracker::reset_slots_warning();
+
+    if let Ok(caps) = crate::engine::reasoning::capabilities(&state).await {
+        if let Some(preview) = state.write().await.last_launch_preview.as_mut() {
+            preview.reasoning_effort_levels = caps.levels;
+        }
+    }
 
     // Phase 4b: Discover actual context size from the running server.
     // When we didn't pass --ctx-size, llama-server picks the model's native
@@ -2540,7 +2955,7 @@ async fn backend_load_model_with_overrides_internal(
         }
     }
 
-    if !image_restore {
+    if !image_restore && chat_recovery.is_none() {
         if let Some(snapshot) = state.read().await.last_model_restore.clone() {
             persist_last_used_snapshot(&snapshot);
         }
@@ -2919,6 +3334,22 @@ pub async fn set_model_saved_launch_configs(
     crate::models::overrides::set_saved_launch_configs(&canonical, configs)
 }
 
+#[tauri::command]
+pub async fn save_named_model_launch_config(
+    state: tauri::State<'_, SharedState>,
+    model_name: String,
+    config: serde_json::Value,
+) -> Result<(), String> {
+    let canonical = {
+        let s = state.read().await;
+        s.model_registry
+            .find_by_name(&model_name)
+            .map(|model| model.filename.clone())
+            .ok_or_else(|| "This benchmark model is not installed.".to_string())?
+    };
+    crate::models::overrides::save_named_launch_config(&canonical, config)
+}
+
 #[derive(serde::Deserialize)]
 struct ProviderModelsResponse {
     #[serde(default)]
@@ -3070,7 +3501,7 @@ pub async fn set_active_model_reasoning(
             .as_deref()
             .ok_or_else(|| "Load a reasoning-capable model first.".to_string())?;
         let scheduler = s.request_scheduler.snapshot();
-        if s.active_generation.is_some() || scheduler.active > 0 || scheduler.queued > 0 {
+        if s.inference_in_flight() || scheduler.active > 0 || scheduler.queued > 0 {
             return Err("Stop the active generation before changing reasoning mode.".to_string());
         }
         let snapshot = s.last_model_restore.clone().ok_or_else(|| {
@@ -3105,6 +3536,7 @@ pub async fn set_active_model_reasoning(
         snapshot.overrides,
         false,
         true,
+        None,
     )
     .await
 }
@@ -3120,8 +3552,8 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
     // Cancel active inference.
     {
         let mut s = state.write().await;
-        if s.active_generation.is_some() {
-            let count = s.generation_cancels.len().max(1);
+        if !s.generation_cancels.is_empty() {
+            let count = s.generation_cancels.len();
             for cancel in s.generation_cancels.values() {
                 cancel.cancel();
             }
@@ -3319,8 +3751,8 @@ pub async fn stop_model_for_binary_update(state: SharedState) -> Result<Option<S
 
     let pending = {
         let mut s = state.write().await;
-        if s.active_generation.is_some() {
-            let count = s.generation_cancels.len().max(1);
+        if !s.generation_cancels.is_empty() {
+            let count = s.generation_cancels.len();
             for cancel in s.generation_cancels.values() {
                 cancel.cancel();
             }
@@ -3378,17 +3810,81 @@ pub async fn get_process_status(
     collect_process_status(state.inner().clone()).await
 }
 
+/// Watch for unexpected llama-server exits and update state promptly instead
+/// of waiting for the next status poll or a failed request. Exits during a
+/// model load are left to the load path (it owns startup crash reporting and
+/// the port-collision retry). No automatic relaunch is performed.
+pub async fn install_crash_watchdog(state: SharedState) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let model_load_mutex = {
+        let mut s = state.write().await;
+        s.process.set_exit_notifier(tx);
+        s.model_load_mutex.clone()
+    };
+    tokio::spawn(async move {
+        while let Some(launch_id) = rx.recv().await {
+            // stderr EOF usually precedes process exit by a few milliseconds.
+            for delay_ms in [50u64, 250, 1000, 3000] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let load_guard = model_load_mutex.lock().await;
+                let mut s = state.write().await;
+                if s.process.launch_id() != launch_id
+                    || !matches!(
+                        s.process.state(),
+                        crate::engine::process::ProcessState::Running
+                    )
+                {
+                    break;
+                }
+                if !s.process.poll_exited() {
+                    continue;
+                }
+                let exit_status = s.process.last_exit_status();
+                let msg = format!(
+                    "llama-server exited unexpectedly (exit: {}).",
+                    exit_status.as_deref().unwrap_or("unknown")
+                );
+                tracing::error!("{msg}");
+                // poll_exited already emitted `process-state-changed` (Error).
+                clear_runtime_after_backend_exit(&mut s, Some(msg));
+                let stderr = s.process.last_stderr().await;
+                let preview = s.last_launch_preview.clone();
+                drop(s);
+                drop(load_guard);
+                let _ = tokio::task::spawn_blocking(move || {
+                    write_llama_crash_report(
+                        "runtime-exit",
+                        exit_status.as_deref(),
+                        preview.as_ref(),
+                        &stderr,
+                    )
+                })
+                .await;
+                break;
+            }
+        }
+    });
+}
+
+async fn reconcile_runtime_from_status(s: &mut crate::state::AppState) {
+    // The lifecycle owner may have detached a still-running child while it
+    // stops off-lock. Only that owner can clean up during the transition.
+    // A status poll must keep returning immediately while it runs.
+    let model_load_mutex = s.model_load_mutex.clone();
+    let Ok(_load_guard) = model_load_mutex.try_lock() else {
+        return;
+    };
+    if s.process.check_crashed().await {
+        clear_runtime_after_backend_exit(s, Some("llama-server exited unexpectedly.".to_string()));
+    } else if s.process.mark_idle_if_no_child() {
+        clear_runtime_after_backend_exit(s, None);
+    }
+}
+
 pub async fn collect_process_status(state: SharedState) -> Result<ProcessStatusInfo, String> {
     {
         let mut s = state.write().await;
-        if s.process.check_crashed().await {
-            clear_runtime_after_backend_exit(
-                &mut s,
-                Some("llama-server exited unexpectedly.".to_string()),
-            );
-        } else if s.process.mark_idle_if_no_child() {
-            clear_runtime_after_backend_exit(&mut s, None);
-        }
+        reconcile_runtime_from_status(&mut s).await;
         let reconciled = crate::state::reconcile_orphaned_generation_state(&mut s);
         if !reconciled.is_empty() {
             tracing::warn!(
@@ -4018,8 +4514,14 @@ fn get_system_ram_mb() -> u64 {
     0
 }
 
-#[tauri::command]
-pub async fn get_gpu_stats() -> Result<GpuStats, String> {
+struct DedicatedGpuMemory {
+    name: String,
+    used_mb: u64,
+    dedicated_mb: u64,
+    free_mb: u64,
+}
+
+fn query_gpu_memory() -> Result<Vec<DedicatedGpuMemory>, String> {
     let output = command_no_window("nvidia-smi")
         .args([
             "--query-gpu=name,memory.used,memory.total,memory.free",
@@ -4034,17 +4536,33 @@ pub async fn get_gpu_stats() -> Result<GpuStats, String> {
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next().ok_or("No output from nvidia-smi")?;
-    let parts: Vec<&str> = line.splitn(4, ',').collect();
-    if parts.len() < 4 {
-        return Err(format!("Unexpected nvidia-smi output: {line}"));
-    }
+    text.lines()
+        .map(|line| {
+            let parts: Vec<&str> = line.splitn(4, ',').collect();
+            if parts.len() != 4 {
+                return Err(format!("Unexpected nvidia-smi output: {line}"));
+            }
+            Ok(DedicatedGpuMemory {
+                name: parts[0].trim().to_string(),
+                used_mb: parts[1].trim().parse().unwrap_or(0),
+                dedicated_mb: parts[2].trim().parse().unwrap_or(0),
+                free_mb: parts[3].trim().parse().unwrap_or(0),
+            })
+        })
+        .collect()
+}
 
+#[tauri::command]
+pub async fn get_gpu_stats() -> Result<GpuStats, String> {
+    let gpu = query_gpu_memory()?
+        .into_iter()
+        .next()
+        .ok_or("No output from nvidia-smi")?;
     Ok(GpuStats {
-        name: parts[0].trim().to_string(),
-        used_mb: parts[1].trim().parse().unwrap_or(0),
-        dedicated_mb: parts[2].trim().parse().unwrap_or(0),
-        free_mb: parts[3].trim().parse().unwrap_or(0),
+        name: gpu.name,
+        used_mb: gpu.used_mb,
+        dedicated_mb: gpu.dedicated_mb,
+        free_mb: gpu.free_mb,
         system_ram_mb: get_system_ram_mb(),
     })
 }
@@ -4245,6 +4763,7 @@ async fn load_saved_model_snapshot(
         snapshot.overrides,
         false,
         true,
+        None,
     )
     .await
 }

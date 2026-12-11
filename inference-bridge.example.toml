@@ -20,6 +20,15 @@ tool_argument_repair_enabled = true
 api_model_autoload_enabled = false
 # Empty or omitted means no Bearer auth is required.
 api_key = ""
+# API inference admission control. Requests beyond the queue depth get HTTP
+# 429; requests that wait longer than the timeout for a slot get HTTP 503.
+# 0 disables the respective bound.
+max_queued_requests = 64
+queue_wait_timeout_secs = 900
+# Request timeline (sessions.db request_timeline) retention. Pruned at startup and hourly
+# on a background thread. Unfinished workflows are never pruned. 0 = unlimited.
+request_timeline_retention_days = 14
+request_timeline_max_rows = 200000
 # Optional server defaults can be added when needed:
 # default_temperature = 0.2
 # default_top_p = 0.95
@@ -112,7 +121,7 @@ template_mode = "repo"
 # Model-specific template kwargs only; use reasoning_mode for thinking on/off.
 # chat_template_kwargs_json = "{}"
 # Leave KV precision on auto to use the backend default. Per-model settings can
-# select f16, bf16, q8_0, q4_0, or custom K/V types.
+# select f16, bf16, f8_e4m3 (FP8), q8_0, q4_0, or custom K/V types.
 kv_cache_precision = "f16"
 cache_type_k = "f16"
 cache_type_v = "f16"

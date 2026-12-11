@@ -83,6 +83,16 @@ impl ModelProfile {
     /// rescues models whose names are unrecognized — so a renamed or obscurely
     /// named GGUF gets a real profile instead of falling through to `Generic`.
     pub fn detect_with_arch(model_name: &str, architecture: Option<&str>) -> Self {
+        let is_qwen4 = crate::models::identity::normalized_model_identity(model_name)
+            .contains("qwen435ba3b")
+            || architecture.is_some_and(|arch| arch.eq_ignore_ascii_case("qwen4exp"));
+        if is_qwen4 {
+            let mut profile = Self::qwen3_5();
+            profile.max_context_window = Some(1_048_576);
+            profile.disable_thinking_for_tools = false;
+            return profile;
+        }
+
         let mut profile = Self::detect_by_name(model_name);
 
         if let Some(arch_profile) = architecture.and_then(Self::detect_by_architecture) {
@@ -611,6 +621,22 @@ impl std::fmt::Display for ModelFamily {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_uses_native_multimodal_tool_handling() {
+        for (filename, architecture) in [
+            ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", None),
+            ("local-model.gguf", Some("qwen4exp")),
+        ] {
+            let profile = ModelProfile::detect_with_arch(filename, architecture);
+            assert_eq!(profile.family, ModelFamily::Qwen3_5);
+            assert_eq!(profile.tool_call_format, ToolCallFormat::QwenXml);
+            assert!(profile.supports_vision);
+            assert!(!profile.disable_thinking_for_tools);
+            assert_eq!(profile.default_context_window, Some(32768));
+            assert_eq!(profile.max_context_window, Some(1_048_576));
+        }
+    }
 
     #[test]
     fn detect_qwen3_5() {

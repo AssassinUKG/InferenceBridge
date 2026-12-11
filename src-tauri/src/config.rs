@@ -143,6 +143,17 @@ pub struct ServerConfig {
     /// Optional API key required on all public API requests (Bearer token).
     /// Empty string or None = no authentication required.
     pub api_key: Option<String>,
+    /// Maximum number of API inference requests allowed to wait for a slot.
+    /// Further requests are refused with HTTP 429. 0 = unbounded.
+    pub max_queued_requests: u32,
+    /// Maximum seconds an API inference request may wait for a slot before it
+    /// is refused with HTTP 503. 0 = wait indefinitely.
+    pub queue_wait_timeout_secs: u64,
+    /// Delete request timeline rows older than this many days. 0 = keep forever.
+    pub request_timeline_retention_days: u32,
+    /// Keep at most this many request timeline rows (oldest pruned first).
+    /// 0 = no row cap.
+    pub request_timeline_max_rows: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +311,8 @@ pub struct ProcessConfig {
     pub use_jinja: bool,
     /// Reasoning mode passed to llama-server (--reasoning). Empty = unset.
     pub reasoning_mode: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Preserve reasoning in llama.cpp Jinja output when supported (--reasoning-preserve).
     pub reasoning_preserve: bool,
     /// Template selection mode: "builtin", "repo", or "custom".
@@ -310,7 +323,7 @@ pub struct ProcessConfig {
     pub custom_template_path: Option<String>,
     /// Optional JSON object passed to --chat-template-kwargs.
     pub chat_template_kwargs_json: Option<String>,
-    /// KV cache precision mode: "auto", "f16", "bf16", "q8_0", "q4_0", or "custom".
+    /// KV cache precision mode: "auto", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", or "custom".
     /// "auto" leaves both cache types to the configured backend.
     pub kv_cache_precision: String,
     /// Custom KV key cache type. Used only when kv_cache_precision is "custom".
@@ -437,6 +450,10 @@ impl Default for ServerConfig {
             tool_argument_repair_enabled: true,
             api_model_autoload_enabled: false,
             api_key: None,
+            max_queued_requests: 64,
+            queue_wait_timeout_secs: 900,
+            request_timeline_retention_days: 14,
+            request_timeline_max_rows: 200_000,
         }
     }
 }
@@ -607,6 +624,7 @@ impl Default for ProcessConfig {
             ctxcp: None,
             use_jinja: false,
             reasoning_mode: String::new(),
+            reasoning_effort: None,
             reasoning_preserve: false,
             template_mode: "repo".to_string(),
             template_name: None,

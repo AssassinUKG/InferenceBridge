@@ -1,4 +1,5 @@
-﻿import { useEffect, useState, type ReactNode } from "react";
+﻿import { REASONING_EFFORTS, type ReasoningEffort } from "../../lib/reasoning";
+import { useEffect, useState, type ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   BarChart3,
@@ -219,16 +220,7 @@ function profileDefaultSummary(model: ModelInfo) {
   return parts.join(" | ");
 }
 
-interface SavedModelConfig {
-  name: string;
-  contextSize: number;
-  fitMode: string;
-  useJinja: boolean;
-  reasoningMode: string;
-  templateMode: string;
-  chatTemplateKwargsJson: string;
-  extraArgs: string;
-}
+type SavedModelConfig = import("../../lib/benchmarkLaunch").SavedModelConfig;
 
 interface RecommendedModelConfig {
   name: string;
@@ -1345,6 +1337,7 @@ interface ModelLoadConfig {
   ctxcp: number;
   useJinja: boolean;
   reasoningMode: string;
+  reasoningEffort: ReasoningEffort | "";
   reasoningPreserve: boolean;
   templateMode: string;
   templateName: string;
@@ -1484,6 +1477,7 @@ function defaultModelLoadConfig(
   const savedSpecType = speculationTypeIsEnabled(settings?.spec_type) ? settings?.spec_type : null;
   const nativeMtpDefaults = defaultMtpSettings(
     model.supports_mtp && isQwen38Model(model),
+    model,
   );
   const useFreshNativeMtp = !hasPreview && nativeMtpDefaults.speculativeEnabled;
 
@@ -1520,6 +1514,7 @@ function defaultModelLoadConfig(
     cacheRamMb: preview?.cache_ram_mb ?? settings?.cache_ram_mb ?? 0,
     ctxcp: preview?.ctxcp ?? settings?.ctxcp ?? 0,
     useJinja: preview?.use_jinja ?? (recommendedPreset ? true : settings?.use_jinja ?? model.has_chat_template),
+    reasoningEffort: preview?.reasoning_effort ?? "",
     reasoningMode: preview?.reasoning_mode ?? recommendedPreset?.reasoningMode ?? (model.supports_reasoning ? settings?.reasoning_mode || "auto" : "off"),
     reasoningPreserve: preview?.reasoning_preserve ?? (recommendedPreset ? false : settings?.reasoning_preserve ?? false),
     templateMode: preview?.template_mode ?? (model.template_mode === "repo" ? "repo" : recommendedPreset && model.has_chat_template ? "builtin" : model.template_mode ?? settings?.template_mode ?? "repo"),
@@ -1632,6 +1627,7 @@ export function ModelLoadDialog({
     return OFFICIAL_SETTING_OPTIONS.find((option) => option.presetId === defaultPreset?.id)?.id ?? "direct";
   });
   const [bf16Support, setBf16Support] = useState<"unknown" | "supported" | "unsupported">("unknown");
+  const [fp8Support, setFp8Support] = useState<"unknown" | "supported" | "unsupported">("unknown");
   const gpuStats = useGpuStats();
   const maxContext = advertisedContextLimit(model);
   const recommendedPresets = recommendedLoadPresets(model);
@@ -1652,7 +1648,9 @@ export function ModelLoadDialog({
       } else if (key === "useMmap" && value === false) {
         next.useMlock = false;
       }
+      if (key === "reasoningEffort" && value) next.reasoningMode = value === "none" ? "off" : "on";
       if (key === "reasoningMode") {
+        next.reasoningEffort = "";
         next.chatTemplateKwargsJson = stripStaleThinkingKwargs(next.chatTemplateKwargsJson).value;
       }
       return next;
@@ -1684,6 +1682,7 @@ export function ModelLoadDialog({
       parallelSlots: preset.parallelSlots ?? current.parallelSlots,
       useJinja: true,
       reasoningMode: preset.reasoningMode,
+      reasoningEffort: "",
       reasoningPreserve: false,
       templateMode: model.template_mode === "repo" ? "repo" : model.has_chat_template ? "builtin" : current.templateMode,
       templateName: model.template_mode === "repo" || model.has_chat_template ? "" : current.templateName,
@@ -1800,6 +1799,7 @@ export function ModelLoadDialog({
       ctxcp: source.ctxcp > 0 ? source.ctxcp : undefined,
       useJinja: source.useJinja,
       reasoningMode: source.reasoningMode,
+      reasoningEffort: source.reasoningEffort,
       reasoningPreserve: source.reasoningPreserve,
       templateMode: source.templateMode,
       templateName: source.templateName,
@@ -1899,9 +1899,19 @@ export function ModelLoadDialog({
               : "unsupported"
             : "unknown",
         );
+        setFp8Support(
+          info.flag_support.checked
+            ? info.flag_support.supports_fp8_cache
+              ? "supported"
+              : "unsupported"
+            : "unknown",
+        );
       })
       .catch(() => {
-        if (!cancelled) setBf16Support("unknown");
+        if (!cancelled) {
+          setBf16Support("unknown");
+          setFp8Support("unknown");
+        }
       });
     return () => {
       cancelled = true;
@@ -2271,12 +2281,13 @@ export function ModelLoadDialog({
                   <option value="auto">Automatic</option>
                   <option value="f16">FP16 — Recommended quality + compatibility</option>
                   <option value="bf16">BF16 — Best quality, backend support required</option>
+                  <option value="f8_e4m3" disabled={fp8Support === "unsupported"}>FP8 E4M3 — Half-size cache, backend support required</option>
                   <option value="q8_0">Q8_0 — Balanced VRAM saving</option>
                   <option value="q4_0">Q4_0 — Maximum VRAM saving</option>
                   <option value="custom">Custom — Configure K and V separately</option>
                 </select>
                 <p className="text-[10px] leading-4" style={{ color: "var(--text-2)" }}>
-                  KV cache precision affects VRAM usage and long-context quality. FP16 is the recommended full-quality default. BF16 offers similar quality when the backend supports it. Q8_0 and Q4_0 reduce VRAM usage but may reduce reasoning, recall and output consistency.
+                  KV cache precision affects VRAM usage and long-context quality. FP16 is the recommended full-quality default. BF16 offers similar quality when the backend supports it. FP8 E4M3 uses half the cache storage of FP16. Lower-precision caches can affect recall and output consistency.
                 </p>
                 {(config.kvCachePrecision === "f16" || config.kvCachePrecision === "bf16") && (
                   <p className="text-[10px] font-semibold leading-4" style={{ color: "#6ee7b7" }}>
@@ -2286,6 +2297,15 @@ export function ModelLoadDialog({
                 {(config.kvCachePrecision === "q8_0" || config.kvCachePrecision === "q4_0") && (
                   <p className="text-[10px] font-semibold leading-4" style={{ color: "#fcd34d" }}>
                     Quantised KV cache saves VRAM but may reduce quality, especially with long contexts.
+                  </p>
+                )}
+                {(config.kvCachePrecision === "f8_e4m3"
+                  || (isCustomKvCachePrecision(config.kvCachePrecision)
+                    && (config.kvCacheTypeK === "f8_e4m3" || config.kvCacheTypeV === "f8_e4m3"))) && (
+                  <p className="text-[10px] leading-4" style={{ color: "var(--text-2)" }}>
+                    {fp8Support === "unsupported"
+                      ? "The configured runtime does not advertise FP8 cache support. Update llama.cpp or select another precision."
+                      : "FP8 E4M3 requires a compatible llama.cpp runtime and backend. It reduces cache memory; speed depends on your model and hardware."}
                   </p>
                 )}
                 {(
@@ -2307,6 +2327,7 @@ export function ModelLoadDialog({
                       <select aria-label="K Cache Precision" className="ib-field w-full" value={config.kvCacheTypeK} onChange={(event) => updateConfig("kvCacheTypeK", event.target.value as KvCacheType)}>
                         <option value="f16">FP16</option>
                         <option value="bf16">BF16</option>
+                        <option value="f8_e4m3" disabled={fp8Support === "unsupported"}>FP8 E4M3</option>
                         <option value="q8_0">Q8_0</option>
                         <option value="q4_0">Q4_0</option>
                       </select>
@@ -2315,6 +2336,7 @@ export function ModelLoadDialog({
                       <select aria-label="V Cache Precision" className="ib-field w-full" value={config.kvCacheTypeV} onChange={(event) => updateConfig("kvCacheTypeV", event.target.value as KvCacheType)}>
                         <option value="f16">FP16</option>
                         <option value="bf16">BF16</option>
+                        <option value="f8_e4m3" disabled={fp8Support === "unsupported"}>FP8 E4M3</option>
                         <option value="q8_0">Q8_0</option>
                         <option value="q4_0">Q4_0</option>
                       </select>
@@ -2340,6 +2362,13 @@ export function ModelLoadDialog({
                 </div>
               </LoadField>
             )}
+
+            {model.supports_reasoning && <LoadField label="Reasoning effort default" hint="Saved with this model. Native levels are verified after loading; unsupported choices are disabled. Max output tokens includes reasoning.">
+              <select aria-label="Model reasoning effort" value={config.reasoningEffort} onChange={event => updateConfig("reasoningEffort", event.target.value as ReasoningEffort | "")} className="w-full rounded border border-white/10 bg-[var(--surface-2)] p-2 text-xs">
+                <option value="">Follow reasoning mode / template default</option>
+                {REASONING_EFFORTS.map(effort => <option key={effort} value={effort} disabled={(loadedPreview?.reasoning_effort_levels?.length ?? 0) <= 1 || !loadedPreview?.reasoning_effort_levels?.includes(effort)}>{effort}{!loadedPreview?.reasoning_effort_levels?.includes(effort) ? " (load to verify support)" : ""}</option>)}
+              </select>
+            </LoadField>}
 
             {model.supports_vision && (
               <LoadField label="Vision projector" hint={visionStatus}>
@@ -3590,6 +3619,7 @@ function ModelRow({
   const [chatTemplateKwargsJson, setChatTemplateKwargsJson] = useState("");
   const [extraArgs, setExtraArgs] = useState("");
   const [configName, setConfigName] = useState("");
+  const [profileRuntime, setProfileRuntime] = useState<LoadModelOptions>();
   const [savedConfigs, setSavedConfigs] = useState<SavedModelConfig[]>([]);
   const [supportsVision, setSupportsVision] = useState(model.supports_vision);
   const [visionSaving, setVisionSaving] = useState(false);
@@ -3631,6 +3661,7 @@ function ModelRow({
   }
 
   function applySavedConfig(config: SavedModelConfig) {
+    setProfileRuntime(config.runtime);
     setContextSize(config.contextSize);
     setFitMode(config.fitMode);
     setUseJinja(config.useJinja);
@@ -3646,6 +3677,7 @@ function ModelRow({
   }
 
   function applyRecommendedConfig(config: RecommendedModelConfig) {
+    setProfileRuntime(undefined);
     setReasoningMode(config.reasoningMode);
     if (config.useJinja != null) setUseJinja(config.useJinja);
     if (config.templateMode) setTemplateMode(config.templateMode);
@@ -3664,6 +3696,7 @@ function ModelRow({
       templateMode,
       chatTemplateKwargsJson,
       extraArgs,
+      runtime: profileRuntime,
     };
     persistSavedConfigs([...savedConfigs.filter((item) => item.name !== name), config]);
     setConfigName("");
@@ -3687,6 +3720,7 @@ function ModelRow({
   }
 
   const loadOptions: LoadModelOptions = {
+    ...profileRuntime,
     contextSize,
     fitMode,
     useJinja,

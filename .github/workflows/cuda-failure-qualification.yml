@@ -1,0 +1,33 @@
+name: CUDA failure qualification
+on:
+  workflow_dispatch:
+    inputs:
+      llama_server:
+        description: Absolute path to the pinned llama-server on the CUDA runner
+        required: true
+        type: string
+      model:
+        description: Absolute path to the qualification GGUF on the CUDA runner
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  cuda-restart:
+    # Never run untrusted pull-request code on a hardware runner.
+    runs-on: [self-hosted, Windows, X64, cuda]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Qualify isolated CUDA inference, owned process kill and restart
+        env:
+          IB_QUALIFY_SERVER: ${{ inputs.llama_server }}
+          IB_QUALIFY_MODEL: ${{ inputs.model }}
+        run: python scripts/qualify-cuda-failures.py --llama-server "$env:IB_QUALIFY_SERVER" --model "$env:IB_QUALIFY_MODEL" --report-dir .inference-bridge/cuda-ci-report
+      - name: Retain qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cuda-failure-qualification
+          path: .inference-bridge/cuda-ci-report
+          include-hidden-files: true

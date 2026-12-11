@@ -4,6 +4,7 @@ import type { MessageInfo } from "../lib/types";
 import * as api from "../lib/tauri";
 import type { SamplingParams } from "../lib/tauri";
 import {
+  chatMessageImages,
   createOptimisticUserMessage,
   reconcileLoadedSessionMessages,
 } from "../lib/chatPresentation";
@@ -13,6 +14,7 @@ interface ChatState {
   isStreaming: boolean;
   streamingText: string;
   streamingReasoning: string;
+  retryStatus: string | null;
   tokensPerSecond: number | null;
   error: string | null;
   startedAt: number | null;
@@ -23,10 +25,15 @@ const emptyChatState = (): ChatState => ({
   isStreaming: false,
   streamingText: "",
   streamingReasoning: "",
+  retryStatus: null,
   tokensPerSecond: null,
   error: null,
   startedAt: null,
 });
+
+// Stable fallback so memoized consumers do not see a fresh `messages` array on
+// every render for sessions that have no state yet.
+const EMPTY_CHAT_STATE: ChatState = emptyChatState();
 
 export function useChat(sessionId: string | null) {
   const pendingTextRef = useRef("");
@@ -36,7 +43,7 @@ export function useChat(sessionId: string | null) {
   const activeGenerationSessionRef = useRef<string | null>(null);
   const [generationSessionId, setGenerationSessionId] = useState<string | null>(null);
   const [sessionStates, setSessionStates] = useState<Record<string, ChatState>>({});
-  const state = sessionId ? sessionStates[sessionId] ?? emptyChatState() : emptyChatState();
+  const state = sessionId ? sessionStates[sessionId] ?? EMPTY_CHAT_STATE : EMPTY_CHAT_STATE;
   const updateSession = useCallback((id: string, update: (current: ChatState) => ChatState) => {
     setSessionStates((states) => ({
       ...states,
@@ -142,7 +149,7 @@ export function useChat(sessionId: string | null) {
       requestSessionId: string,
       content: string,
       sampling?: SamplingParams,
-      imageBase64?: string | null,
+      imagesBase64?: readonly string[],
       showThinking?: boolean | null
     ) => {
       if (activeGenerationSessionRef.current) {
@@ -155,7 +162,7 @@ export function useChat(sessionId: string | null) {
       const optimisticMessage = createOptimisticUserMessage(
         optimisticMessageId,
         content,
-        imageBase64,
+        imagesBase64,
       );
 
       updateSession(requestSessionId, (current) => ({
@@ -164,6 +171,7 @@ export function useChat(sessionId: string | null) {
         isStreaming: true,
         streamingText: "",
         streamingReasoning: "",
+        retryStatus: null,
         tokensPerSecond: null,
         error: null,
         startedAt: Date.now(),
@@ -185,11 +193,24 @@ export function useChat(sessionId: string | null) {
         });
         cleanups.push(thinkingUnsub);
 
+        cleanups.push(await listen<string>("stream-retrying", (event) => {
+          updateSession(requestSessionId, (current) => ({ ...current, retryStatus: event.payload }));
+        }));
+        cleanups.push(await listen<{ text: string; reasoning?: string }>("stream-replace", (event) => {
+          const { text, reasoning } = event.payload;
+          flushStreamingBuffers();
+          cancelStreamingFlush();
+          updateSession(requestSessionId, (current) => ({
+            ...current, streamingText: text, streamingReasoning: reasoning ?? current.streamingReasoning, retryStatus: null,
+          }));
+        }));
+
         const doneUnsub = await listen<number>("stream-done", (event) => {
           flushStreamingBuffers();
           updateSession(requestSessionId, (current) => ({
             ...current,
             tokensPerSecond: event.payload,
+            retryStatus: null,
           }));
         });
         cleanups.push(doneUnsub);
@@ -201,12 +222,13 @@ export function useChat(sessionId: string | null) {
             ...current,
             isStreaming: false,
             error: event.payload,
+            retryStatus: null,
             startedAt: null,
           }));
         });
         cleanups.push(errorUnsub);
 
-        await api.sendMessage(requestSessionId, content, sampling, imageBase64, showThinking);
+        await api.sendMessage(requestSessionId, content, sampling, imagesBase64, showThinking);
         generationCompleted = true;
         flushStreamingBuffers();
         const messages = await api.getSessionMessages(requestSessionId);
@@ -215,6 +237,7 @@ export function useChat(sessionId: string | null) {
           messages,
           streamingText: "",
           streamingReasoning: "",
+          retryStatus: null,
           isStreaming: false,
           startedAt: null,
         }));
@@ -236,6 +259,7 @@ export function useChat(sessionId: string | null) {
             : String(error),
           streamingText: generationCompleted && persistedMessages ? "" : current.streamingText,
           streamingReasoning: generationCompleted && persistedMessages ? "" : current.streamingReasoning,
+          retryStatus: null,
           startedAt: null,
         }));
         if (!generationCompleted) throw error;
@@ -259,11 +283,11 @@ export function useChat(sessionId: string | null) {
     async (
       content: string,
       sampling?: SamplingParams,
-      imageBase64?: string | null,
+      imagesBase64?: readonly string[],
       showThinking?: boolean | null,
     ) => {
       if (!sessionId) throw new Error("Select a conversation before sending.");
-      return sendMessageForSession(sessionId, content, sampling, imageBase64, showThinking);
+      return sendMessageForSession(sessionId, content, sampling, imagesBase64, showThinking);
     },
     [sessionId, sendMessageForSession],
   );
@@ -271,15 +295,25 @@ export function useChat(sessionId: string | null) {
   const stopGeneration = useCallback(async () => {
     const requestSessionId = activeGenerationSessionRef.current;
     if (!requestSessionId) return;
-    await api.stopGeneration(requestSessionId);
-    flushStreamingBuffers();
-    cancelStreamingFlush();
-    updateSession(requestSessionId, (current) => ({
-      ...current,
-      isStreaming: false,
-      error: "Generation stopped. Any visible reply is incomplete.",
-      startedAt: null,
-    }));
+    let stopError: unknown = null;
+    try {
+      await api.stopGeneration(requestSessionId);
+    } catch (error) {
+      stopError = error;
+    } finally {
+      // Always leave the streaming state, even if the backend stop call fails,
+      // so the composer and Stop control never get stuck.
+      flushStreamingBuffers();
+      cancelStreamingFlush();
+      updateSession(requestSessionId, (current) => ({
+        ...current,
+        isStreaming: false,
+        error: stopError
+          ? `Stop request failed: ${String(stopError)}. Any visible reply is incomplete.`
+          : "Generation stopped. Any visible reply is incomplete.",
+        startedAt: null,
+      }));
+    }
   }, [cancelStreamingFlush, flushStreamingBuffers, updateSession]);
 
   const retryFromMessage = useCallback(async (
@@ -303,7 +337,7 @@ export function useChat(sessionId: string | null) {
     if (userIndex < 0) return;
     const userMessage = state.messages[userIndex];
     const content = userMessage.content ?? "";
-    const imageBase64 = userMessage.image_base64 ?? null;
+    const imagesBase64 = chatMessageImages(userMessage);
 
     try {
       await api.truncateMessagesFrom(sessionId, userMessage.id);
@@ -312,7 +346,7 @@ export function useChat(sessionId: string | null) {
         messages: current.messages.filter((message) => message.id < userMessage.id),
         error: null,
       }));
-      await sendMessage(content, sampling, imageBase64, showThinking);
+      await sendMessage(content, sampling, imagesBase64, showThinking);
     } catch (error) {
       updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
     }
@@ -334,7 +368,7 @@ export function useChat(sessionId: string | null) {
         messages: current.messages.filter((candidate) => candidate.id < message.id),
         error: null,
       }));
-      await sendMessage(content.trim(), sampling, message.image_base64 ?? null, showThinking);
+      await sendMessage(content.trim(), sampling, chatMessageImages(message), showThinking);
     } catch (error) {
       updateSession(sessionId, (current) => ({ ...current, error: String(error) }));
     }

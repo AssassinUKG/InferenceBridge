@@ -1,7 +1,12 @@
 pub mod benchmark;
+pub mod benchmark_agent;
+pub mod benchmark_quality;
+pub mod chat_recovery;
 pub mod client;
 pub mod download;
+pub mod job_object;
 pub mod knowledge;
 pub mod process;
+pub mod reasoning;
 pub mod scheduler;
 pub mod streaming;
