@@ -25,6 +25,7 @@ export function WorkflowTimelinePanel({ mode }: { mode: "workflows" | "timeline"
   const [actions, setActions] = useState<api.WorkflowActionInfo[]>([]);
   const [events, setEvents] = useState<api.RequestTimelineEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [timelineWarning, setTimelineWarning] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reviewedResult, setReviewedResult] = useState("");
@@ -35,6 +36,7 @@ export function WorkflowTimelinePanel({ mode }: { mode: "workflows" | "timeline"
   const refresh = useCallback(async (refreshVerification = false) => {
     const [runs, timelines] = await Promise.all([api.listToolWorkflows(refreshVerification), api.listRequestTimelines()]);
     setWorkflows(runs); setRequests(timelines);
+    setTimelineWarning(await api.getTimelineWarning().catch(() => null));
     if (selected) {
       const nextEvents = await api.getRequestTimeline(selected);
       if (selectedRef.current !== selected) return;
@@ -69,6 +71,7 @@ export function WorkflowTimelinePanel({ mode }: { mode: "workflows" | "timeline"
     <div className="shrink-0 border-b border-white/10 px-5 py-3">
       <div className="flex items-center justify-between gap-2"><h2 className="text-sm font-semibold">{mode === "workflows" ? "Recoverable tool workflows" : "Request timeline"}</h2><button className={button} disabled={busy} onClick={() => void act(() => refresh(mode === "workflows"), "Refreshed")}>Refresh</button></div>
       <p className="mt-1 text-xs text-[var(--text-2)]">{mode === "workflows" ? "New tool workflows are checkpointed from this build onward. Completed actions reuse their recorded results; interrupted actions require review." : "Persistent inference, tool and recovery events. New requests are recorded from this build onward."}</p>
+      {timelineWarning && <p role="alert" className="mt-2 text-xs text-amber-300">{timelineWarning}</p>}
       {error && <p role="alert" className="mt-2 whitespace-pre-wrap text-xs text-red-300">{error}</p>}
       {notice && <p role="status" className="mt-2 text-xs text-emerald-300">{notice}</p>}
     </div>

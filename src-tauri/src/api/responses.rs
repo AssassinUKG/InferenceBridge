@@ -166,11 +166,120 @@ pub struct ResponsesResponse {
     pub object: &'static str,
     pub created_at: u64,
     pub status: &'static str,
+    pub incomplete_details: Option<serde_json::Value>,
     pub model: String,
     pub output: Vec<serde_json::Value>,
     pub usage: ResponsesUsage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>,
+}
+
+// Keep local continuation data in this IB instance only. Cache encoded items
+// so the byte budget is exact and decoding never holds the shared state lock.
+#[derive(Default)]
+pub(crate) struct ResponseHistory {
+    entries: std::collections::VecDeque<(String, std::sync::Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl ResponseHistory {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_RESPONSES: usize = 128;
+
+    fn put(&mut self, id: String, bytes: std::sync::Arc<[u8]>) {
+        if bytes.len() > Self::MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= Self::MAX_RESPONSES
+            || self.bytes + bytes.len() > Self::MAX_BYTES
+        {
+            let Some((_, old)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+        self.bytes += bytes.len();
+        self.entries.push_back((id, bytes));
+    }
+
+    fn get(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, data)| data.clone())
+    }
+
+    pub(crate) fn rename(&mut self, original: &str, public: &str) {
+        if let Some((key, _)) = self
+            .entries
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == original)
+        {
+            *key = public.to_string();
+        }
+    }
+}
+
+fn input_items(input: ResponseInput) -> Vec<serde_json::Value> {
+    match input {
+        ResponseInput::Items(items) => items,
+        ResponseInput::Text(text) => vec![serde_json::json!({"role":"user","content":text})],
+    }
+}
+
+async fn continue_response(
+    state: &SharedState,
+    request: &mut ResponsesRequest,
+) -> Result<(), ApiErrorResponse> {
+    let Some(id) = request.previous_response_id.as_deref() else {
+        return Ok(());
+    };
+    let cached = state.read().await.response_history.get(id).ok_or_else(|| {
+        ApiErrorResponse::bad_request(
+            "Unknown or expired previous_response_id. Send the full conversation in input.",
+        )
+    })?;
+    let mut items: Vec<serde_json::Value> = serde_json::from_slice(&cached)
+        .map_err(|_| ApiErrorResponse::bad_request("Unreadable response history"))?;
+    let input = std::mem::replace(&mut request.input, ResponseInput::Items(Vec::new()));
+    items.extend(input_items(input));
+    request.input = ResponseInput::Items(items);
+    Ok(())
+}
+
+async fn remember_response(
+    state: &SharedState,
+    id: &str,
+    input: Option<ResponseInput>,
+    visible: &str,
+    calls: &[serde_json::Value],
+) {
+    let Some(input) = input else { return };
+    let mut items = input_items(input);
+    if !visible.is_empty() {
+        items.push(serde_json::json!({"role":"assistant","content":visible}));
+    }
+    items.extend_from_slice(calls);
+    if let Ok(bytes) = serde_json::to_vec(&items) {
+        let encoded = bytes.into();
+        state
+            .write()
+            .await
+            .response_history
+            .put(id.to_owned(), encoded);
+    }
+}
+
+fn response_status(cutoff: bool) -> &'static str {
+    if cutoff {
+        "incomplete"
+    } else {
+        "completed"
+    }
+}
+
+fn incomplete_details(cutoff: bool) -> Option<serde_json::Value> {
+    cutoff.then(|| serde_json::json!({"reason": "max_output_tokens"}))
 }
 
 fn now_unix_secs() -> u64 {
@@ -495,6 +604,7 @@ fn build_response_output(visible_text: String, reasoning_text: String) -> Vec<se
 fn build_response_items(
     profile: &crate::models::profiles::ModelProfile,
     raw_text: &str,
+    cutoff: bool,
 ) -> (
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
@@ -510,10 +620,14 @@ fn build_response_items(
         output.push(serde_json::json!({
             "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
             "type": "message",
-            "status": "completed",
+            "status": response_status(cutoff),
             "role": "assistant",
             "content": build_response_output(visible.clone(), reasoning.clone()),
         }));
+    }
+    // Even a parseable sibling may belong to a cut-off tool batch.
+    if cutoff {
+        return (output, Vec::new(), visible, reasoning);
     }
     let function_calls = tool_calls
         .into_iter()
@@ -579,8 +693,12 @@ pub async fn responses(
     let original_request_body = body.clone();
     let client_request_id =
         crate::replay::preferred_client_correlation_id(&headers, &original_request_body);
-    let req: ResponsesRequest = serde_json::from_value(body)
+    let mut req: ResponsesRequest = serde_json::from_value(body)
         .map_err(|error| ApiErrorResponse::bad_request(error.to_string()))?;
+    continue_response(&state, &mut req).await?;
+    let mut saved_input = (req.extra.get("store").and_then(serde_json::Value::as_bool)
+        != Some(false))
+    .then(|| req.input.clone());
     let previous_response_id = req.previous_response_id.clone();
     let chat_request = into_chat_request(req).map_err(ApiErrorResponse::bad_request)?;
     let buffer_tool_content = chat_request
@@ -592,7 +710,7 @@ pub async fn responses(
     let requested_model = chat_request.model.clone().unwrap_or_default();
     let requested_overrides =
         extract_runtime_load_overrides(chat_request.options.as_ref(), &chat_request.extra);
-    let model_name = resolve_loaded_model(
+    let (model_name, permit) = resolve_loaded_model(
         &state,
         &requested_model,
         requested_context_size,
@@ -604,7 +722,6 @@ pub async fn responses(
         s.effective_profile_for_model(&model_name)
     };
 
-    let permit = crate::api::completions::acquire_api_slot(&state, &model_name).await?;
     let (server_defaults, launch_defaults, llama_port, context_limit) = {
         let s = state.read().await;
         (
@@ -812,8 +929,10 @@ pub async fn responses(
                         stop_type,
                     timings,
                     } => {
+                        let cutoff = crate::engine::chat_recovery::stopped_at_output_limit(stopped_limit, stop_type.as_deref());
+                        let status = response_status(cutoff);
                         let (response_output, function_calls, visible, reasoning) =
-                            build_response_items(&profile, &text);
+                            build_response_items(&profile, &text, cutoff);
                         let reasoning_tokens =
                             summarize_reasoning_tokens(Some(tokens_predicted), &visible, &reasoning);
                         let replay_visible = visible.clone();
@@ -907,13 +1026,15 @@ pub async fn responses(
                             }).to_string()));
                         }
 
+                        remember_response(&state_for_stream, &response_id, saved_input.take(), &visible, &function_calls).await;
                         let completed = serde_json::json!({
-                            "type": "response.completed",
+                            "type": if cutoff { "response.incomplete" } else { "response.completed" },
                             "response": {
                                 "id": response_id,
                                 "object": "response",
                                 "created_at": created_at,
-                                "status": "completed",
+                                "status": status,
+                                "incomplete_details": incomplete_details(cutoff),
                                 "model": model_name,
                                 "output": response_output,
                                 "usage": build_usage(tokens_evaluated, tokens_predicted, reasoning_tokens),
@@ -924,7 +1045,7 @@ pub async fn responses(
                         finish_api_generation_for_request(
                             &state_for_stream,
                             &request_id,
-                            "completed",
+                            status,
                         )
                         .await;
                         yield Ok(Event::default().data(completed.to_string()));
@@ -1006,8 +1127,22 @@ pub async fn responses(
         }
     };
 
+    let cutoff = crate::engine::chat_recovery::stopped_at_output_limit(
+        response.stopped_limit,
+        response.stop_type.as_deref(),
+    );
+    let status = response_status(cutoff);
     let (output, function_calls, visible_text, reasoning_text) =
-        build_response_items(&profile, &response.content);
+        build_response_items(&profile, &response.content, cutoff);
+    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+    remember_response(
+        &state,
+        &response_id,
+        saved_input,
+        &visible_text,
+        &function_calls,
+    )
+    .await;
     let reasoning_tokens = summarize_reasoning_tokens(
         response
             .tokens_predicted
@@ -1076,13 +1211,14 @@ pub async fn responses(
         canonical,
     )
     .await;
-    finish_api_generation_for_request(&state, &request_id, "completed").await;
+    finish_api_generation_for_request(&state, &request_id, status).await;
 
     Ok(Json(ResponsesResponse {
-        id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+        id: response_id,
         object: "response",
         created_at: now_unix_secs(),
-        status: "completed",
+        status,
+        incomplete_details: incomplete_details(cutoff),
         model: model_name,
         output,
         usage: build_usage(
@@ -1129,6 +1265,62 @@ mod tests {
             options: None,
             extra: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn background_ids_and_history_eviction_are_instance_local() {
+        let mut history = super::ResponseHistory::default();
+        history.put("private".into(), std::sync::Arc::from(&b"[]"[..]));
+        history.rename("private", "bg");
+        assert!(history.get("private").is_none());
+        assert!(history.get("bg").is_some());
+        for index in 0..super::ResponseHistory::MAX_RESPONSES {
+            history.put(index.to_string(), std::sync::Arc::from(&b"{}"[..]));
+        }
+        assert!(history.get("bg").is_none());
+        assert_eq!(history.bytes, 2 * super::ResponseHistory::MAX_RESPONSES);
+    }
+
+    #[test]
+    fn length_stops_leave_messages_incomplete() {
+        let profile = ModelProfile::detect("Tess-4-27B-Q4_K_M.gguf");
+        let (items, _, _, _) = build_response_items(&profile, "partial", true);
+        assert_eq!(items[0]["status"], "incomplete");
+        assert_eq!(
+            super::incomplete_details(true).unwrap()["reason"],
+            "max_output_tokens"
+        );
+        assert!(super::incomplete_details(false).is_none());
+    }
+
+    #[tokio::test]
+    async fn followup_restores_the_matching_tool_request_or_refuses_a_missing_id() {
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(
+            crate::state::AppState::new(crate::config::AppConfig::default()).unwrap(),
+        ));
+        let mut req = base_request(None);
+        req.previous_response_id = Some("resp_1".into());
+        req.input = ResponseInput::Items(vec![serde_json::json!({
+            "type":"function_call_output","call_id":"check_1","output":"failed"
+        })]);
+        assert!(super::continue_response(&state, &mut req).await.is_err());
+        let call = serde_json::json!({"type":"function_call","call_id":"check_1","name":"verify","arguments":"{}"});
+        super::remember_response(
+            &state,
+            "resp_1",
+            Some(ResponseInput::Text("Verify".into())),
+            "",
+            &[call],
+        )
+        .await;
+        assert!(super::continue_response(&state, &mut req).await.is_ok());
+        let chat = into_chat_request(req).unwrap();
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!(
+            chat.messages[1].tool_calls.as_ref().unwrap()[0]["id"],
+            "check_1"
+        );
+        assert_eq!(chat.messages[2].tool_call_id.as_deref(), Some("check_1"));
     }
 
     #[test]
@@ -1223,7 +1415,10 @@ mod tests {
             "<tool_call>{\"name\":\"clock\",\"arguments\":{\"zone\":\"Europe/London\"}}</tool_call>"
         );
 
-        let (output, calls, visible, reasoning) = build_response_items(&profile, raw);
+        let (partial, suppressed, _, _) = build_response_items(&profile, raw, true);
+        assert!(suppressed.is_empty());
+        assert!(partial.iter().all(|item| item["type"] != "function_call"));
+        let (output, calls, visible, reasoning) = build_response_items(&profile, raw, false);
 
         assert_eq!(calls.len(), 2);
         assert_eq!(output.len(), 2);

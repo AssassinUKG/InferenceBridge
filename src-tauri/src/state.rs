@@ -177,6 +177,7 @@ pub struct AppState {
     pub active_downloads: HashMap<String, ActiveDownload>,
     pub download_persist_mutex: Arc<AsyncMutex<()>>,
     pub request_scheduler: Arc<RequestScheduler>,
+    pub(crate) response_history: crate::api::responses::ResponseHistory,
     pub model_load_mutex: Arc<AsyncMutex<()>>,
     pub image_generation_progress: Option<ImageGenerationProgress>,
     pub image_generation_cancel: CancellationToken,
@@ -311,6 +312,7 @@ impl AppState {
             active_downloads,
             download_persist_mutex: Arc::new(AsyncMutex::new(())),
             request_scheduler: Arc::new(RequestScheduler::new(scheduler_limit)),
+            response_history: Default::default(),
             model_load_mutex: Arc::new(AsyncMutex::new(())),
             image_generation_progress: None,
             image_generation_cancel: CancellationToken::new(),
@@ -339,6 +341,18 @@ impl AppState {
             .map(|preview| preview.sampling_defaults)
             .unwrap_or_default()
     }
+}
+
+tokio::task_local! {
+    // A benchmark may call the normal API handler for several consecutive
+    // agent turns. Only generations started in that trial inherit its pause.
+    pub(crate) static BENCHMARK_CANCEL: CancellationToken;
+}
+
+pub(crate) fn generation_token() -> CancellationToken {
+    BENCHMARK_CANCEL
+        .try_with(CancellationToken::child_token)
+        .unwrap_or_default()
 }
 
 pub struct GenerationHandle {
@@ -384,7 +398,7 @@ impl Drop for GenerationDropGuard {
 
 pub async fn begin_api_generation(state: &SharedState, model: String) -> GenerationHandle {
     let mut s = state.write().await;
-    let cancel = CancellationToken::new();
+    let cancel = generation_token();
     s.generation_cancel = cancel.clone();
     s.cumulative_metrics.total_requests += 1;
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -554,7 +568,7 @@ pub async fn begin_live_generation(
     model: String,
 ) -> GenerationHandle {
     let mut s = state.write().await;
-    let cancel = CancellationToken::new();
+    let cancel = generation_token();
     s.generation_cancel = cancel.clone();
     s.cumulative_metrics.total_requests += 1;
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -1520,17 +1534,27 @@ mod tests {
             s.loaded_model = Some("model-a.gguf".into());
             s.process.set_state_running();
         }
-        assert!(
-            crate::api::completions::acquire_api_slot(&state, "model-a.gguf")
-                .await
-                .is_ok()
-        );
+        assert!(crate::api::completions::acquire_api_slot(
+            &state,
+            "model-a.gguf",
+            0,
+            None,
+            None,
+            &Default::default()
+        )
+        .await
+        .is_ok());
         state.write().await.loaded_model = Some("model-b.gguf".into());
-        assert!(
-            crate::api::completions::acquire_api_slot(&state, "model-a.gguf")
-                .await
-                .is_err()
-        );
+        assert!(crate::api::completions::acquire_api_slot(
+            &state,
+            "model-a.gguf",
+            0,
+            None,
+            None,
+            &Default::default()
+        )
+        .await
+        .is_err());
         // The refused request released its slot.
         assert!(!state.read().await.request_scheduler.has_in_flight());
     }

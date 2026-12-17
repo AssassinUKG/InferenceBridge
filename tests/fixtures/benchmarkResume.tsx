@@ -75,7 +75,11 @@ const qualityAnswers: Record<string, unknown[]> = {
     case "archive_benchmark_job": {
       const value = checked(args); value.revision++; value.status = "archived"; write("job",value); return value.revision;
     }
-    case "stop_generation": if (rejectTrial) { rejectTrial(new Error("Benchmark cancelled")); rejectTrial=null; } return;
+    case "stop_generation": throw new Error("Benchmark pause must never issue a global stop");
+    case "pause_benchmark_trial":
+      check(args.id === job()?.id && args.revision === job()?.revision && args.trialId === job()?.results.find((row: any) => row.status === "running")?.id, "pause must target the active trial revision");
+      if (rejectTrial) { rejectTrial(new Error("Benchmark cancelled")); rejectTrial=null; }
+      return true;
     case "run_agent_tool_loop":
     case "run_model_test": {
       const plan = job().plan;

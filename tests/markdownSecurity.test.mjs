@@ -45,7 +45,7 @@ test("Mermaid output is strict and sanitized before DOM insertion", () => {
 });
 
 test("the production lockfile resolves only patched DOMPurify and KaTeX versions", () => {
-  assert.equal(lockfile.packages["node_modules/dompurify"].version, "3.4.17");
+  assert.equal(lockfile.packages["node_modules/dompurify"].version, "3.5.1");
   const katexVersions = Object.entries(lockfile.packages)
     .filter(([path]) => /(?:^|\/)node_modules\/katex$/.test(path))
     .map(([, pkg]) => pkg.version);

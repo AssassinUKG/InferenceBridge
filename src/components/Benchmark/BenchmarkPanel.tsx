@@ -14,7 +14,7 @@ import { QUALITY_CASES, makeQualityCasePrompt, scoreQualityAnswers, summarizeQua
 import { ADVANCED_BENCHMARK_CASES, scoreAdvancedChecks, summarizeAdvancedChecks, type AdvancedBenchmarkId } from "../../lib/benchmarkAdvanced";
 import { summarizeTuningTrials } from "../../lib/benchmarkTuning";
 import { BENCHMARK_SUITE_VERSION, buildBenchmarkRunPlan, remainingBenchmarkTrials, recoverInterruptedBenchmarkRows,
-  type BenchmarkJob } from "../../lib/benchmarkRun";
+  pauseActiveTrial, type ActiveBenchmarkTrial, type BenchmarkJob } from "../../lib/benchmarkRun";
 import { replaceSamplingArgs } from "../../lib/modelLoadProfiles";
 import { parseCliArgs } from "../../lib/args";
 import type { ModelTestStats } from "../../lib/tauri";
@@ -987,6 +987,7 @@ function BenchmarkPanelImpl({
     Cyber: false,
   });
   const cancelRef = useRef(false);
+  const activeTrialRef = useRef<ActiveBenchmarkTrial | null>(null);
   const runLock = useRef(false);
   const settingsLock = useRef(false);
   const handledFocusRequest = useRef(0);
@@ -1300,7 +1301,10 @@ function BenchmarkPanelImpl({
   async function cancelBenchmarks() {
     cancelRef.current = true;
     setPauseRequested(true);
-    try { await api.stopGeneration(); } catch { /* The queue still pauses between trials. */ }
+    const paused = await pauseActiveTrial(() => activeTrialRef.current, api.pauseBenchmarkTrial).catch(() => false);
+    if (!paused && cancelRef.current) {
+      setRunNotice("Could not interrupt this trial. The queue will pause when it finishes.");
+    }
   }
 
   function rowsForJob(job: SavedBenchmarkJob) {
@@ -1446,6 +1450,7 @@ function BenchmarkPanelImpl({
           setActivity({ label: "Starting benchmark test", trial: activeTrial, awaitingBackend: true });
           const onProgress = (stage: api.BenchmarkStage) => setActivity(previous => previous?.awaitingBackend && previous.trial?.id === trial.id
             ? { ...previous, label: benchmarkStageLabel(stage) } : previous);
+          activeTrialRef.current = { job: job.id, revision: job.revision, trial: trial.id };
           const stats = input.execution === "agent-tool-loop" ? await api.runAgentToolLoop(request, onProgress)
             : await api.runModelTest({ ...request, prompt: input.prompt, maxTokens: input.maxTokens, vision: input.execution === "vision", qualityCheck: QUALITY_TEST_IDS.has(test.id) }, onProgress);
           if (QUALITY_TEST_IDS.has(test.id) && stats.output_limit_reached) {
@@ -1467,6 +1472,8 @@ function BenchmarkPanelImpl({
             error: paused ? null : message, finishedAt: new Date().toISOString() };
           const reliability = resultReliabilityGate(failed);
           result = { ...failed, reliability, advice: paused ? ["Paused; this interrupted trial will be retried on resume."] : buildAdvice(model, test, null, false, message, reliability) };
+        } finally {
+          activeTrialRef.current = null;
         }
         setActivity({ label: "Saving trial result", trial: activeTrial });
         await checkpoint(result);

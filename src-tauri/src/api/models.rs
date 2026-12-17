@@ -270,7 +270,9 @@ pub async fn load_model(
     );
 
     let load_start = std::time::Instant::now();
-    crate::commands::model::backend_load_model_with_overrides(
+    let mutex = state.read().await.model_load_mutex.clone();
+    let transition = mutex.lock().await;
+    crate::commands::model::load_idle_model_locked(
         state.clone(),
         model_name.clone(),
         context_size,
@@ -316,6 +318,7 @@ pub async fn load_model(
             force_reload: req.force_reload,
             ..Default::default()
         },
+        &transition,
     )
     .await
     .map_err(|error| {
@@ -553,7 +556,7 @@ pub struct UnloadModelRequest {
 pub async fn unload_model(
     State(state): State<SharedState>,
     body: Option<Json<UnloadModelRequest>>,
-) -> Json<serde_json::Value> {
+) -> ApiResult<Json<serde_json::Value>> {
     let instance_id = body.and_then(|b| b.instance_id.clone().or_else(|| b.model.clone()));
 
     // Fall back to the currently loaded model if no body was sent.
@@ -565,13 +568,13 @@ pub async fn unload_model(
         }
     };
 
-    match crate::commands::model::backend_unload_model(state).await {
-        Ok(_) => Json(serde_json::json!({
-            "instance_id": instance_id,
-            "status": "unloaded"
-        })),
-        Err(error) => Json(serde_json::json!({ "status": "error", "error": error })),
-    }
+    crate::commands::model::unload_idle_model(state, instance_id.as_deref())
+        .await
+        .map_err(ApiErrorResponse::service_unavailable)?;
+    Ok(Json(serde_json::json!({
+        "instance_id": instance_id,
+        "status": "unloaded"
+    })))
 }
 
 // ── OpenAI-compatible /v1/models ────────────────────────────────────────

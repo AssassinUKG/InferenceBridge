@@ -936,39 +936,26 @@ pub async fn download_llama_build(
 pub async fn stage_llama_candidate(
     app: tauri::AppHandle,
     backend: String,
+    nightly: Option<bool>,
 ) -> Result<String, String> {
     let pattern = match backend.to_lowercase().as_str() {
         "cuda" => download::asset_pattern_for("cuda"),
         "cpu" | "avx2" => download::asset_pattern_for("cpu"),
         other => return Err(format!("Unknown backend: {other}. Use 'cuda' or 'cpu'.")),
     };
-    let (tag, url, size) = download::find_release_asset(&pattern)
-        .await
-        .map_err(|error| format!("Failed to find {backend} candidate: {error}"))?;
+    let ((tag, url, size), runtime) =
+        download::candidate_packages(&pattern, nightly.unwrap_or(false))
+            .await
+            .map_err(|error| format!("Failed to find {backend} candidate: {error}"))?;
 
     let server_path = download::stage_llama_server_candidate(&app, &url, &tag, size)
         .await
         .map_err(|error| format!("Candidate download failed: {error}"))?;
 
-    if backend.eq_ignore_ascii_case("cuda") {
-        match download::find_cuda_runtime_asset(&tag, &url).await {
-            Ok(Some((runtime_tag, runtime_url, runtime_size))) => {
-                download::stage_llama_server_candidate(
-                    &app,
-                    &runtime_url,
-                    &runtime_tag,
-                    runtime_size,
-                )
-                .await
-                .map_err(|error| format!("Candidate CUDA runtime download failed: {error}"))?;
-            }
-            Ok(None) => tracing::debug!(%tag, "Candidate has no separate CUDA runtime package"),
-            Err(error) => {
-                return Err(format!(
-                    "Candidate server was staged, but its matching CUDA runtime could not be resolved: {error}"
-                ));
-            }
-        }
+    if let Some((runtime_tag, runtime_url, runtime_size)) = runtime {
+        download::stage_llama_server_candidate(&app, &runtime_url, &runtime_tag, runtime_size)
+            .await
+            .map_err(|error| format!("Candidate CUDA runtime download failed: {error}"))?;
     }
 
     let message = format!(

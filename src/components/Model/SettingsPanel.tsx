@@ -342,7 +342,7 @@ function RuntimeManager({
   loadProgress: LoadProgress | null;
   onRefresh: () => void;
   onInstall: (backend: string) => void;
-  onStageCandidate: (backend: string) => void;
+  onStageCandidate: (backend: string, nightly?: boolean) => void;
   onRollback: () => void;
 }) {
   const selectedBackend = settings.backend_preference === "cpu" ? "cpu" : "cuda";
@@ -400,16 +400,11 @@ function RuntimeManager({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 rounded px-3 py-2.5" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-          <div className="mr-auto text-sm" style={{ color: "var(--text-0)" }}>Runtime updates channel</div>
+          <div className="mr-auto text-sm" style={{ color: "var(--text-0)" }}>Stable runtime updates
+            <p className="mt-1 text-xs" style={{ color: "var(--text-2)" }}>Uses the build pinned by the official stable release. Nightlies can be staged separately without changing the active runtime.</p>
+          </div>
           <FlatBtn label={runtimeLoading ? "Checking..." : "Check for updates"} onClick={onRefresh} disabled={runtimeLoading || !!downloadingBackend} />
-          <select
-            value="stable"
-            onChange={() => {}}
-            className="rounded px-2.5 py-1.5 text-xs outline-none"
-            style={{ background: "var(--surface-3)", border: "1px solid var(--border)", color: "var(--text-1)" }}
-          >
-            <option value="stable">Stable</option>
-          </select>
+          <FlatBtn label={"Stage " + selectedBackend.toUpperCase() + " nightly"} onClick={() => onStageCandidate(selectedBackend, true)} disabled={runtimeLoading || !!downloadingBackend} />
         </div>
 
         <div>
@@ -1004,11 +999,11 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
     }
   };
 
-  const handleStageCandidate = async (backend: string) => {
+  const handleStageCandidate = async (backend: string, nightly = false) => {
     setDownloadingBackend(`candidate:${backend}`);
     setDownloadStatus(`Staging ${backend.toUpperCase()} candidate without changing the active runtime...`);
     try {
-      const result = await api.stageLlamaCandidate(backend);
+      const result = await api.stageLlamaCandidate(backend, nightly);
       setDownloadStatus(result);
       await Promise.all([loadLlamaInfo(), loadRuntimePacks()]);
       void emit("runtime-operation-notice", {
@@ -2079,7 +2074,7 @@ export function SettingsPanel({ onSaved, processStatus, loadProgress, apiAction 
           loadProgress={loadProgress}
           onRefresh={() => void handleUpdate()}
           onInstall={(backend) => void handleDownload(backend)}
-          onStageCandidate={(backend) => void handleStageCandidate(backend)}
+          onStageCandidate={(backend, nightly) => void handleStageCandidate(backend, nightly)}
           onRollback={() => void handleRollback()}
         />
         </div>

@@ -407,7 +407,7 @@ async fn run_anthropic_chat(
     let requested_model = req.model.clone().unwrap_or_default();
     let requested_tools = req.tools.clone();
     let requested_overrides = extract_runtime_load_overrides(req.options.as_ref(), &req.extra);
-    let model_name = crate::api::completions::resolve_loaded_model(
+    let (model_name, permit) = crate::api::completions::resolve_loaded_model(
         &state,
         &requested_model,
         requested_context_size,
@@ -419,7 +419,6 @@ async fn run_anthropic_chat(
         s.effective_profile_for_model(&model_name)
     };
 
-    let permit = crate::api::completions::acquire_api_slot(&state, &model_name).await?;
     let (server_defaults, launch_defaults, llama_port, context_limit, tool_argument_repair_enabled) = {
         let s = state.read().await;
         (

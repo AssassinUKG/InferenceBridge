@@ -192,6 +192,18 @@ impl RequestScheduler {
         state.active > 0 || !state.queue.is_empty()
     }
 
+    /// Atomically exclude new requests while an idle runtime is being replaced.
+    pub(crate) fn try_reserve_idle(self: &Arc<Self>) -> Option<SlotReservation> {
+        let mut state = self.state.lock().unwrap();
+        if state.active != 0 || state.reserved || !state.queue.is_empty() {
+            return None;
+        }
+        state.reserved = true;
+        Some(SlotReservation {
+            scheduler: self.clone(),
+        })
+    }
+
     pub(crate) fn try_reserve_other_slots(self: &Arc<Self>) -> Option<SlotReservation> {
         let mut state = self.state.lock().unwrap();
         if state.active != 1 || state.reserved || (state.limit > 1 && !state.queue.is_empty()) {
@@ -217,6 +229,29 @@ mod tests {
     use super::{RequestScheduler, SchedulerAdmissionError};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn idle_reservation_never_steals_a_slot_or_admits_work_during_a_switch() {
+        let scheduler = Arc::new(RequestScheduler::new(1));
+        let held = scheduler.acquire().await;
+        assert!(scheduler.try_reserve_idle().is_none());
+        drop(held);
+        let reservation = scheduler.try_reserve_idle().unwrap();
+        let other = scheduler.clone();
+        let waiting = tokio::spawn(async move { other.acquire().await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while scheduler.snapshot().queued == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("request did not queue");
+        assert_eq!(scheduler.snapshot().active, 0);
+        drop(reservation);
+        assert!(scheduler.try_reserve_idle().is_none());
+        drop(waiting.await.unwrap());
+        assert!(!scheduler.has_in_flight());
+    }
 
     #[tokio::test]
     async fn cancelled_wait_does_not_leave_a_ghost_queued_request() {

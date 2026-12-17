@@ -162,6 +162,10 @@ pub struct ServerConfig {
 pub struct ModelsConfig {
     /// Directories to scan for .gguf model files.
     pub scan_dirs: Vec<PathBuf>,
+    /// Optional exact GGUF path to load in the desktop app after scanning.
+    /// Uses the model's remembered settings. Headless launches use --model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_model: Option<PathBuf>,
 }
 
 /// Native image-generation runtime configuration.
@@ -1061,6 +1065,18 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::AppConfig;
+
+    #[test]
+    fn desktop_startup_model_is_opt_in_and_survives_a_config_save() {
+        let mut models: super::ModelsConfig = toml::from_str("scan_dirs = []").unwrap();
+        assert!(models.startup_model.is_none());
+        assert!(!toml::to_string(&models).unwrap().contains("startup_model"));
+        let path = std::env::temp_dir().join("chat models").join("test.gguf");
+        models.startup_model = Some(path.clone());
+        let restored: super::ModelsConfig =
+            toml::from_str(&toml::to_string(&models).unwrap()).unwrap();
+        assert_eq!(restored.startup_model.as_deref(), Some(path.as_path()));
+    }
 
     #[test]
     fn legacy_config_without_kv_precision_uses_the_fp16_default() {

@@ -10,10 +10,7 @@ use tauri::Emitter;
 
 use super::process::LlamaProcess;
 
-/// List of recent releases (not just latest) — used to scan for Windows binaries
-/// since some releases may not include Windows builds.
-const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
+const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases";
 const RELEASE_CHECK_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const RELEASE_CHECK_ERROR_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -59,27 +56,124 @@ async fn github_releases() -> anyhow::Result<Arc<Vec<GithubRelease>>> {
         .timeout(Duration::from_secs(15))
         .build()?;
 
-    match client.get(GITHUB_RELEASES_API).send().await {
-        Ok(response) => match response.error_for_status() {
-            Ok(response) => match response.json::<Vec<GithubRelease>>().await {
-                Ok(releases) => {
-                    let releases = Arc::new(releases);
-                    tracing::info!(
-                        release_count = releases.len(),
-                        refresh_after_minutes = RELEASE_CHECK_CACHE_TTL.as_secs() / 60,
-                        "Checked llama.cpp release packages"
-                    );
-                    cache.releases = Some(Arc::clone(&releases));
-                    cache.checked_at = Some(now);
-                    cache.last_error = None;
-                    Ok(releases)
-                }
-                Err(error) => cache_release_error(&mut cache, error.into()),
-            },
-            Err(error) => cache_release_error(&mut cache, error.into()),
-        },
-        Err(error) => cache_release_error(&mut cache, error.into()),
+    match resolve_stable_release(&client).await {
+        Ok(release) => {
+            tracing::info!(tag=%release.tag_name, "Resolved stable llama.cpp build");
+            let releases = Arc::new(vec![release]);
+            cache.releases = Some(Arc::clone(&releases));
+            cache.checked_at = Some(now);
+            cache.last_error = None;
+            Ok(releases)
+        }
+        Err(error) => cache_release_error(&mut cache, error),
     }
+}
+
+fn stable_marker(release: &GithubRelease) -> anyhow::Result<Option<&GithubAsset>> {
+    anyhow::ensure!(
+        !release.draft && !release.prerelease,
+        "Expected a published stable llama.cpp release"
+    );
+    if llama_build_number(&release.tag_name).is_some() {
+        return Ok(None);
+    }
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == "nightly-tag.txt")
+        .ok_or_else(|| {
+            anyhow::anyhow!("Stable release {} has no pinned build", release.tag_name)
+        })?;
+    anyhow::ensure!(asset.size <= 128, "Unexpected stable build marker size");
+    Ok(Some(asset))
+}
+
+fn pinned_build(marker: &str) -> anyhow::Result<&str> {
+    let tag = marker.trim();
+    anyhow::ensure!(
+        tag.starts_with('b') && llama_build_number(tag).is_some(),
+        "Invalid stable build marker"
+    );
+    Ok(tag)
+}
+
+fn validate_pinned_release(tag: &str, release: &GithubRelease) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !release.draft && release.tag_name == tag,
+        "Pinned llama.cpp build {tag} unavailable"
+    );
+    Ok(())
+}
+
+async fn resolve_stable_release(client: &reqwest::Client) -> anyhow::Result<GithubRelease> {
+    let stable = client
+        .get(format!("{GITHUB_RELEASES_API}/latest"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GithubRelease>()
+        .await?;
+    let Some(asset) = stable_marker(&stable)? else {
+        return Ok(stable);
+    };
+    // Only the nightly explicitly promoted by Stable is eligible.
+    let marker = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let tag = pinned_build(&marker)?;
+    let release = client
+        .get(format!("{GITHUB_RELEASES_API}/tags/{tag}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GithubRelease>()
+        .await?;
+    validate_pinned_release(tag, &release)?;
+    Ok(release)
+}
+
+type Package = (String, String, u64);
+
+/// Separate opt-in lookup for the isolated candidate slot. Resolve both
+/// packages together without populating the stable channel cache.
+pub async fn candidate_packages(
+    pattern: &str,
+    nightly: bool,
+) -> anyhow::Result<(Package, Option<Package>)> {
+    let releases = if nightly {
+        let mut recent = reqwest::Client::builder()
+            .user_agent("InferenceBridge/0.1")
+            .timeout(Duration::from_secs(15))
+            .build()?
+            .get(format!("{GITHUB_RELEASES_API}?per_page=10"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<GithubRelease>>()
+            .await?;
+        recent.retain(|r| r.prerelease && !r.draft && llama_build_number(&r.tag_name).is_some());
+        Arc::new(recent)
+    } else {
+        github_releases().await?
+    };
+    let patterns: Vec<_> = pattern.split('|').map(str::trim).collect();
+    let (release, server) = find_preferred_release_asset(&releases, &patterns)
+        .ok_or_else(|| anyhow::anyhow!("No compatible candidate for the selected channel"))?;
+    let package = |a: &GithubAsset| {
+        (
+            release.tag_name.clone(),
+            a.browser_download_url.clone(),
+            a.size,
+        )
+    };
+    Ok((
+        package(server),
+        matching_cuda_runtime_asset(&release.assets, &server.browser_download_url).map(package),
+    ))
 }
 
 fn cache_release_error(
@@ -118,20 +212,27 @@ pub struct ManagedRuntimeInstall {
     pub feature_probe: Option<super::process::LlamaFlagSupport>,
 }
 
+const WINDOWS_CUDA: &[&str] = &[
+    "llama-b*-bin-win-cuda-12.4-x64",
+    "llama-b*-bin-win-cuda-13.3-x64",
+    "llama-b*-bin-win-cuda",
+];
+const WINDOWS_CPU: &[&str] = &["llama-b*-bin-win-cpu-x64", "llama-b*-bin-win-avx2-x64"];
+
+fn windows_x64_patterns() -> Vec<&'static str> {
+    WINDOWS_CUDA
+        .iter()
+        .chain(WINDOWS_CPU.iter())
+        .copied()
+        .collect()
+}
+
 /// Patterns that match llama-server binary archives (contain llama-server.exe).
 /// `cudart-*` packages are excluded — they only contain CUDA runtime DLLs.
 fn server_binary_patterns() -> Vec<&'static str> {
     if cfg!(target_os = "windows") {
         if cfg!(target_arch = "x86_64") {
-            vec![
-                // Prefer CUDA 12.4 for broad NVIDIA compatibility. Keep CUDA
-                // 13.3 as a fallback without relying on GitHub asset ordering.
-                "llama-b*-bin-win-cuda-12.4-x64",
-                "llama-b*-bin-win-cuda-13.3-x64",
-                "llama-b*-bin-win-cuda",     // Future CUDA package version
-                "llama-b*-bin-win-cpu-x64",  // Current CPU package name
-                "llama-b*-bin-win-avx2-x64", // Older CPU package name
-            ]
+            windows_x64_patterns()
         } else {
             vec!["llama-b*-bin-win-arm64"]
         }
@@ -148,15 +249,14 @@ pub fn asset_pattern_for(backend: &str) -> String {
     match backend {
         "cuda" => {
             if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
-                "llama-b*-bin-win-cuda-12.4-x64|llama-b*-bin-win-cuda-13.3-x64|llama-b*-bin-win-cuda"
-                    .to_string()
+                WINDOWS_CUDA.join("|")
             } else {
                 server_binary_patterns().first().unwrap_or(&"").to_string()
             }
         }
         "cpu" | "avx2" => {
             if cfg!(target_os = "windows") {
-                "llama-b*-bin-win-cpu-x64|llama-b*-bin-win-avx2-x64".to_string()
+                WINDOWS_CPU.join("|")
             } else {
                 "llama-b*-bin-ubuntu-x64".to_string()
             }
@@ -166,7 +266,7 @@ pub fn asset_pattern_for(backend: &str) -> String {
 }
 
 /// Find a release asset containing llama-server for the given pattern.
-/// Scans up to 10 recent releases to handle releases that don't include Windows binaries.
+/// Only the build selected by the stable channel is eligible.
 /// Pattern can be pipe-separated to try multiple patterns in order.
 /// Returns (tag, download_url, size).
 pub async fn find_release_asset(pattern: &str) -> anyhow::Result<(String, String, u64)> {
@@ -591,14 +691,16 @@ struct GithubAsset {
     size: u64,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    prerelease: bool,
+    draft: bool,
     assets: Vec<GithubAsset>,
 }
 
 /// Check for a newer version of llama-server.
-/// Scans multiple recent releases in case the latest doesn't have Windows binaries.
+/// Resolve the stable build before selecting a compatible package.
 /// Returns (tag, download_url, size) if an update is available, or None if up-to-date.
 pub async fn check_for_update() -> anyhow::Result<Option<(String, String, u64)>> {
     let releases = github_releases().await?;
@@ -659,7 +761,7 @@ fn find_matching_asset<'a>(assets: &'a [GithubAsset], pattern: &str) -> Option<&
         let name = a.name.to_lowercase();
         // Must contain .zip for Windows or .tar.gz for others
         let is_archive = name.ends_with(".zip") || name.ends_with(".tar.gz");
-        if !is_archive {
+        if !is_archive || name.starts_with("cudart-") {
             return false;
         }
         // Check all fixed parts of the pattern appear in order
@@ -1230,6 +1332,34 @@ mod tests {
     }
 
     #[test]
+    fn stable_requires_a_published_release_and_its_exact_pin() {
+        let mut stable = GithubRelease {
+            tag_name: "v1.0.0".into(),
+            ..Default::default()
+        };
+        assert!(super::stable_marker(&stable).is_err());
+        stable.assets.push(asset("nightly-tag.txt"));
+        assert!(super::stable_marker(&stable).unwrap().is_some());
+        let pin = super::pinned_build("b12000\r\n").unwrap();
+        for invalid in ["", "b", "latest", "b12 b13", "b42/asset"] {
+            assert!(super::pinned_build(invalid).is_err());
+        }
+        let mut build = GithubRelease {
+            tag_name: pin.into(),
+            prerelease: true,
+            ..Default::default()
+        };
+        assert!(super::validate_pinned_release(pin, &build).is_ok());
+        assert!(super::validate_pinned_release("b12001", &build).is_err());
+        assert!(super::stable_marker(&build).is_err());
+        build.prerelease = false;
+        assert!(super::stable_marker(&build).unwrap().is_none());
+        build.draft = true;
+        assert!(super::validate_pinned_release(pin, &build).is_err());
+        assert!(super::stable_marker(&build).is_err());
+    }
+
+    #[test]
     fn newer_llama_build_is_an_update() {
         assert!(release_is_newer(Some("b9968"), "b9983"));
     }
@@ -1262,7 +1392,13 @@ mod tests {
 
     #[test]
     fn current_windows_cpu_package_name_is_supported() {
-        assert!(asset_pattern_for("cpu").contains("bin-win-cpu-x64"));
+        let packages = [asset("llama-b10273-bin-win-cpu-x64.zip")];
+        assert!(super::WINDOWS_CPU
+            .iter()
+            .any(|pattern| find_matching_asset(&packages, pattern).is_some()));
+        if cfg!(target_os = "windows") {
+            assert_eq!(asset_pattern_for("cpu"), super::WINDOWS_CPU.join("|"));
+        }
     }
 
     #[test]
@@ -1271,8 +1407,11 @@ mod tests {
             asset("llama-b10273-bin-win-cuda-13.3-x64.zip"),
             asset("llama-b10273-bin-win-cuda-12.4-x64.zip"),
         ];
-        let selected = asset_pattern_for("cuda")
-            .split('|')
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(asset_pattern_for("cuda"), super::WINDOWS_CUDA.join("|"));
+        }
+        let selected = super::WINDOWS_CUDA
+            .iter()
             .find_map(|pattern| find_matching_asset(&assets, pattern))
             .expect("a CUDA package should match");
         assert!(selected.name.contains("cuda-12.4"));
@@ -1284,13 +1423,15 @@ mod tests {
             GithubRelease {
                 tag_name: "b10870".to_string(),
                 assets: vec![asset("llama-b10870-bin-win-cpu-x64.zip")],
+                ..Default::default()
             },
             GithubRelease {
                 tag_name: "b10869".to_string(),
                 assets: vec![asset("llama-b10869-bin-win-cuda-12.4-x64.zip")],
+                ..Default::default()
             },
         ];
-        let patterns = super::server_binary_patterns();
+        let patterns = super::windows_x64_patterns();
         let (release, selected) = find_preferred_release_asset(&releases, &patterns)
             .expect("the CUDA package should remain preferred");
 

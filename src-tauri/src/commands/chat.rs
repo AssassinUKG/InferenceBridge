@@ -1349,6 +1349,12 @@ struct DesktopToolFollowUp {
     allow_tools: bool,
 }
 
+// Compaction runs on a request copy. It does not require a larger GPU cache.
+// The follow-up loop allows one attempt after ordinary compaction or growth fails.
+fn supports_overflow_compaction(context_limit: Option<u32>) -> bool {
+    matches!(context_limit, Some(32_768 | 65_536))
+}
+
 async fn stream_desktop_tool_follow_up(
     state: &SharedState,
     request: &DesktopToolLoopRequest<'_>,
@@ -1437,8 +1443,7 @@ async fn stream_desktop_tool_follow_up(
         let Some(prompt) = prompt.filter(|_| !fallback_active && !cancel.is_cancelled()) else {
             return Err(error);
         };
-        let allow_compaction =
-            context_limit == Some(65_536) || step.is_some_and(|plan| plan.to == 65_536);
+        let allow_compaction = supports_overflow_compaction(context_limit);
         let mut reload_error = None;
         if let Some(plan) =
             step.filter(|plan| prompt <= u64::from(workflow_prompt_budget(body, plan.to)))
@@ -2737,6 +2742,15 @@ mod tests {
         assert!(super::workflow_resume_binding_matches(&original, &current));
         current["runtime_snapshot"]["overrides"]["spec_draft_n_max"] = 3.into();
         assert!(!super::workflow_resume_binding_matches(&original, &current));
+    }
+
+    #[test]
+    fn f16_overflow_can_compact_without_reloading_or_changing_cache() {
+        assert!(super::ChatContextStep::for_runtime(32_768, Some("f16"), Some("f16")).is_none());
+        assert!(super::supports_overflow_compaction(Some(32_768)));
+        assert!(super::supports_overflow_compaction(Some(65_536)));
+        assert!(!super::supports_overflow_compaction(Some(8_192)));
+        assert!(!super::supports_overflow_compaction(None));
     }
 
     #[test]

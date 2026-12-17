@@ -22,6 +22,7 @@ export const resumeToolWorkflow = (id: string, revision: number, replyLimit?: nu
   invoke<void>("resume_tool_workflow", { id, revision, replyLimit: replyLimit ?? null });
 export const endToolWorkflow = (id: string, revision: number) => invoke<void>("end_tool_workflow", { id, revision });
 export const reviewWorkflowAction = (id: string, revision: number, turn: number, ordinal: number, notRun: boolean, result?: string, success = false) => invoke<void>("review_workflow_action", { id, revision, turn, ordinal, notRun, result: result ?? null, success });
+export const getTimelineWarning = () => invoke<string | null>("get_timeline_warning");
 export const listRequestTimelines = () => invoke<RequestTimelineInfo[]>("list_request_timelines");
 export const getRequestTimeline = (id: string) => invoke<RequestTimelineEvent[]>("get_request_timeline", { id });
 export const exportRequestRegression = (id: string) => invoke<unknown>("export_request_regression", { id });
@@ -312,8 +313,8 @@ export const listRuntimePacks = () =>
 export const downloadLlamaBuild = (backend: string) =>
   invoke<string>("download_llama_build", { backend });
 
-export const stageLlamaCandidate = (backend: string) =>
-  invoke<string>("stage_llama_candidate", { backend });
+export const stageLlamaCandidate = (backend: string, nightly = false) =>
+  invoke<string>("stage_llama_candidate", { backend, nightly });
 
 export const rollbackLlamaBuild = () =>
   invoke<string>("rollback_llama_build");
@@ -705,6 +706,8 @@ export const createBenchmarkJob = <TModel, TResult>(plan: import("./benchmarkRun
   invoke<import("./benchmarkRun").BenchmarkJob<TModel, TResult>>("create_benchmark_job", { plan });
 export const resumeBenchmarkJob = <TModel, TResult>(id: string, revision: number) =>
   invoke<import("./benchmarkRun").BenchmarkJob<TModel, TResult>>("resume_benchmark_job", { id, revision });
+export const pauseBenchmarkTrial = (id: string, revision: number, trialId: string) =>
+  invoke<boolean>("pause_benchmark_trial", { id, revision, trialId });
 export const saveBenchmarkJobProgress = (id: string, revision: number, result: unknown) =>
   invoke<number>("save_benchmark_job_progress", { id, revision, result });
 export const finishBenchmarkJob = <TModel, TResult>(id: string, revision: number, outcome: "paused" | "completed" | "cancelled") =>

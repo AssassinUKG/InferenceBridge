@@ -6,6 +6,28 @@ import {
 
 import { supportedEfforts, type ReasoningEffort } from "./reasoning.ts";
 
+export interface ActiveBenchmarkTrial {
+  job: string;
+  revision: number;
+  trial: string;
+}
+
+// Pause can arrive while the backend is still checking the trial checkpoint.
+// Never redirect a late pause to another trial or to global generation stop.
+export async function pauseActiveTrial(
+  current: () => ActiveBenchmarkTrial | null,
+  pause: (job: string, revision: number, trial: string) => Promise<boolean>,
+): Promise<boolean> {
+  const target = current();
+  if (!target) return true;
+  for (const delay of [0, 25, 75, 150]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (current() !== target) return true;
+    if (await pause(target.job, target.revision, target.trial)) return true;
+  }
+  return current() !== target;
+}
+
 // Bump when prompts, scoring, or trial semantics change incompatibly.
 export const BENCHMARK_SUITE_VERSION = "2026-11-19.1";
 

@@ -328,16 +328,22 @@ impl LlamaClient {
         request: &serde_json::Value,
     ) -> Result<reqwest::Response> {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        Ok(self.client.post(&url).json(request).send().await?)
+        let outgoing = super::chat_recovery::guide_file_reads(request);
+        if matches!(outgoing, std::borrow::Cow::Owned(_)) {
+            tracing::debug!("Paused read_file for this request after repeated failed reads");
+        }
+        Ok(self.client.post(&url).json(outgoing.as_ref()).send().await?)
     }
 
     /// Ask the loaded model to count the fully templated chat request, including
     /// tool schemas and multimodal content, without starting generation.
     pub async fn chat_input_tokens(&self, request: &serde_json::Value) -> Result<u32> {
         let url = format!("{}/v1/chat/completions/input_tokens", self.base_url);
+        // Count the same temporary instructions and tools used for generation.
+        let outgoing = super::chat_recovery::guide_file_reads(request);
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            self.client.post(&url).json(request).send(),
+            self.client.post(&url).json(outgoing.as_ref()).send(),
         )
         .await??;
         if !response.status().is_success() {

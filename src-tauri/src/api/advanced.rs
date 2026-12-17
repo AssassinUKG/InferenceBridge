@@ -166,7 +166,7 @@ fn write_background_store(payload: &[u8]) {
 }
 
 fn public_background_record(record: &BackgroundResponseRecord) -> Value {
-    if record.status == "completed" {
+    if matches!(record.status.as_str(), "completed" | "incomplete") {
         if let Some(result) = record.result.clone() {
             return result;
         }
@@ -270,11 +270,23 @@ pub async fn create_background_response(
 
         match outcome {
             Ok(mut value) => {
+                let status = if value["status"] == "incomplete" {
+                    "incomplete"
+                } else {
+                    "completed"
+                };
+                if let Some(original) = value["id"].as_str() {
+                    state
+                        .write()
+                        .await
+                        .response_history
+                        .rename(original, &task_id);
+                }
                 if let Some(object) = value.as_object_mut() {
                     object.insert("id".to_string(), Value::String(task_id.clone()));
                     object.insert("background".to_string(), Value::Bool(true));
                 }
-                update_background_status(&task_id, "completed", Some(value), None);
+                update_background_status(&task_id, status, Some(value), None);
             }
             Err(error) if cancel.is_cancelled() => {
                 update_background_status(&task_id, "cancelled", None, Some(error));
@@ -1046,6 +1058,26 @@ mod tests {
     };
     use crate::models::profiles::ModelProfile;
     use crate::models::scanner::ScannedModel;
+
+    #[test]
+    fn polling_preserves_incomplete_output_and_reason() {
+        let partial = serde_json::json!({
+            "id":"bg_1", "status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[{"type":"message","status":"incomplete"}]
+        });
+        let record = super::BackgroundResponseRecord {
+            id: "bg_1".into(),
+            object: "response".into(),
+            status: "incomplete".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            request: serde_json::Value::Null,
+            result: Some(partial.clone()),
+            error: None,
+        };
+        assert_eq!(super::public_background_record(&record), partial);
+    }
 
     fn model(name: &str, gib: u64) -> ScannedModel {
         ScannedModel {

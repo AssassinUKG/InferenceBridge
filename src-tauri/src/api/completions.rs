@@ -833,7 +833,9 @@ fn registry_model_matches_api_request(
 
     let requested_name = normalize_model_match_name(requested);
     let filename = normalize_model_match_name(&model.filename);
-    if filename == requested_name || filename.trim_end_matches(".gguf") == requested_name {
+    if !std::path::Path::new(requested).is_absolute()
+        && (filename == requested_name || filename.trim_end_matches(".gguf") == requested_name)
+    {
         return true;
     }
 
@@ -969,6 +971,10 @@ fn context_size_for_reload(
 pub(crate) async fn acquire_api_slot(
     state: &SharedState,
     model_name: &str,
+    generation: u64,
+    model_ref: Option<&crate::models::runtime_ref::RuntimeModelRef>,
+    context_size: Option<u32>,
+    overrides: &RuntimeLoadOverrides,
 ) -> Result<RequestPermit, ApiErrorResponse> {
     let (scheduler, max_queued, timeout) = {
         let s = state.read().await;
@@ -979,9 +985,12 @@ pub(crate) async fn acquire_api_slot(
                 .then(|| std::time::Duration::from_secs(s.config.server.queue_wait_timeout_secs)),
         )
     };
-    let permit = scheduler
-        .acquire_bounded(max_queued, timeout)
-        .await
+    let cancel = crate::state::generation_token();
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ApiErrorResponse::service_unavailable("Benchmark cancelled")),
+        permit = scheduler.acquire_bounded(max_queued, timeout) => permit,
+    }
         .map_err(|error| match error {
             crate::engine::scheduler::SchedulerAdmissionError::QueueFull { .. } => {
                 ApiErrorResponse::too_many_requests(error.to_string())
@@ -990,12 +999,22 @@ pub(crate) async fn acquire_api_slot(
                 ApiErrorResponse::service_unavailable(error.to_string())
             }
         })?;
+    // Never wait on the scheduler while holding the lifecycle lock. A chat
+    // holding the last slot may need that lock for its own context recovery.
+    let mutex = state.read().await.model_load_mutex.clone();
+    let _transition = mutex.lock().await;
     let s = state.read().await;
-    let still_loaded = s.loaded_model.as_deref() == Some(model_name)
-        && matches!(s.process.state(), ProcessState::Running);
+    let preview = s.last_launch_preview.as_ref();
+    let still_loaded = s.loading_generation == generation
+        && s.loaded_model_ref.as_ref() == model_ref
+        && s.loaded_model.as_deref() == Some(model_name)
+        && matches!(s.process.state(), ProcessState::Running)
+        && context_request_matches_preview(context_size, preview)
+        && (!has_runtime_load_overrides(overrides)
+            || preview.is_some_and(|launch| api_overrides_match_preview(overrides, launch)));
     if !still_loaded {
         return Err(ApiErrorResponse::service_unavailable(format!(
-            "The managed model changed while this request was waiting for a slot (expected '{model_name}', now {:?}). Retry the request.",
+            "The managed runtime changed or cannot satisfy the requested settings (expected '{model_name}', now {:?}). Retry the request.",
             s.loaded_model
         )));
     }
@@ -1357,34 +1376,20 @@ pub(crate) async fn completion_failure_diagnostics(
     )
 }
 
-async fn swap_model_for_api(
-    state: &SharedState,
-    model_name: &str,
-    context_size: Option<u32>,
-    overrides: RuntimeLoadOverrides,
-) -> Result<(), String> {
-    crate::commands::model::backend_load_model_with_overrides(
-        state.clone(),
-        model_name.to_string(),
-        context_size,
-        overrides,
-    )
-    .await
-    .map(|_| ())
-}
-
 pub(crate) async fn resolve_loaded_model(
     state: &SharedState,
     requested_model: &str,
     requested_context_size: Option<u32>,
     requested_overrides: RuntimeLoadOverrides,
-) -> Result<String, ApiErrorResponse> {
+) -> Result<(String, RequestPermit), ApiErrorResponse> {
     let exact_alias_target =
         crate::api::models::resolve_managed_alias_for_api(state, requested_model.trim()).await?;
     let effective_requested_model = exact_alias_target
         .as_deref()
         .unwrap_or_else(|| requested_model.trim());
     let has_overrides = has_runtime_load_overrides(&requested_overrides);
+    let mutex = state.read().await.model_load_mutex.clone();
+    let transition = mutex.lock().await;
     let (target_model, needs_swap, context_size) = {
         let s = state.read().await;
         if s.gpu_ownership
@@ -1398,8 +1403,12 @@ pub(crate) async fn resolve_loaded_model(
         let current_context_size = s.model_stats.as_ref().map(|stats| stats.context_size);
         let resolved_request = effective_requested_model;
         let target_model = if resolved_request.is_empty() {
-            s.loaded_model
-                .clone()
+            s.last_launch_preview
+                .as_ref()
+                .filter(|_| s.loaded_model.is_some())
+                .map(|preview| preview.model_path.clone())
+                .filter(|path| !path.is_empty())
+                .or_else(|| s.loaded_model.clone())
                 .ok_or_else(ApiErrorResponse::no_model)?
         } else if let Some(model) = s
             .model_registry
@@ -1407,12 +1416,12 @@ pub(crate) async fn resolve_loaded_model(
             .iter()
             .find(|model| registry_model_matches_api_request(model, resolved_request))
         {
-            model.filename.clone()
-        } else if s
-            .loaded_model
-            .as_deref()
-            .map(|loaded| loaded_model_matches_request(loaded, resolved_request))
-            .unwrap_or(false)
+            model.path.to_string_lossy().into_owned()
+        } else if !std::path::Path::new(resolved_request).is_absolute()
+            && s.loaded_model
+                .as_deref()
+                .map(|loaded| loaded_model_matches_request(loaded, resolved_request))
+                .unwrap_or(false)
         {
             s.loaded_model.clone().unwrap_or_default()
         } else if requested_model_allows_api_jit_load(resolved_request)
@@ -1429,12 +1438,18 @@ pub(crate) async fn resolve_loaded_model(
 
         let needs_swap = match &s.loaded_model {
             Some(loaded) => {
-                let exact_registry_target = s.model_registry.list().iter().find(|model| {
-                    normalize_model_match_name(&model.filename)
-                        == normalize_model_match_name(&target_model)
-                });
+                let exact_registry_target = s
+                    .model_registry
+                    .list()
+                    .iter()
+                    .find(|model| registry_model_matches_api_request(model, &target_model));
                 let model_matches = match (s.loaded_model_ref.as_ref(), exact_registry_target) {
                     (Some(runtime_ref), Some(model)) => runtime_ref.matches_local_path(&model.path),
+                    (runtime_ref, _) if std::path::Path::new(&target_model).is_absolute() => {
+                        runtime_ref.is_some_and(|r| {
+                            r.matches_local_path(std::path::Path::new(&target_model))
+                        })
+                    }
                     _ => {
                         loaded_model_matches_request(loaded, &target_model)
                             || loaded_model_matches_request(loaded, resolved_request)
@@ -1476,19 +1491,54 @@ pub(crate) async fn resolve_loaded_model(
     };
 
     if needs_swap {
-        swap_model_for_api(state, &target_model, context_size, requested_overrides)
-            .await
-            .map_err(|e| {
-                ApiErrorResponse::service_unavailable(format!(
-                    "Could not load model '{target_model}': {e}"
-                ))
-            })?;
+        // A settings mismatch must bypass lower-context reuse of the same file.
+        let mut launch = requested_overrides.clone();
+        launch.force_reload = true;
+        crate::commands::model::load_idle_model_locked(
+            state.clone(),
+            target_model.clone(),
+            context_size,
+            launch,
+            &transition,
+        )
+        .await
+        .map_err(|e| {
+            ApiErrorResponse::service_unavailable(format!(
+                "Could not load model '{target_model}': {e}"
+            ))
+        })?;
     }
 
-    let s = state.read().await;
-    s.loaded_model
-        .clone()
-        .ok_or_else(ApiErrorResponse::no_model)
+    let (name, generation, model_ref) = {
+        let s = state.read().await;
+        let name = s
+            .loaded_model
+            .clone()
+            .ok_or_else(ApiErrorResponse::no_model)?;
+        let path = std::path::Path::new(&target_model);
+        if path.is_absolute()
+            && !s
+                .loaded_model_ref
+                .as_ref()
+                .is_some_and(|r| r.matches_local_path(path))
+        {
+            return Err(ApiErrorResponse::service_unavailable(
+                "The selected model file changed. Retry the request.",
+            ));
+        }
+        (name, s.loading_generation, s.loaded_model_ref.clone())
+    };
+    drop(transition);
+    let permit = acquire_api_slot(
+        state,
+        &name,
+        generation,
+        model_ref.as_ref(),
+        requested_context_size,
+        &requested_overrides,
+    )
+    .await?;
+    Ok((name, permit))
 }
 
 async fn normalize_image_payload(value: &str) -> Result<String, ApiErrorResponse> {
@@ -4052,7 +4102,7 @@ pub async fn chat_completions(
     let requested_model = req.model.clone().unwrap_or_default();
     let requested_overrides = extract_runtime_load_overrides(req.options.as_ref(), &req.extra);
     let requested_tools = req.tools.clone();
-    let model_name = resolve_loaded_model(
+    let (model_name, permit) = resolve_loaded_model(
         &state,
         &requested_model,
         requested_context_size,
@@ -4064,7 +4114,6 @@ pub async fn chat_completions(
         s.effective_profile_for_model(&model_name)
     };
 
-    let permit = acquire_api_slot(&state, &model_name).await?;
     let (server_defaults, launch_defaults, llama_port, context_limit, tool_argument_repair_enabled) = {
         let s = state.read().await;
         (
@@ -4882,7 +4931,7 @@ pub async fn text_completions(
     let requested_context_size = req.requested_context_size();
     let requested_model = req.model.clone().unwrap_or_default();
     let requested_overrides = extract_runtime_load_overrides(req.options.as_ref(), &req.extra);
-    let model_name = resolve_loaded_model(
+    let (model_name, permit) = resolve_loaded_model(
         &state,
         &requested_model,
         requested_context_size,
@@ -4901,7 +4950,7 @@ pub async fn text_completions(
         ));
     }
 
-    let _permit = acquire_api_slot(&state, &model_name).await?;
+    let _permit = permit;
     let (srv_temp, srv_top_p, srv_top_k, srv_max_tokens, launch_defaults, port) = {
         let s = state.read().await;
         (
@@ -5997,6 +6046,55 @@ mod tests {
         };
 
         assert!(!api_overrides_match_preview(&overrides, &preview));
+    }
+
+    #[tokio::test]
+    async fn queued_request_rejects_same_name_reload_and_changed_settings() {
+        let state = Arc::new(RwLock::new(AppState::new(AppConfig::default()).unwrap()));
+        let name = "fixture.gguf";
+        let scheduler = {
+            let mut s = state.write().await;
+            s.loaded_model = Some(name.into());
+            s.process.set_state_running();
+            s.last_launch_preview = Some(test_launch_preview(Some(32_768)));
+            s.request_scheduler.set_limit(1);
+            s.request_scheduler.clone()
+        };
+        let held = scheduler.acquire().await;
+        let other = state.clone();
+        let waiting = tokio::spawn(async move {
+            super::acquire_api_slot(&other, name, 0, None, Some(32_768), &Default::default())
+                .await
+                .is_err()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while scheduler.snapshot().queued == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("request did not queue");
+        state.write().await.loading_generation += 1;
+        drop(held);
+        assert!(waiting.await.unwrap());
+        let mut preview = test_launch_preview(Some(8192));
+        preview.cache_type_k = Some("q8_0".into());
+        state.write().await.last_launch_preview = Some(preview);
+        assert!(
+            super::acquire_api_slot(&state, name, 1, None, Some(32_768), &Default::default())
+                .await
+                .is_err()
+        );
+        let overrides = RuntimeLoadOverrides {
+            cache_type_k: Some("f16".into()),
+            ..Default::default()
+        };
+        assert!(
+            super::acquire_api_slot(&state, name, 1, None, None, &overrides)
+                .await
+                .is_err()
+        );
+        assert!(!scheduler.has_in_flight());
     }
 
     fn test_launch_preview(context_size: Option<u32>) -> LaunchPreview {

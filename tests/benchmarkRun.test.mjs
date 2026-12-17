@@ -1,7 +1,32 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildBenchmarkRunPlan, remainingBenchmarkTrials, recoverInterruptedBenchmarkRows, BENCHMARK_SUITE_VERSION } from "../src/lib/benchmarkRun.ts";
+import { pauseActiveTrial, buildBenchmarkRunPlan, remainingBenchmarkTrials, recoverInterruptedBenchmarkRows, BENCHMARK_SUITE_VERSION } from "../src/lib/benchmarkRun.ts";
 import { benchmarkCombinationCount } from "../src/lib/benchmarkMatrix.ts";
+
+test("pause between trials sends no cancellation", async () => {
+  assert.equal(await pauseActiveTrial(() => null, () => assert.fail("unexpected cancellation")), true);
+});
+
+test("pause retries only the original job, revision and trial during admission", async () => {
+  const active = { job: "run", revision: 9, trial: "first" };
+  const calls = [];
+  await pauseActiveTrial(() => active, async (...args) => {
+    calls.push(args);
+    return calls.length === 2;
+  });
+  assert.deepEqual(calls, [["run", 9, "first"], ["run", 9, "first"]]);
+});
+
+test("a late pause never cancels a newer trial", async () => {
+  let active = { job: "run", revision: 9, trial: "first" };
+  let count = 0;
+  await pauseActiveTrial(() => active, async () => {
+    count++;
+    active = { job: "run", revision: 10, trial: "next" };
+    return false;
+  });
+  assert.equal(count, 1);
+});
 
 const options = () => ({ runKey: "run-1", models: [
   { filename: "rvn.gguf", supports_mtp: true, supports_vision: true, mmproj_available: true, max_context_window: 32768 },

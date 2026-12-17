@@ -112,7 +112,7 @@ pub(crate) async fn restore_benchmark_runtime_state(
 ) -> Result<(), String> {
     if let Some(mut snapshot) = checkpoint.snapshot {
         snapshot.overrides.force_reload = true;
-        crate::commands::model::backend_load_model_with_overrides(
+        crate::commands::model::load_idle_model(
             shared,
             snapshot.model_path,
             snapshot.context_size,
@@ -120,7 +120,7 @@ pub(crate) async fn restore_benchmark_runtime_state(
         )
         .await?;
     } else {
-        crate::commands::model::backend_unload_model(shared).await?;
+        crate::commands::model::unload_idle_model(shared, None).await?;
     }
     crate::models::overrides::restore_last_used_launch(checkpoint.last_used)
 }
@@ -305,7 +305,7 @@ async fn load_benchmark_model(
     report_benchmark_stage(progress, stage);
     let load_result = tokio::time::timeout(
         Duration::from_secs(BENCHMARK_LOAD_TIMEOUT_SECS),
-        crate::commands::model::backend_load_model_with_overrides(
+        crate::commands::model::load_idle_model(
             shared.clone(),
             model_name.to_string(),
             Some(context_size),
@@ -452,7 +452,7 @@ pub async fn run_model_test(
         .as_deref()
         .map(|id| CodingTask::from_id(id).ok_or("Unknown advanced coding case"))
         .transpose()?;
-    let _trial_guard = match benchmark_job_id {
+    let trial_guard = match benchmark_job_id {
         Some(id) => Some(
             super::benchmark_jobs::authorize_trial(
                 &id,
@@ -471,18 +471,29 @@ pub async fn run_model_test(
             let _ = channel.send(stage);
         }
     };
-    let (load_ms, load_reused, runtime) = load_benchmark_model(
-        shared.clone(),
-        &model_name,
-        context_size,
-        spec_type,
-        spec_draft_n_max,
-        kv_cache_precision,
-        warmup.unwrap_or(true),
-        vision.unwrap_or(false),
-        Some(&report),
-    )
-    .await?;
+    let trial_cancel = trial_guard
+        .as_ref()
+        .map(|guard| guard.0.clone())
+        .unwrap_or_default();
+    let (load_ms, load_reused, runtime) = crate::state::BENCHMARK_CANCEL
+        .scope(
+            trial_cancel.clone(),
+            load_benchmark_model(
+                shared.clone(),
+                &model_name,
+                context_size,
+                spec_type,
+                spec_draft_n_max,
+                kv_cache_precision,
+                warmup.unwrap_or(true),
+                vision.unwrap_or(false),
+                Some(&report),
+            ),
+        )
+        .await?;
+    if trial_cancel.is_cancelled() {
+        return Err("Benchmark cancelled".into());
+    }
     let reasoning_effort = if quality_check.unwrap_or(false) {
         quality_reasoning_effort(&shared).await
     } else {
@@ -501,18 +512,21 @@ pub async fn run_model_test(
 
     let test_result = tokio::time::timeout(
         Duration::from_secs(BENCHMARK_TEST_TIMEOUT_SECS),
-        test_model(
-            shared.clone(),
-            &model_name,
-            context_size,
-            Some(load_ms),
-            load_reused,
-            &prompt,
-            max_tokens,
-            quality_check.unwrap_or(false),
-            sampling,
-            runtime,
-            Some(&report),
+        crate::state::BENCHMARK_CANCEL.scope(
+            trial_cancel,
+            test_model(
+                shared.clone(),
+                &model_name,
+                context_size,
+                Some(load_ms),
+                load_reused,
+                &prompt,
+                max_tokens,
+                quality_check.unwrap_or(false),
+                sampling,
+                runtime,
+                Some(&report),
+            ),
         ),
     )
     .await;
@@ -578,7 +592,7 @@ pub async fn run_agent_tool_loop(
         .as_deref()
         .map(|id| AgentTask::from_id(id).ok_or("Unknown advanced agent case"))
         .transpose()?;
-    let _trial_guard = match benchmark_job_id {
+    let trial_guard = match benchmark_job_id {
         Some(id) => Some(
             super::benchmark_jobs::authorize_trial(
                 &id,
@@ -597,18 +611,29 @@ pub async fn run_agent_tool_loop(
             let _ = channel.send(stage);
         }
     };
-    let (load_ms, load_reused, runtime) = load_benchmark_model(
-        shared.clone(),
-        &model_name,
-        context_size,
-        spec_type,
-        spec_draft_n_max,
-        kv_cache_precision,
-        warmup.unwrap_or(true),
-        false,
-        Some(&report),
-    )
-    .await?;
+    let trial_cancel = trial_guard
+        .as_ref()
+        .map(|guard| guard.0.clone())
+        .unwrap_or_default();
+    let (load_ms, load_reused, runtime) = crate::state::BENCHMARK_CANCEL
+        .scope(
+            trial_cancel.clone(),
+            load_benchmark_model(
+                shared.clone(),
+                &model_name,
+                context_size,
+                spec_type,
+                spec_draft_n_max,
+                kv_cache_precision,
+                warmup.unwrap_or(true),
+                false,
+                Some(&report),
+            ),
+        )
+        .await?;
+    if trial_cancel.is_cancelled() {
+        return Err("Benchmark cancelled".into());
+    }
     let reasoning_effort = if advanced_task.is_some() {
         quality_reasoning_effort(&shared).await
     } else {
@@ -626,16 +651,19 @@ pub async fn run_agent_tool_loop(
     );
     let result = tokio::time::timeout(
         Duration::from_secs(BENCHMARK_TEST_TIMEOUT_SECS),
-        test_agent_tool_loop(
-            shared.clone(),
-            &model_name,
-            context_size,
-            Some(load_ms),
-            load_reused,
-            sampling,
-            runtime,
-            advanced_task,
-            Some(&report),
+        crate::state::BENCHMARK_CANCEL.scope(
+            trial_cancel,
+            test_agent_tool_loop(
+                shared.clone(),
+                &model_name,
+                context_size,
+                Some(load_ms),
+                load_reused,
+                sampling,
+                runtime,
+                advanced_task,
+                Some(&report),
+            ),
         ),
     )
     .await;

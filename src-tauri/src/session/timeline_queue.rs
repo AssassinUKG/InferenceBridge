@@ -2,7 +2,7 @@
 //!
 //! Hot paths (request start/finish, first token, request input preview,
 //! performance metrics) used to insert into SQLite while holding the global
-//! `AppState` write lock. They now push a pending event into this bounded
+//! `AppState` write lock. They now push a pending event into this
 //! in-memory queue and a dedicated writer thread batches the inserts in one
 //! transaction. Readers of `request_timeline` call [`TimelineQueue::flush_into`]
 //! with the database they already locked, so a GUI query issued right after an
@@ -17,22 +17,79 @@ use serde_json::Value;
 
 use super::db::SessionDb;
 
-/// Hard cap on queued, not yet persisted events. Beyond it the oldest pending
-/// events are dropped with a warning instead of blocking an async runtime thread.
-const MAX_PENDING_EVENTS: usize = 20_000;
+const HIGH_WATER: usize = 20_000;
+const BATCH_SIZE: usize = 256;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PRUNE_BATCH_ROWS: u32 = 5_000;
 
-struct PendingTimelineEvent {
-    request_id: String,
-    kind: String,
-    data: Value,
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PendingTimelineEvent {
+    pub event_id: String,
+    pub at: String,
+    pub request_id: String,
+    pub kind: String,
+    pub data: Value,
+}
+
+// Opened only on write failure or when recovering a previous run. The primary
+// transaction commits before acknowledgement here. A crash between the two
+// commits can replay the same UUID, which the primary index de-duplicates.
+fn recovery_path(db: &SessionDb) -> Option<std::path::PathBuf> {
+    db.conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(|path| format!("{path}.timeline-pending").into())
+}
+
+fn recovery_db(db: &SessionDb) -> anyhow::Result<rusqlite::Connection> {
+    let path = recovery_path(db).ok_or_else(|| anyhow::anyhow!("No timeline recovery path"))?;
+    let conn = rusqlite::Connection::open(path)?;
+    conn.busy_timeout(Duration::from_millis(100))?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS pending (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)")?;
+    Ok(conn)
+}
+
+fn spill(db: &SessionDb, events: &[PendingTimelineEvent]) -> anyhow::Result<()> {
+    let mut conn = recovery_db(db)?;
+    let tx = conn.transaction()?;
+    for event in events {
+        tx.execute(
+            "INSERT INTO pending(event_id,payload) VALUES(?1,?2) ON CONFLICT(event_id) DO NOTHING",
+            rusqlite::params![event.event_id, serde_json::to_string(event)?],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn recover(db: &SessionDb) -> anyhow::Result<()> {
+    let conn = recovery_db(db)?;
+    loop {
+        let mut batch = Vec::new();
+        let mut last = 0_i64;
+        {
+            let mut stmt = conn.prepare("SELECT seq,payload FROM pending ORDER BY seq LIMIT ?1")?;
+            let mut rows = stmt.query([BATCH_SIZE as i64])?;
+            while let Some(row) = rows.next()? {
+                last = row.get(0)?;
+                batch.push(serde_json::from_str(&row.get::<_, String>(1)?)?);
+            }
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        db.timeline_events_batch(&batch)?;
+        conn.execute("DELETE FROM pending WHERE seq <= ?1", [last])?;
+    }
 }
 
 #[derive(Default)]
 struct QueueState {
     pending: VecDeque<PendingTimelineEvent>,
     shutdown: bool,
+    failures: u32,
+    recovery_pending: bool,
 }
 
 #[derive(Default)]
@@ -57,11 +114,12 @@ impl TimelineQueue {
         let Ok(mut state) = self.shared.state.lock() else {
             return;
         };
-        if state.pending.len() >= MAX_PENDING_EVENTS {
-            state.pending.pop_front();
-            tracing::warn!("Request timeline queue is full; dropping the oldest pending event");
+        if state.pending.len() == HIGH_WATER {
+            tracing::warn!("Request timeline is behind, retaining pending events");
         }
         state.pending.push_back(PendingTimelineEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             request_id: request_id.to_string(),
             kind: kind.to_string(),
             data,
@@ -70,28 +128,73 @@ impl TimelineQueue {
         self.shared.wake.notify_one();
     }
 
-    fn take_pending(&self) -> Vec<PendingTimelineEvent> {
-        self.shared
-            .state
-            .lock()
-            .map(|mut state| state.pending.drain(..).collect())
-            .unwrap_or_default()
+    pub fn warning(&self) -> Option<String> {
+        let state = self.shared.state.lock().ok()?;
+        if state.failures > 0 || state.recovery_pending {
+            Some(format!("Timeline writes delayed. Retrying saved events. {} still in memory. Keep IB open until this clears.", state.pending.len()))
+        } else if state.pending.len() >= HIGH_WATER {
+            Some(format!(
+                "Timeline is catching up. {} events waiting.",
+                state.pending.len()
+            ))
+        } else {
+            None
+        }
     }
 
-    /// Persist everything queued so far using an already locked database.
-    /// Callers must hold the `SessionDb` mutex so writes from the writer
-    /// thread and readers stay strictly ordered.
+    /// All readers and the writer hold the same SessionDb mutex. Only take the
+    /// queue lock to move events, never while sanitizing previews or doing I/O.
     pub fn flush_into(&self, db: &SessionDb) {
-        let events = self.take_pending();
-        if events.is_empty() {
+        let Ok(state) = self.shared.state.lock() else {
             return;
+        };
+        let mut remaining = state.pending.len();
+        let mut recovery = state.recovery_pending;
+        drop(state);
+        let mut failure = None;
+        if recovery {
+            match recover(db) {
+                Ok(()) => recovery = false,
+                Err(err) => failure = Some(err),
+            }
         }
-        if let Err(error) = db.timeline_events_batch(
-            events
-                .into_iter()
-                .map(|event| (event.request_id, event.kind, event.data)),
-        ) {
-            tracing::warn!(%error, "Could not persist request timeline events");
+        while remaining > 0 {
+            let count = remaining.min(BATCH_SIZE);
+            let Ok(mut state) = self.shared.state.lock() else {
+                return;
+            };
+            let mut events: Vec<_> = state.pending.drain(..count).collect();
+            drop(state);
+            remaining -= count;
+            for event in &mut events {
+                event.data = super::workflows::event_preview(&event.kind, &event.data);
+            }
+            if failure.is_none() {
+                match db.timeline_events_batch(&events) {
+                    Ok(()) => continue,
+                    Err(err) => failure = Some(err),
+                }
+            }
+            // Keep all subsequent events behind the failed batch, even on shutdown.
+            if let Err(error) = spill(db, &events) {
+                tracing::warn!(%error, "Timeline recovery file unavailable, retaining events in memory");
+                let mut state = self.shared.state.lock().unwrap();
+                for event in events.into_iter().rev() {
+                    state.pending.push_front(event);
+                }
+                break;
+            }
+            recovery = true;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        state.recovery_pending = recovery;
+        if let Some(error) = failure {
+            state.failures = state.failures.saturating_add(1);
+            if state.failures.is_power_of_two() {
+                tracing::warn!(%error, attempts=state.failures, "Timeline persistence delayed, retrying");
+            }
+        } else {
+            state.failures = 0;
         }
     }
 
@@ -117,6 +220,11 @@ impl TimelineQueue {
         db: &Arc<Mutex<SessionDb>>,
         retention: TimelineRetention,
     ) -> TimelineWriterGuard {
+        if let Ok(db) = db.lock() {
+            if recovery_path(&db).is_some_and(|path| path.is_file()) {
+                self.shared.state.lock().unwrap().recovery_pending = true;
+            }
+        }
         let queue = self.clone();
         let weak = Arc::downgrade(db);
         let spawned = std::thread::Builder::new()
@@ -149,7 +257,7 @@ impl TimelineQueue {
                     }
                     return;
                 }
-                if state.pending.is_empty() {
+                if state.pending.is_empty() && !state.recovery_pending {
                     let wait = next_prune
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_secs(30));
@@ -159,9 +267,19 @@ impl TimelineQueue {
             let Some(db) = db.upgrade() else {
                 return;
             };
-            if self.pending_len() > 0 {
-                // Let a burst accumulate briefly so it commits as one batch.
-                std::thread::sleep(Duration::from_millis(5));
+            let delay = {
+                let state = self.shared.state.lock().unwrap();
+                if state.pending.is_empty() && !state.recovery_pending {
+                    None
+                } else if state.failures == 0 {
+                    Some(5)
+                } else {
+                    Some((50_u64 << state.failures.min(7)).min(5_000))
+                }
+            };
+            if let Some(ms) = delay {
+                // Bound retries without sleeping under either lock.
+                std::thread::sleep(Duration::from_millis(ms));
                 if let Ok(db) = db.lock() {
                     self.flush_into(&db);
                 }
@@ -274,6 +392,62 @@ mod tests {
             .enumerate()
             .all(|(index, event)| event.data["index"] == index));
         assert_eq!(queue.pending_len(), 0);
+    }
+
+    #[test]
+    fn write_failure_rolls_back_and_replays_once_after_restart() {
+        let (_guard, db) = temp_db();
+        let queue = TimelineQueue::default();
+        {
+            let db = db.lock().unwrap();
+            db.conn_for_tests()
+                .execute_batch(
+                    "CREATE TRIGGER reject_one BEFORE INSERT ON request_timeline
+                WHEN NEW.kind='bad' BEGIN SELECT RAISE(ABORT,'temporarily unavailable'); END;",
+                )
+                .unwrap();
+            queue.enqueue("req", "first", serde_json::json!({}));
+            queue.enqueue("req", "bad", serde_json::json!({}));
+            queue.flush_into(&db);
+            assert!(db.request_timeline("req").unwrap().is_empty());
+            assert!(queue.warning().is_some());
+            queue.enqueue("req", "last", serde_json::json!({}));
+            queue.flush_into(&db);
+            db.conn_for_tests()
+                .execute_batch("DROP TRIGGER reject_one")
+                .unwrap();
+            // Simulate a crash between primary commit and recovery acknowledgement.
+            let payload: String = super::recovery_db(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT payload FROM pending ORDER BY seq LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.timeline_events_batch(&[serde_json::from_str(&payload).unwrap()])
+                .unwrap();
+        }
+        let restarted = TimelineQueue::default();
+        let writer = restarted.spawn_writer(&db, TimelineRetention::default());
+        drop(writer);
+        let events = db.lock().unwrap().request_timeline("req").unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["first", "bad", "last"]
+        );
+        assert!(restarted.warning().is_none());
+    }
+
+    #[test]
+    fn high_water_warns_without_evicting_old_events() {
+        let queue = TimelineQueue::default();
+        for i in 0..=super::HIGH_WATER {
+            queue.enqueue("req", "event", serde_json::json!(i));
+        }
+        assert_eq!(queue.pending_len(), super::HIGH_WATER + 1);
+        assert!(queue.warning().is_some());
+        assert_eq!(queue.shared.state.lock().unwrap().pending[0].data, 0);
     }
 
     #[test]

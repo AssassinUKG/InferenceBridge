@@ -68,6 +68,10 @@ pub async fn review_workflow_action(
     .map_err(|e| e.to_string())
 }
 #[tauri::command]
+pub async fn get_timeline_warning(state: State<'_, SharedState>) -> Result<Option<String>, String> {
+    Ok(state.read().await.timeline.warning())
+}
+#[tauri::command]
 pub async fn list_request_timelines(state: State<'_, SharedState>) -> Result<Vec<Value>, String> {
     let s = state.read().await;
     s.with_flushed_session_db(|db| db.recent_timeline_requests())?

@@ -1827,17 +1827,83 @@ pub(crate) async fn reload_chat_context(
 async fn backend_load_model_with_overrides_internal(
     state: SharedState,
     model_name: String,
-    mut context_size: Option<u32>,
-    mut overrides: RuntimeLoadOverrides,
+    context_size: Option<u32>,
+    overrides: RuntimeLoadOverrides,
     image_restore: bool,
     exact_snapshot: bool,
     chat_recovery: Option<ChatContextRecovery<'_>>,
 ) -> Result<String, String> {
-    let load_mutex = {
-        let s = state.read().await;
-        s.model_load_mutex.clone()
-    };
-    let _load_guard = load_mutex.lock().await;
+    let mutex = state.read().await.model_load_mutex.clone();
+    let _guard = mutex.lock().await;
+    load_model_locked(
+        state,
+        model_name,
+        context_size,
+        overrides,
+        LoadPolicy {
+            image_restore,
+            exact_snapshot,
+            chat_recovery,
+            idle_only: false,
+        },
+    )
+    .await
+}
+
+struct LoadPolicy<'a> {
+    image_restore: bool,
+    exact_snapshot: bool,
+    chat_recovery: Option<ChatContextRecovery<'a>>,
+    idle_only: bool,
+}
+
+pub(crate) async fn load_idle_model(
+    state: SharedState,
+    name: String,
+    context: Option<u32>,
+    overrides: RuntimeLoadOverrides,
+) -> Result<String, String> {
+    let mutex = state.read().await.model_load_mutex.clone();
+    let guard = mutex.lock().await;
+    load_idle_model_locked(state, name, context, overrides, &guard).await
+}
+
+/// Callers hold the lifecycle mutex through selection, launch and inspection.
+pub(crate) async fn load_idle_model_locked(
+    state: SharedState,
+    model_name: String,
+    context_size: Option<u32>,
+    overrides: RuntimeLoadOverrides,
+    _transition: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<String, String> {
+    load_model_locked(
+        state,
+        model_name,
+        context_size,
+        overrides,
+        LoadPolicy {
+            image_restore: false,
+            exact_snapshot: false,
+            chat_recovery: None,
+            idle_only: true,
+        },
+    )
+    .await
+}
+
+async fn load_model_locked(
+    state: SharedState,
+    model_name: String,
+    mut context_size: Option<u32>,
+    mut overrides: RuntimeLoadOverrides,
+    policy: LoadPolicy<'_>,
+) -> Result<String, String> {
+    let LoadPolicy {
+        image_restore,
+        exact_snapshot,
+        chat_recovery,
+        idle_only,
+    } = policy;
     // Refuse before touching the old runtime when the larger cache will not fit.
     let vram = if chat_recovery
         .as_ref()
@@ -1911,11 +1977,21 @@ async fn backend_load_model_with_overrides_internal(
                 .child_token();
             Some(slots)
         } else {
-            // Fresh cancellation token for a normal load.
+            let reservation =
+                if idle_only {
+                    if !s.generation_cancels.is_empty() {
+                        return Err("Another generation started. Retry when idle.".into());
+                    }
+                    Some(s.request_scheduler.try_reserve_idle().ok_or(
+                        "A request is active or queued. Retry the model change when idle.",
+                    )?)
+                } else {
+                    None
+                };
             s.model_load_cancel = tokio_util::sync::CancellationToken::new();
-            None
+            reservation
         };
-        if chat_recovery.is_none() && !s.generation_cancels.is_empty() {
+        if !idle_only && chat_recovery.is_none() && !s.generation_cancels.is_empty() {
             let count = s.generation_cancels.len().max(1);
             for cancel in s.generation_cancels.values() {
                 cancel.cancel();
@@ -2472,7 +2548,7 @@ async fn backend_load_model_with_overrides_internal(
                         "Model already loaded with matching effective launch config"
                     );
                     Some((loaded, last_preview.clone()))
-                } else if model_matches && lower_or_equal_context_request {
+                } else if !idle_only && model_matches && lower_or_equal_context_request {
                     tracing::info!(
                         model = %model.filename,
                         requested_context_size = ?ctx,
@@ -3542,6 +3618,21 @@ pub async fn set_active_model_reasoning(
 }
 
 pub async fn backend_unload_model(state: SharedState) -> Result<String, String> {
+    unload_runtime(state, false, None).await
+}
+
+pub(crate) async fn unload_idle_model(
+    state: SharedState,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    unload_runtime(state, true, expected).await
+}
+
+async fn unload_runtime(
+    state: SharedState,
+    idle_only: bool,
+    expected: Option<&str>,
+) -> Result<String, String> {
     // Serialize with load mutex to prevent race with concurrent loads.
     let load_mutex = {
         let s = state.read().await;
@@ -3549,9 +3640,31 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
     };
     let _load_guard = load_mutex.lock().await;
 
-    // Cancel active inference.
-    {
+    // Only manual unload can stop unrelated work.
+    let _reservation = {
         let mut s = state.write().await;
+        let reservation = if idle_only {
+            if let Some(target) = expected {
+                let matches = s.loaded_model.as_deref() == Some(target)
+                    || s.loaded_model_ref.as_ref().is_some_and(|r| {
+                        r.instance_id == target
+                            || r.matches_local_path(std::path::Path::new(target))
+                    });
+                if s.loaded_model.is_some() && !matches {
+                    return Err("The requested model is no longer loaded.".into());
+                }
+            }
+            if !s.generation_cancels.is_empty() {
+                return Err("Another generation is active. Retry unload when idle.".into());
+            }
+            Some(
+                s.request_scheduler
+                    .try_reserve_idle()
+                    .ok_or("A request is active or queued. Retry unload when idle.")?,
+            )
+        } else {
+            None
+        };
         if !s.generation_cancels.is_empty() {
             let count = s.generation_cancels.len();
             for cancel in s.generation_cancels.values() {
@@ -3562,7 +3675,8 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
             tracing::info!(count, "Cancelled active inference for model unload");
         }
         s.cumulative_metrics.total_model_unloads += 1;
-    }
+        reservation
+    };
 
     let unloaded_model = {
         let s = state.read().await;
@@ -3593,13 +3707,15 @@ pub async fn backend_unload_model(state: SharedState) -> Result<String, String> 
     // This prevents the write lock from blocking frontend reads during teardown (IB-020).
     let pending = {
         let mut s = state.write().await;
-        for cancel in s.generation_cancels.values() {
-            cancel.cancel();
+        if !idle_only {
+            for cancel in s.generation_cancels.values() {
+                cancel.cancel();
+            }
+            s.generation_cancels.clear();
+            s.generation_sessions.clear();
+            s.generation_cancel.cancel();
+            s.active_generation = None;
         }
-        s.generation_cancels.clear();
-        s.generation_sessions.clear();
-        s.generation_cancel.cancel();
-        s.active_generation = None;
         s.process.begin_shutdown()
         // lock released here
     };

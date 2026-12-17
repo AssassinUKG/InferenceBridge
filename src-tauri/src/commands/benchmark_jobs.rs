@@ -10,10 +10,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 static STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static TRIAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_TRIAL: Mutex<Option<ActiveTrial>> = Mutex::new(None);
+
+struct ActiveTrial {
+    job: String,
+    revision: u64,
+    trial: String,
+    cancel: CancellationToken,
+}
+
+fn active_trial() -> std::sync::MutexGuard<'static, Option<ActiveTrial>> {
+    ACTIVE_TRIAL.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[tauri::command]
+pub fn pause_benchmark_trial(id: String, revision: u64, trial_id: String) -> bool {
+    let cancel = active_trial()
+        .as_ref()
+        .filter(|run| run.job == id && run.revision == revision && run.trial == trial_id)
+        .map(|run| run.cancel.clone());
+    if let Some(token) = cancel {
+        token.cancel();
+        return true;
+    }
+    false
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 struct FileIdentity {
@@ -472,7 +497,7 @@ pub async fn resume_benchmark_job(
     if !pending(&job) {
         return Err("This benchmark run has already ended".to_string());
     }
-    if TRIAL_ACTIVE.load(Ordering::SeqCst) {
+    if active_trial().is_some() {
         return Err(
             "The previous benchmark trial is still finishing. Wait before resuming.".to_string(),
         );
@@ -519,7 +544,7 @@ pub async fn finish_benchmark_job(
     if !pending(&job) || !matches!(outcome.as_str(), "paused" | "completed" | "cancelled") {
         return Err("Invalid benchmark completion state".to_string());
     }
-    if TRIAL_ACTIVE.load(Ordering::SeqCst) {
+    if active_trial().is_some() {
         return Err(
             "Wait for the current benchmark trial to finish before restoring the runtime"
                 .to_string(),
@@ -558,10 +583,10 @@ pub async fn archive_benchmark_job(id: String, revision: u64) -> Result<u64, Str
     Ok(job.revision)
 }
 
-pub struct BenchmarkTrialGuard;
+pub struct BenchmarkTrialGuard(pub(crate) CancellationToken);
 impl Drop for BenchmarkTrialGuard {
     fn drop(&mut self) {
-        TRIAL_ACTIVE.store(false, Ordering::SeqCst);
+        *active_trial() = None;
     }
 }
 
@@ -583,10 +608,22 @@ pub(crate) async fn authorize_trial(
     if job.status != "running" || !running {
         return Err("This benchmark trial has no durable running checkpoint".to_string());
     }
-    TRIAL_ACTIVE
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "Another benchmark trial is already running".to_string())?;
-    Ok(BenchmarkTrialGuard)
+    register_trial(id, revision, trial_id)
+}
+
+fn register_trial(id: &str, revision: u64, trial_id: &str) -> Result<BenchmarkTrialGuard, String> {
+    let mut active = active_trial();
+    if active.is_some() {
+        return Err("Another benchmark trial is already running".into());
+    }
+    let cancel = CancellationToken::new();
+    *active = Some(ActiveTrial {
+        job: id.into(),
+        revision,
+        trial: trial_id.into(),
+        cancel: cancel.clone(),
+    });
+    Ok(BenchmarkTrialGuard(cancel))
 }
 
 /// During recovery, temporary benchmark settings must not become the user's
@@ -601,6 +638,24 @@ pub(crate) fn interrupted_last_used() -> Result<Option<Option<Value>>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn pause_only_cancels_the_matching_trial_and_its_nested_requests() {
+        use crate::state::{generation_token, BENCHMARK_CANCEL};
+        let external = generation_token();
+        let guard = register_trial("a", 4, "t").unwrap();
+        let nested = BENCHMARK_CANCEL
+            .scope(guard.0.clone(), async { generation_token() })
+            .await;
+        assert!(!pause_benchmark_trial("a".into(), 3, "t".into()));
+        assert!(!pause_benchmark_trial("a".into(), 4, "other".into()));
+        assert!(!nested.is_cancelled());
+        assert!(pause_benchmark_trial("a".into(), 4, "t".into()));
+        assert!(nested.is_cancelled());
+        assert!(!external.is_cancelled());
+        drop(guard);
+        assert!(!pause_benchmark_trial("a".into(), 4, "t".into()));
+    }
 
     fn fixture() -> (PathBuf, BenchmarkJob) {
         let folder =

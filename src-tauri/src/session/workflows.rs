@@ -28,6 +28,20 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
         kind TEXT NOT NULL, at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), data TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS timeline_request ON request_timeline(request_id,sequence);
         CREATE TABLE IF NOT EXISTS timeline_links(child_id TEXT PRIMARY KEY,parent_id TEXT NOT NULL);")?;
+    let has_event_id = |db: &Connection| -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_timeline') WHERE name='event_id')",
+            [], |row| row.get(0),
+        )
+    };
+    if !has_event_id(conn)? {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if !has_event_id(&tx)? {
+            tx.execute_batch("ALTER TABLE request_timeline ADD COLUMN event_id TEXT;
+                CREATE UNIQUE INDEX timeline_event_id ON request_timeline(event_id) WHERE event_id IS NOT NULL")?;
+        }
+        tx.commit()?;
+    }
     let has_check_evidence = |db: &Connection| -> rusqlite::Result<bool> {
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workflow_actions') WHERE name='check_evidence')",
@@ -216,8 +230,9 @@ fn verification_checks(conn: &Connection, id: &str) -> Result<(VerificationOutco
                      WHEN 'reviewed_completed' THEN json_extract(audit,'$.succeeded')
                  END
              ) END
-         END, CASE WHEN json_type(audit,'$.content.result.structuredContent')='object'
-             THEN json_extract(audit,'$.content.result.structuredContent') END, check_evidence
+         END, CASE WHEN json_type(audit,'$.content.result')='object'
+             THEN json_extract(audit,'$.content.result') END, check_evidence,
+             COALESCE(json_extract(audit,'$.status')='reviewed_completed',0)
          FROM entries ORDER BY turn,ordinal",
     )?;
     let mut rows = stmt.query([id])?;
@@ -239,13 +254,19 @@ fn verification_checks(conn: &Connection, id: &str) -> Result<(VerificationOutco
         let succeeded: Option<bool> = row.get(1)?;
         if is_verification_call(&call) {
             required = true;
-            let structured: Option<String> = row.get(2)?;
-            let succeeded = match (succeeded, structured.as_deref()) {
-                (Some(true), Some(result)) if call.name == "mcp_call" => {
-                    let result: Value = serde_json::from_str(result)?;
-                    mcp_verification_outcome(&result)
-                }
-                _ => succeeded,
+            // Successful transport only confirms that the MCP server replied.
+            // An explicit human review is independent evidence of the outcome.
+            let reviewed: bool = row.get(4)?;
+            let succeeded = if call.name == "mcp_call" && succeeded == Some(true) && !reviewed {
+                let payload: Option<String> = row.get(2)?;
+                payload
+                    .as_deref()
+                    .map(serde_json::from_str::<Value>)
+                    .transpose()?
+                    .as_ref()
+                    .and_then(mcp_result_verdict)
+            } else {
+                succeeded
             };
             let evidence: Option<String> = row.get(3)?;
             let evidence = evidence
@@ -319,6 +340,55 @@ fn recorded_verification(conn: &Connection, id: &str) -> Result<VerificationOutc
     Ok(verification_checks(conn, id)?.0)
 }
 
+fn mcp_result_verdict(result: &Value) -> Option<bool> {
+    if result["isError"] == true {
+        return Some(false);
+    }
+    let structured = result.get("structuredContent");
+    let mut verdict = structured.and_then(mcp_verification_outcome);
+    let mut text_blocks = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    let mut first = true;
+    while let Some(text) = text_blocks.next() {
+        // Older verifiers put a JSON verdict on line one followed by test logs.
+        let header = text.lines().next().unwrap_or_default();
+        let parsed = serde_json::from_str::<Value>(text)
+            .or_else(|_| serde_json::from_str::<Value>(header))
+            .ok();
+        let text_verdict = parsed.as_ref().and_then(mcp_verification_outcome);
+        if text_verdict == Some(false)
+            || text.lines().any(|line| {
+                let line = line.trim().to_ascii_lowercase();
+                matches!(
+                    line.split([' ', ':', '(', ',']).next(),
+                    Some("fail" | "failed" | "error")
+                ) || line
+                    .split_whitespace()
+                    .zip(line.split_whitespace().skip(1))
+                    .any(|(count, word)| {
+                        word.trim_matches([',', '.']) == "failed"
+                            && count.parse::<u64>().is_ok_and(|n| n > 0)
+                    })
+            })
+        {
+            return Some(false);
+        }
+        if first && text_blocks.peek().is_none() && structured.is_none() {
+            verdict = text_verdict.or_else(|| {
+                matches!(text.to_ascii_lowercase().as_str(), "pass" | "passed").then_some(true)
+            });
+        }
+        first = false;
+    }
+    verdict
+}
+
 fn mcp_verification_outcome(result: &Value) -> Option<bool> {
     let status = result["status"]
         .as_str()
@@ -329,7 +399,10 @@ fn mcp_verification_outcome(result: &Value) -> Option<bool> {
             .iter()
             .any(|field| result[*field] == false)
         || result["exit_code"].as_i64().is_some_and(|code| code != 0)
-        || result["failed"].as_u64().is_some_and(|count| count > 0)
+        || result["failed"] == true
+        || ["failed", "errors"]
+            .iter()
+            .any(|key| result[*key].as_u64().is_some_and(|n| n > 0))
     {
         Some(false)
     } else if matches!(
@@ -351,8 +424,16 @@ fn mcp_verification_outcome(result: &Value) -> Option<bool> {
 }
 
 fn event(conn: &Connection, id: &str, kind: &str, data: Value) -> Result<()> {
-    // Event payloads are previews. Full resumable state lives separately.
-    let mut data = crate::state::trace_request_value(&data, "event", 0);
+    conn.execute(
+        "INSERT INTO request_timeline(request_id,kind,data) VALUES(?1,?2,?3)",
+        params![id, kind, event_preview(kind, &data).to_string()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn event_preview(kind: &str, data: &Value) -> Value {
+    // Apply identical preview limits to the primary database and recovery queue.
+    let mut data = crate::state::trace_request_value(data, "event", 0);
     if data.to_string().len() > 256 * 1024 {
         let duration_ms = data
             .get("duration_ms")
@@ -363,11 +444,7 @@ fn event(conn: &Connection, id: &str, kind: &str, data: Value) -> Result<()> {
             data["duration_ms"] = duration_ms;
         }
     }
-    conn.execute(
-        "INSERT INTO request_timeline(request_id,kind,data) VALUES(?1,?2,?3)",
-        params![id, kind, data.to_string()],
-    )?;
-    Ok(())
+    data
 }
 
 fn checkpoint_json(checkpoint: &Value) -> Result<String> {
@@ -394,14 +471,24 @@ impl SessionDb {
     }
 
     /// Insert several timeline events in one transaction (one WAL commit).
-    pub fn timeline_events_batch(
+    pub(super) fn timeline_events_batch(
         &self,
-        events: impl IntoIterator<Item = (String, String, Value)>,
+        events: &[super::timeline_queue::PendingTimelineEvent],
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        for (id, kind, data) in events {
-            if let Err(error) = event(&tx, &id, &kind, data) {
-                tracing::warn!(%error, request_id = %id, %kind, "Could not persist timeline event");
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO request_timeline(event_id,request_id,kind,at,data) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING"
+            )?;
+            for event in events {
+                stmt.execute(params![
+                    event.event_id,
+                    event.request_id,
+                    event.kind,
+                    event.at,
+                    event.data.to_string()
+                ])?;
             }
         }
         tx.commit()?;
@@ -1183,6 +1270,12 @@ mod tests {
             succeeded: true,
         }
     }
+    fn passing_mcp_result() -> ToolExecutionResult {
+        ToolExecutionResult::completed(
+            json!({"result":{"structuredContent":{"status":"passed","checks":1}}}),
+        )
+    }
+
     fn call() -> ToolCall {
         ToolCall {
             id: "model-call-1".into(),
@@ -1308,7 +1401,9 @@ mod tests {
                     arguments: json!({"tool":name}),
                     raw_text: None,
                 };
-                let result = if success {
+                let result = if success && tool.name == "mcp_call" {
+                    passing_mcp_result()
+                } else if success {
                     result()
                 } else {
                     ToolExecutionResult::failed("A check failed")
@@ -1352,6 +1447,74 @@ mod tests {
                 assert_eq!(db.workflow(id).unwrap().status, expected);
             }
         }
+    }
+
+    #[test]
+    fn text_only_verification_survives_resume_and_never_infers_a_pass_from_transport() {
+        for (text, expected) in [
+            ("FAIL: 8 failed, 0 passed", "verification_failed"),
+            ("", "verification_required"),
+            ("ran the command", "verification_required"),
+            ("PASS\n1 failed", "verification_failed"),
+            (
+                "{\"status\":\"PASS\",\"checks\":8}\nRan 8 tests\nOK",
+                "completed",
+            ),
+        ] {
+            let (dir, db, _) = fixture();
+            let id = "fixture-run".to_owned();
+            let call = ToolCall {
+                id: "check".into(),
+                name: "mcp_call".into(),
+                arguments: json!({"server":"qa","tool":"verify_shipping"}),
+                raw_text: None,
+            };
+            let result = ToolExecutionResult::completed(json!({"result": {
+                "isError":false,"content":[{"type":"text","text":text}]
+            }}));
+            db.admit_workflow_action(&id, 0, 0, &call).unwrap();
+            db.complete_workflow_action(&id, 0, 0, &result, 1).unwrap();
+            db.pause_workflow(&id, "cutoff").unwrap();
+            db.claim_workflow(&id, db.workflow(&id).unwrap().revision)
+                .unwrap();
+            assert!(matches!(
+                db.admit_workflow_action(&id, 0, 0, &call).unwrap(),
+                ActionAdmission::Reuse(..)
+            ));
+            db.finish_workflow(&id, "Finished").unwrap();
+            assert_eq!(db.workflow(&id).unwrap().status, expected);
+            assert_eq!(
+                recorded_verification(&db.conn, &id).unwrap().status(),
+                expected
+            );
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn mcp_failure_and_uncertainty_override_a_contradictory_pass() {
+        assert_eq!(
+            mcp_result_verdict(&json!({"isError":true,"structuredContent":{"passed":true}})),
+            Some(false)
+        );
+        assert_eq!(
+            mcp_result_verdict(
+                &json!({"structuredContent":{"passed":true},"content":[{"text":"FAIL, 8 failed"}]})
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            mcp_result_verdict(
+                &json!({"structuredContent":{"status":"skipped"},"content":[{"text":"PASS"}]})
+            ),
+            None
+        );
+        assert_eq!(
+            mcp_result_verdict(&json!({"content":[{"text":"PASS"}]})),
+            Some(true)
+        );
+        assert_eq!(mcp_result_verdict(&json!({})), None);
     }
 
     #[test]
@@ -1412,7 +1575,7 @@ mod tests {
                     id,
                     turn as u32,
                     0,
-                    &result(),
+                    &passing_mcp_result(),
                     0,
                     (tool != "write_file").then_some(&check),
                 )

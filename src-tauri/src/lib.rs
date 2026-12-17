@@ -435,6 +435,7 @@ fn run_desktop(
             commands::workflows::list_workflow_actions,
             commands::workflows::end_tool_workflow,
             commands::workflows::review_workflow_action,
+            commands::workflows::get_timeline_warning,
             commands::workflows::list_request_timelines,
             commands::workflows::get_request_timeline,
             commands::workflows::export_request_regression,
@@ -450,6 +451,7 @@ fn run_desktop(
             commands::benchmark::load_benchmark_data,
             commands::benchmark::save_benchmark_data,
             commands::benchmark_jobs::load_benchmark_job,
+            commands::benchmark_jobs::pause_benchmark_trial,
             commands::benchmark_jobs::create_benchmark_job,
             commands::benchmark_jobs::resume_benchmark_job,
             commands::benchmark_jobs::save_benchmark_job_progress,
@@ -561,6 +563,8 @@ fn run_desktop(
 
                 if let Some(model_name) = scan_auto_model {
                     headless_load_model(&scan_state, &model_name, scan_auto_model_ctx_size).await;
+                } else if !starts_hidden {
+                    load_desktop_startup_model(&scan_state).await;
                 }
                 if start_api_after_scan {
                     tracing::info!(
@@ -924,6 +928,39 @@ pub fn run_headless(
         server_handle.abort();
         tracing::info!("InferenceBridge stopped.");
     });
+    }
+}
+
+/// Only load the configured local file. A GUI or API selection made while
+/// the initial scan was running takes precedence over this preference.
+async fn load_desktop_startup_model(state: &state::SharedState) {
+    let (path, mutex) = {
+        let s = state.read().await;
+        let Some(path) = &s.config.models.startup_model else {
+            return;
+        };
+        if !path.is_absolute() || s.model_registry.find_by_path(path).is_none() {
+            tracing::warn!(path = %path.display(), "Desktop startup model not found in scan");
+            return;
+        }
+        (path.clone(), s.model_load_mutex.clone())
+    };
+    let Ok(transition) = mutex.try_lock() else {
+        return;
+    };
+    if state.read().await.loaded_model.is_some() {
+        return;
+    }
+    if let Err(error) = commands::model::load_idle_model_locked(
+        state.clone(),
+        path.to_string_lossy().into_owned(),
+        None,
+        commands::model::RuntimeLoadOverrides::default(),
+        &transition,
+    )
+    .await
+    {
+        tracing::warn!(%error, "Could not load desktop startup model");
     }
 }
 
